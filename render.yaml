@@ -3,7 +3,7 @@ services:
     name: pazuri-backend
     runtime: python
     rootDir: pazurifishcom/backend
-    buildCommand: pip install --no-cache-dir -r requirements.txt
+    buildCommand: bash build.sh
     startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2  # rebuild --threads 2 --timeout 120  # redeploy
     envVars:
       - key: DATABASE_URL
