@@ -5,18 +5,29 @@ from datetime import datetime, timedelta
 from flask import Flask, jsonify
 from flask_cors import CORS
 from sqlalchemy import inspect, text
+from sqlalchemy import create_engine
 from werkzeug.security import generate_password_hash
 
 from app.config import Config
 from app.extensions import db
-from app.models import AdminUser, Category, HeroContent, Offer, Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement, WhatsAppMessage
+from app.models import (
+    AdminUser, AdminSession, Category, Deal, HeroContent, LoyaltyAccount, LoyaltyRedemption,
+    LoyaltySettings, LoyaltyTransaction, MpesaConfig, MpesaTransaction, Offer,
+    Order, OrderItem, OrderStatusUpdate, Product, Promotion, Sale, SaleItem,
+    StockMovement, WhatsAppMessage
+)
+
 from app.routes.admin import admin_bp
 from app.routes.auth import auth_bp
 from app.routes.content import content_bp
 from app.routes.deals import deals_bp
+from app.routes.loyalty import loyalty_bp
+from app.routes.mpesa import mpesa_bp
 from app.routes.offers import offers_bp
 from app.routes.orders import orders_bp
 from app.routes.products import products_bp
+from app.routes.promotions import promotions_bp
+from app.routes.settings import settings_bp
 from app.routes.whatsapp import whatsapp_bp
 from app.routes.categories import categories_bp
 
@@ -38,6 +49,7 @@ def ensure_schema_compatibility():
             'status': "ALTER TABLE products ADD COLUMN status VARCHAR(20) DEFAULT 'Active'",
             'discount_price': 'ALTER TABLE products ADD COLUMN discount_price FLOAT',
             'serving_sizes': 'ALTER TABLE products ADD COLUMN serving_sizes TEXT DEFAULT ""',
+            'category_id': 'ALTER TABLE products ADD COLUMN category_id INTEGER',
         }.items():
             if column_name not in product_columns:
                 with db.engine.begin() as conn:
@@ -93,6 +105,158 @@ def ensure_schema_compatibility():
             order.tracking_number = f"PAZ-{order.created_at.strftime('%Y%m%d') if order.created_at else datetime.utcnow().strftime('%Y%m%d')}-{order.id:06d}"
         db.session.commit()
 
+    # New tables for promotions, loyalty, M-Pesa (SQLite compatible)
+    new_tables = {
+        'promotions': '''
+            CREATE TABLE IF NOT EXISTS promotions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title VARCHAR(200) NOT NULL,
+                description TEXT DEFAULT '',
+                image_url VARCHAR(500) DEFAULT '',
+                badge VARCHAR(80) DEFAULT 'PROMOTION',
+                discount_type VARCHAR(40) DEFAULT 'percentage',
+                discount_value FLOAT DEFAULT 0.0,
+                product_ids TEXT DEFAULT '[]',
+                category_ids TEXT DEFAULT '[]',
+                original_price FLOAT DEFAULT 0.0,
+                promo_price FLOAT DEFAULT 0.0,
+                start_date TIMESTAMP,
+                end_date TIMESTAMP,
+                is_active BOOLEAN DEFAULT 1,
+                is_featured BOOLEAN DEFAULT 0,
+                display_order INTEGER DEFAULT 0,
+                cta_label VARCHAR(80) DEFAULT 'View Offer',
+                cta_url VARCHAR(500) DEFAULT '#shop',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+        'loyalty_accounts': '''
+            CREATE TABLE IF NOT EXISTS loyalty_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_name VARCHAR(200),
+                phone VARCHAR(80) UNIQUE NOT NULL,
+                email VARCHAR(200),
+                available_points INTEGER DEFAULT 0,
+                total_earned INTEGER DEFAULT 0,
+                total_redeemed INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT 1,
+                last_activity_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+        'loyalty_transactions': '''
+            CREATE TABLE IF NOT EXISTS loyalty_transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL REFERENCES loyalty_accounts(id),
+                transaction_type VARCHAR(40) NOT NULL,
+                points INTEGER NOT NULL,
+                balance_after INTEGER NOT NULL,
+                reference_type VARCHAR(40),
+                reference_id VARCHAR(120),
+                description TEXT DEFAULT '',
+                order_amount FLOAT,
+                admin_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+        'loyalty_redemptions': '''
+            CREATE TABLE IF NOT EXISTS loyalty_redemptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL REFERENCES loyalty_accounts(id),
+                order_id INTEGER REFERENCES orders(id),
+                points_reserved INTEGER NOT NULL,
+                monetary_value FLOAT NOT NULL,
+                status VARCHAR(40) DEFAULT 'pending',
+                expires_at TIMESTAMP NOT NULL,
+                confirmed_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+        'loyalty_settings': '''
+            CREATE TABLE IF NOT EXISTS loyalty_settings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key VARCHAR(100) UNIQUE NOT NULL,
+                value TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+        'loyalty_consent': '''
+            CREATE TABLE IF NOT EXISTS loyalty_consent (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL REFERENCES loyalty_accounts(id),
+                terms_version VARCHAR(40) DEFAULT '1.0',
+                accepted BOOLEAN DEFAULT 0,
+                accepted_at TIMESTAMP,
+                ip_address VARCHAR(80),
+                user_agent TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+        'deals': '''
+            CREATE TABLE IF NOT EXISTS deals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title VARCHAR(200) NOT NULL,
+                description TEXT DEFAULT '',
+                image_url VARCHAR(500) DEFAULT '',
+                deal_type VARCHAR(80) DEFAULT 'bundle',
+                original_price FLOAT DEFAULT 0.0,
+                deal_price FLOAT DEFAULT 0.0,
+                discount_info VARCHAR(200) DEFAULT '',
+                product_ids TEXT DEFAULT '[]',
+                start_date TIMESTAMP,
+                end_date TIMESTAMP,
+                is_active BOOLEAN DEFAULT 1,
+                is_featured BOOLEAN DEFAULT 0,
+                display_order INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+        'mpesa_transactions': '''
+            CREATE TABLE IF NOT EXISTS mpesa_transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER REFERENCES orders(id),
+                loyalty_redemption_id INTEGER REFERENCES loyalty_redemptions(id),
+                phone VARCHAR(20) NOT NULL,
+                customer_name VARCHAR(200),
+                amount FLOAT NOT NULL,
+                account_reference VARCHAR(100) DEFAULT 'PAZURI',
+                transaction_desc VARCHAR(200) DEFAULT 'Pazuri Fish Order',
+                checkout_request_id VARCHAR(100) UNIQUE,
+                merchant_request_id VARCHAR(100),
+                mpesa_receipt_number VARCHAR(100),
+                transaction_date TIMESTAMP,
+                result_code INTEGER,
+                result_desc TEXT,
+                callback_data TEXT,
+                status VARCHAR(40) DEFAULT 'initiated',
+                retry_count INTEGER DEFAULT 0,
+                last_retry_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+        ''',
+        'mpesa_config': '''
+            CREATE TABLE IF NOT EXISTS mpesa_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key VARCHAR(100) UNIQUE NOT NULL,
+                value_encrypted TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''',
+    }
+
+    for table_name, ddl in new_tables.items():
+        if table_name not in tables:
+            with db.engine.begin() as conn:
+                conn.execute(text(ddl))
+
 
 def create_app():
     app = Flask(__name__)
@@ -100,16 +264,36 @@ def create_app():
 
     db.init_app(app)
 
-    cors_origins = [
+    production_origins = [
+        'https://pazurifish.com',
+        'https://www.pazurifish.com',
+        'https://pazurifish2026.netlify.app',
+    ]
+    default_dev_origins = (
+        'http://localhost:5173,http://localhost:4173,http://localhost:4174,'
+        'http://127.0.0.1:5173,http://127.0.0.1:4173,'
+        'http://192.168.100.34:4173'
+    )
+    dev_origins = [
         origin.strip()
-        for origin in os.getenv('CORS_ORIGINS', 'http://localhost:5173,http://localhost:4173,http://localhost:4174').split(',')
+        for origin in os.getenv('CORS_ORIGINS', default_dev_origins).split(',')
         if origin.strip()
     ]
+    frontend_origin = os.getenv('FRONTEND_URL', '').strip().rstrip('/')
+    cors_origins = production_origins + dev_origins
+    if frontend_origin and frontend_origin not in cors_origins:
+        cors_origins.append(frontend_origin)
+    # For development, allow all origins
+    cors_resources = {r'/api/*': {'origins': cors_origins}}
+    if app.debug or os.getenv('FLASK_ENV') == 'development':
+        cors_resources = {r'/api/*': {'origins': '*'}}
     CORS(
         app,
-        resources={r'/api/*': {'origins': cors_origins}},
+        resources=cors_resources,
         methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         allow_headers=['Content-Type', 'Authorization'],
+        supports_credentials=False,
+        max_age=86400,
     )
 
     with app.app_context():
@@ -429,10 +613,19 @@ def create_app():
     app.register_blueprint(whatsapp_bp)
     app.register_blueprint(categories_bp)
     app.register_blueprint(deals_bp)
+    app.register_blueprint(promotions_bp)
+    app.register_blueprint(loyalty_bp)
+    app.register_blueprint(mpesa_bp)
+    app.register_blueprint(settings_bp)
 
     @app.route('/api/health')
     def health():
-        return jsonify({'status': 'ok'})
+        try:
+            with db.engine.connect() as connection:
+                connection.execute(text('SELECT 1'))
+            return jsonify({'status': 'ok', 'primary': 'healthy'})
+        except Exception:
+            return jsonify({'status': 'degraded', 'primary': 'offline'}), 503
 
     return app
 
