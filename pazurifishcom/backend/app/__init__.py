@@ -295,7 +295,7 @@ def create_app():
         methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         allow_headers=['Content-Type', 'Authorization'],
         supports_credentials=False,
-        max_age=86400  # force rebuild,
+        max_age=86400  # force rebuild v2,
     )
 
     with app.app_context():
