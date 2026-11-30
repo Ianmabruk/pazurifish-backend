@@ -630,6 +630,15 @@ def create_app():
         except Exception:
             return jsonify({'status': 'degraded', 'primary': 'offline'}), 503
 
+    @app.route('/api/debug/cors')
+    def debug_cors():
+        return jsonify({
+            'flask_env': os.getenv('FLASK_ENV'),
+            'cors_origins_env': os.getenv('CORS_ORIGINS'),
+            'frontend_url': os.getenv('FRONTEND_URL'),
+            'app_debug': app.debug,
+        })
+
     return app
 
 
