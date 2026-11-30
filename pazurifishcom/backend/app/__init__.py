@@ -11,7 +11,7 @@ from werkzeug.security import generate_password_hash
 from app.config import Config
 from app.extensions import db
 from app.models import (
-    AdminUser, AdminSession, Category, Deal, HeroContent, LoyaltyAccount, LoyaltyRedemption,
+    AdminUser, AdminSession, Category, Customer, Deal, HeroContent, LoyaltyAccount, LoyaltyRedemption,
     LoyaltySettings, LoyaltyTransaction, MpesaConfig, MpesaTransaction, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Promotion, Sale, SaleItem,
     StockMovement, WhatsAppMessage
@@ -20,6 +20,7 @@ from app.models import (
 from app.routes.admin import admin_bp
 from app.routes.auth import auth_bp
 from app.routes.content import content_bp
+from app.routes.customer_auth import customer_auth_bp
 from app.routes.deals import deals_bp
 from app.routes.loyalty import loyalty_bp
 from app.routes.mpesa import mpesa_bp
@@ -617,6 +618,7 @@ def create_app():
     app.register_blueprint(loyalty_bp)
     app.register_blueprint(mpesa_bp)
     app.register_blueprint(settings_bp)
+    app.register_blueprint(customer_auth_bp)
 
     @app.route('/api/health')
     def health():

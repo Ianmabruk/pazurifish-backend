@@ -117,6 +117,67 @@ class Offer(db.Model):
         }
 
 
+class Promotion(db.Model):
+    __tablename__ = 'promotions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(200), nullable=False)
+    badge = db.Column(db.String(80), default='PROMO')
+    description = db.Column(db.Text, default='')
+    image_url = db.Column(db.String(500), default='')
+    discount_type = db.Column(db.String(40), default='percentage')
+    discount_value = db.Column(db.Float, default=0.0)
+    original_price = db.Column(db.Float, default=0.0)
+    promo_price = db.Column(db.Float, default=0.0)
+    start_date = db.Column(db.DateTime)
+    end_date = db.Column(db.DateTime)
+    product_ids = db.Column(db.Text, default='[]')
+    category_ids = db.Column(db.Text, default='[]')
+    display_order = db.Column(db.Integer, default=0)
+    cta_label = db.Column(db.String(80), default='Shop Now')
+    cta_url = db.Column(db.String(500), default='#shop')
+    is_active = db.Column(db.Boolean, default=True)
+    is_featured = db.Column(db.Boolean, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        try:
+            associated_products = json.loads(self.product_ids or '[]')
+        except (TypeError, ValueError):
+            associated_products = []
+        if not isinstance(associated_products, list):
+            associated_products = []
+        try:
+            associated_categories = json.loads(self.category_ids or '[]')
+        except (TypeError, ValueError):
+            associated_categories = []
+        if not isinstance(associated_categories, list):
+            associated_categories = []
+        return {
+            'id': self.id,
+            'title': self.title,
+            'badge': self.badge,
+            'description': self.description or '',
+            'image_url': get_cdn_url(self.image_url or ''),
+            'discount_type': self.discount_type or 'percentage',
+            'discount_value': float(self.discount_value or 0),
+            'original_price': float(self.original_price or 0),
+            'promo_price': float(self.promo_price or 0),
+            'start_date': self.start_date.isoformat() if self.start_date else None,
+            'end_date': self.end_date.isoformat() if self.end_date else None,
+            'product_ids': associated_products,
+            'category_ids': associated_categories,
+            'display_order': self.display_order or 0,
+            'cta_label': self.cta_label or 'Shop Now',
+            'cta_url': self.cta_url or '#shop',
+            'is_active': bool(self.is_active),
+            'is_featured': bool(self.is_featured),
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class HeroContent(db.Model):
     __tablename__ = 'hero_content'
 
@@ -165,14 +226,43 @@ class AdminUser(db.Model):
         }
 
 
+class AdminSession(db.Model):
+    __tablename__ = 'admin_sessions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'), nullable=False)
+    token = db.Column(db.String(255), unique=True, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    admin = db.relationship('AdminUser', backref=db.backref('sessions', lazy=True))
+
+    def is_expired(self):
+        return datetime.utcnow() > self.expires_at
+
+
 class Customer(db.Model):
     __tablename__ = 'customers'
 
     id = db.Column(db.Integer, primary_key=True)
     full_name = db.Column(db.String(200), nullable=False)
-    phone = db.Column(db.String(80), nullable=False)
+    phone = db.Column(db.String(80), nullable=False, unique=True)
     email = db.Column(db.String(200))
+    pin_hash = db.Column(db.String(255), nullable=False)
+    is_active = db.Column(db.Boolean, default=True)
+    auth_token = db.Column(db.String(255), unique=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'full_name': self.full_name,
+            'phone': self.phone,
+            'email': self.email,
+            'is_active': self.is_active,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
 
 
 class Order(db.Model):
@@ -442,3 +532,230 @@ class AdminSetting(db.Model):
     key = db.Column(db.String(100), unique=True, nullable=False)
     value = db.Column(db.Text, default='')
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class LoyaltyAccount(db.Model):
+    __tablename__ = 'loyalty_accounts'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), unique=True, nullable=False)
+    available_points = db.Column(db.Integer, default=0)
+    total_earned = db.Column(db.Integer, default=0)
+    total_redeemed = db.Column(db.Integer, default=0)
+    is_active = db.Column(db.Boolean, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    customer = db.relationship('Customer', backref=db.backref('loyalty_account', uselist=False), lazy=True)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'customer_id': self.customer_id,
+            'available_points': self.available_points,
+            'total_earned': self.total_earned,
+            'total_redeemed': self.total_redeemed,
+            'monetary_value': self.available_points * 100,  # 1 point = KSh 100
+            'is_active': self.is_active,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class LoyaltyTransaction(db.Model):
+    __tablename__ = 'loyalty_transactions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('loyalty_accounts.id'), nullable=False)
+    transaction_type = db.Column(db.String(50), nullable=False)  # 'earned', 'redeemed', 'adjusted', 'expired'
+    points = db.Column(db.Integer, nullable=False)  # positive for earned, negative for redeemed
+    balance_after = db.Column(db.Integer, nullable=False)
+    reference_type = db.Column(db.String(50))  # 'order', 'adjustment', 'redemption', 'expiry'
+    reference_id = db.Column(db.String(100))
+    description = db.Column(db.Text, default='')
+    order_amount = db.Column(db.Float, default=0.0)
+    admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    account = db.relationship('LoyaltyAccount', backref=db.backref('transactions', lazy=True, order_by='LoyaltyTransaction.created_at.desc()'))
+    admin = db.relationship('AdminUser', backref=db.backref('loyalty_adjustments', lazy=True))
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'account_id': self.account_id,
+            'transaction_type': self.transaction_type,
+            'points': self.points,
+            'balance_after': self.balance_after,
+            'reference_type': self.reference_type,
+            'reference_id': self.reference_id,
+            'description': self.description,
+            'order_amount': float(self.order_amount) if self.order_amount else 0.0,
+            'admin_id': self.admin_id,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class LoyaltyRedemption(db.Model):
+    __tablename__ = 'loyalty_redemptions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('loyalty_accounts.id'), nullable=False)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'))
+    points_reserved = db.Column(db.Integer, nullable=False)
+    monetary_value = db.Column(db.Float, default=0.0)
+    status = db.Column(db.String(40), default='pending')  # 'pending', 'confirmed', 'released', 'expired'
+    expires_at = db.Column(db.DateTime, nullable=False)
+    confirmed_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    account = db.relationship('LoyaltyAccount', backref=db.backref('redemptions', lazy=True))
+    order = db.relationship('Order', backref=db.backref('loyalty_redemption', uselist=False), lazy=True)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'account_id': self.account_id,
+            'order_id': self.order_id,
+            'points_reserved': self.points_reserved,
+            'monetary_value': float(self.monetary_value),
+            'status': self.status,
+            'expires_at': self.expires_at.isoformat() if self.expires_at else None,
+            'confirmed_at': self.confirmed_at.isoformat() if self.confirmed_at else None,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class LoyaltySettings(db.Model):
+    __tablename__ = 'loyalty_settings'
+
+    id = db.Column(db.Integer, primary_key=True)
+    points_per_kes = db.Column(db.Float, default=1.0)  # How many points per KSh spent
+    point_value_kes = db.Column(db.Float, default=100.0)  # 1 point = KSh 100
+    min_redemption_points = db.Column(db.Integer, default=1)
+    max_redemption_percent = db.Column(db.Float, default=100.0)
+    min_order_for_points = db.Column(db.Float, default=0.0)
+    points_expire_days = db.Column(db.Integer, default=365)
+    earn_on_discounted = db.Column(db.Boolean, default=True)
+    earn_on_redeemed_portion = db.Column(db.Boolean, default=False)
+    programme_active = db.Column(db.Boolean, default=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    DEFAULTS = {
+        'points_per_kes': 1.0,
+        'point_value_kes': 100.0,
+        'min_redemption_points': 1,
+        'max_redemption_percent': 100.0,
+        'min_order_for_points': 0.0,
+        'points_expire_days': 365,
+        'earn_on_discounted': True,
+        'earn_on_redeemed_portion': False,
+        'programme_active': True,
+    }
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'points_per_kes': float(self.points_per_kes),
+            'point_value_kes': float(self.point_value_kes),
+            'min_redemption_points': self.min_redemption_points,
+            'max_redemption_percent': float(self.max_redemption_percent),
+            'min_order_for_points': float(self.min_order_for_points),
+            'points_expire_days': self.points_expire_days,
+            'earn_on_discounted': self.earn_on_discounted,
+            'earn_on_redeemed_portion': self.earn_on_redeemed_portion,
+            'programme_active': self.programme_active,
+        }
+
+
+class MpesaConfig(db.Model):
+    __tablename__ = 'mpesa_config'
+
+    id = db.Column(db.Integer, primary_key=True)
+    env = db.Column(db.String(40), default='sandbox')
+    consumer_key = db.Column(db.String(200), default='')
+    consumer_secret = db.Column(db.String(200), default='')
+    shortcode = db.Column(db.String(40), default='')
+    passkey = db.Column(db.String(200), default='')
+    callback_url = db.Column(db.String(500), default='')
+    transaction_type = db.Column(db.String(40), default='CustomerPayBillOnline')
+    account_reference = db.Column(db.String(80), default='Pazuri Fish')
+    is_active = db.Column(db.Boolean, default=False)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    DEFAULTS = {
+        'env': 'sandbox',
+        'consumer_key': '',
+        'consumer_secret': '',
+        'shortcode': '',
+        'passkey': '',
+        'callback_url': '',
+        'transaction_type': 'CustomerPayBillOnline',
+        'account_reference': 'Pazuri Fish',
+        'is_active': False,
+    }
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'env': self.env,
+            'consumer_key': self.consumer_key,
+            'consumer_secret': self.consumer_secret,
+            'shortcode': self.shortcode,
+            'passkey': self.passkey,
+            'callback_url': self.callback_url,
+            'transaction_type': self.transaction_type,
+            'account_reference': self.account_reference,
+            'is_active': self.is_active,
+        }
+
+
+class MpesaTransaction(db.Model):
+    __tablename__ = 'mpesa_transactions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'))
+    loyalty_redemption_id = db.Column(db.Integer, db.ForeignKey('loyalty_redemptions.id'))
+    phone = db.Column(db.String(80), nullable=False)
+    customer_name = db.Column(db.String(200))
+    amount = db.Column(db.Float, default=0.0)
+    account_reference = db.Column(db.String(80), default='')
+    transaction_desc = db.Column(db.String(200), default='')
+    checkout_request_id = db.Column(db.String(100), unique=True, nullable=False)
+    merchant_request_id = db.Column(db.String(100), default='')
+    mpesa_receipt_number = db.Column(db.String(100))
+    transaction_date = db.Column(db.DateTime)
+    result_code = db.Column(db.Integer)
+    result_desc = db.Column(db.String(500))
+    callback_data = db.Column(db.Text)
+    status = db.Column(db.String(40), default='initiated')  # 'initiated', 'pending', 'completed', 'failed', 'cancelled', 'timeout'
+    retry_count = db.Column(db.Integer, default=0)
+    last_retry_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    completed_at = db.Column(db.DateTime)
+
+    order = db.relationship('Order', backref=db.backref('mpesa_transactions', lazy=True))
+    loyalty_redemption = db.relationship('LoyaltyRedemption', backref=db.backref('mpesa_transaction', uselist=False), lazy=True)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'order_id': self.order_id,
+            'loyalty_redemption_id': self.loyalty_redemption_id,
+            'phone': self.phone,
+            'customer_name': self.customer_name,
+            'amount': float(self.amount),
+            'account_reference': self.account_reference,
+            'transaction_desc': self.transaction_desc,
+            'checkout_request_id': self.checkout_request_id,
+            'merchant_request_id': self.merchant_request_id,
+            'mpesa_receipt_number': self.mpesa_receipt_number,
+            'transaction_date': self.transaction_date.isoformat() if self.transaction_date else None,
+            'result_code': self.result_code,
+            'result_desc': self.result_desc,
+            'status': self.status,
+            'retry_count': self.retry_count,
+            'last_retry_at': self.last_retry_at.isoformat() if self.last_retry_at else None,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+        }

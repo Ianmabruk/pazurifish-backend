@@ -1,0 +1,183 @@
+import re
+import secrets
+from datetime import datetime
+from flask import Blueprint, jsonify, request
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from app.extensions import db
+from app.models import Customer, LoyaltyAccount, LoyaltySettings
+
+customer_auth_bp = Blueprint('customer_auth', __name__, url_prefix='/api/customer')
+
+
+def normalize_phone(phone: str) -> str:
+    """Normalize Kenyan phone numbers to 254XXXXXXXXX format."""
+    if not phone:
+        return ''
+    phone = re.sub(r'[^0-9]', '', phone.strip())
+    if phone.startswith('254'):
+        return phone
+    if phone.startswith('0'):
+        return '254' + phone[1:]
+    if phone.startswith('7') or phone.startswith('1'):
+        return '254' + phone
+    return phone
+
+
+def validate_pin(pin: str) -> bool:
+    """Validate 4-digit PIN."""
+    return bool(re.match(r'^\d{4}$', pin))
+
+
+def get_customer_from_token(token: str):
+    """Get customer by auth token."""
+    return Customer.query.filter_by(auth_token=token).first()
+
+
+@customer_auth_bp.post('/register')
+def register_customer():
+    payload = request.get_json(silent=True) or {}
+    full_name = (payload.get('full_name') or payload.get('name') or '').strip()
+    phone = normalize_phone(payload.get('phone') or '')
+    pin = (payload.get('pin') or '').strip()
+    confirm_pin = (payload.get('confirm_pin') or '').strip()
+
+    if not all([full_name, phone, pin]):
+        return jsonify({'error': 'full_name, phone, and pin are required'}), 400
+
+    if not validate_pin(pin):
+        return jsonify({'error': 'PIN must be exactly 4 digits'}), 400
+
+    if pin != confirm_pin:
+        return jsonify({'error': 'PIN and confirm PIN do not match'}), 400
+
+    existing = Customer.query.filter_by(phone=phone).first()
+    if existing:
+        return jsonify({'error': 'An account with this phone number already exists'}), 409
+
+    pin_hash = generate_password_hash(pin)
+    token = secrets.token_urlsafe(32)
+    customer = Customer(
+        full_name=full_name,
+        phone=phone,
+        email=payload.get('email') or None,
+        pin_hash=pin_hash,
+        auth_token=token,
+    )
+    db.session.add(customer)
+    db.session.flush()
+
+    loyalty_account = LoyaltyAccount(
+        customer_id=customer.id,
+        available_points=0,
+        total_earned=0,
+        total_redeemed=0,
+    )
+    db.session.add(loyalty_account)
+    db.session.commit()
+
+    return jsonify({
+        'message': 'Registration successful',
+        'token': token,
+        'customer': customer.to_dict(),
+    }), 201
+
+
+@customer_auth_bp.post('/login')
+def login_customer():
+    payload = request.get_json(silent=True) or {}
+    phone = normalize_phone(payload.get('phone') or '')
+    pin = (payload.get('pin') or '').strip()
+
+    if not all([phone, pin]):
+        return jsonify({'error': 'phone and pin are required'}), 400
+
+    if not validate_pin(pin):
+        return jsonify({'error': 'PIN must be exactly 4 digits'}), 400
+
+    customer = Customer.query.filter_by(phone=phone).first()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Invalid credentials'}), 401
+
+    if not check_password_hash(customer.pin_hash, pin):
+        return jsonify({'error': 'Invalid credentials'}), 401
+
+    token = secrets.token_urlsafe(32)
+    customer.auth_token = token
+    customer.updated_at = datetime.utcnow()
+    db.session.commit()
+
+    loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    return jsonify({
+        'message': 'Login successful',
+        'token': token,
+        'customer': customer.to_dict(),
+        'loyalty': loyalty_account.to_dict() if loyalty_account else None,
+    }), 200
+
+
+@customer_auth_bp.post('/change-pin')
+def change_pin():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+
+    payload = request.get_json(silent=True) or {}
+    current_pin = (payload.get('current_pin') or '').strip()
+    new_pin = (payload.get('new_pin') or '').strip()
+    confirm_pin = (payload.get('confirm_pin') or '').strip()
+
+    if not all([current_pin, new_pin, confirm_pin]):
+        return jsonify({'error': 'current_pin, new_pin, and confirm_pin are required'}), 400
+
+    if not validate_pin(new_pin):
+        return jsonify({'error': 'New PIN must be exactly 4 digits'}), 400
+
+    if new_pin != confirm_pin:
+        return jsonify({'error': 'New PIN and confirm PIN do not match'}), 400
+
+    customer = get_customer_from_token(token)
+    if not customer:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    if not check_password_hash(customer.pin_hash, current_pin):
+        return jsonify({'error': 'Current PIN is incorrect'}), 400
+
+    customer.pin_hash = generate_password_hash(new_pin)
+    customer.updated_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({'message': 'PIN changed successfully'}), 200
+
+
+@customer_auth_bp.get('/me')
+def get_customer():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+
+    customer = get_customer_from_token(token)
+    if not customer:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    return jsonify({
+        'customer': customer.to_dict(),
+        'loyalty': loyalty_account.to_dict() if loyalty_account else None,
+    }), 200
+
+
+@customer_auth_bp.post('/logout')
+def logout_customer():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+
+    customer = get_customer_from_token(token)
+    if customer:
+        customer.auth_token = None
+        db.session.commit()
+
+    return jsonify({'message': 'Logged out successfully'}), 200

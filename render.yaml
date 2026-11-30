@@ -3,8 +3,8 @@ services:
     name: pazuri-backend
     runtime: python
     rootDir: pazurifishcom/backend
-    buildCommand: bash build.sh
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2  # rebuild --threads 2 --timeout 120  # redeploy
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --threads 2 --timeout 120
     envVars:
       - key: DATABASE_URL
         fromDatabase:
@@ -14,3 +14,9 @@ services:
         generateValue: true
       - key: JWT_SECRET_KEY
         generateValue: true
+      - key: FLASK_ENV
+        value: production
+      - key: CORS_ORIGINS
+        value: "http://localhost:5173,http://localhost:4173,http://localhost:4174,http://127.0.0.1:5173,http://127.0.0.1:4173,http://192.168.100.34:4173"
+      - key: FRONTEND_URL
+        value: "https://pazurifish.com"
