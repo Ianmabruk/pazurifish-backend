@@ -3,6 +3,38 @@ import os
 from app import create_app
 
 
+def test_production_cors_preflight():
+    app = create_app()
+    client = app.test_client()
+
+    response = client.options(
+        '/api/products',
+        headers={
+            'Origin': 'https://pazurifish.com',
+            'Access-Control-Request-Method': 'GET',
+            'Access-Control-Request-Headers': 'accept,authorization,content-type',
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers['Access-Control-Allow-Origin'] == 'https://pazurifish.com'
+    assert 'GET' in response.headers['Access-Control-Allow-Methods']
+    allowed_headers = response.headers['Access-Control-Allow-Headers'].lower()
+    assert 'authorization' in allowed_headers
+    assert 'content-type' in allowed_headers
+
+
+def test_unapproved_cors_origin_is_not_returned():
+    app = create_app()
+    client = app.test_client()
+
+    response = client.get(
+        '/api/products',
+        headers={'Origin': 'https://unapproved.example'},
+    )
+    assert response.status_code == 200
+    assert 'Access-Control-Allow-Origin' not in response.headers
+
+
 def test_health_check():
     app = create_app()
     client = app.test_client()

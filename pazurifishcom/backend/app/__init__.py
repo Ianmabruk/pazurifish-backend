@@ -2,7 +2,8 @@ import os
 import json
 from datetime import datetime, timedelta
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
+from werkzeug.exceptions import HTTPException
 from flask_cors import CORS
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
@@ -265,38 +266,60 @@ def create_app():
 
     db.init_app(app)
 
-    production_origins = [
-        "https://test.pazurifish.com",  # debug
+    cors_origins = [
         'https://pazurifish.com',
         'https://www.pazurifish.com',
-        'https://pazurifish2026.netlify.app',
     ]
-    default_dev_origins = (
-        'http://localhost:5173,http://localhost:4173,http://localhost:4174,'
-        'http://127.0.0.1:5173,http://127.0.0.1:4173,'
-        'http://192.168.100.34:4173'
-    )
-    dev_origins = [
-        origin.strip()
-        for origin in os.getenv('CORS_ORIGINS', default_dev_origins).split(',')
-        if origin.strip()
-    ]
-    frontend_origin = os.getenv('FRONTEND_URL', '').strip().rstrip('/')
-    cors_origins = production_origins + dev_origins
-    if frontend_origin and frontend_origin not in cors_origins:
-        cors_origins.append(frontend_origin)
-    # For development, allow all origins
-    cors_resources = {r'/api/*': {'origins': cors_origins}}
     if app.debug or os.getenv('FLASK_ENV') == 'development':
-        cors_resources = {r'/api/*': {'origins': '*'}}
+        cors_origins.extend([
+            'http://localhost:5173',
+            'http://localhost:4173',
+            'http://localhost:4174',
+            'http://127.0.0.1:5173',
+            'http://127.0.0.1:4173',
+        ])
+
+    cors_resources = {r'/api/*': {
+        'origins': cors_origins,
+        'methods': ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        'allow_headers': ['Content-Type', 'Authorization', 'Accept'],
+        'supports_credentials': False,
+        'max_age': 86400,
+    }}
     CORS(
         app,
         resources=cors_resources,
         methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allow_headers=['Content-Type', 'Authorization'],
+        allow_headers=['Content-Type', 'Authorization', 'Accept'],
         supports_credentials=False,
-        max_age=86400  # force rebuild v2,
+        max_age=86400,
     )
+
+    @app.after_request
+    def log_api_requests(response):
+        if request.path.startswith('/api/') and (response.status_code >= 400 or request.method != 'GET'):
+            app.logger.warning(
+                'API request completed method=%s path=%s status=%s origin=%s',
+                request.method,
+                request.path,
+                response.status_code,
+                request.headers.get('Origin', '-'),
+            )
+        return response
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(error):
+        if isinstance(error, HTTPException):
+            response = jsonify({'error': error.description}), error.code
+        else:
+            app.logger.exception(
+                'Unhandled API exception method=%s path=%s origin=%s',
+                request.method,
+                request.path,
+                request.headers.get('Origin', '-'),
+            )
+            response = jsonify({'error': 'Internal server error'}), 500
+        return response
 
     with app.app_context():
         db.create_all()
@@ -629,15 +652,6 @@ def create_app():
             return jsonify({'status': 'ok', 'primary': 'healthy'})
         except Exception:
             return jsonify({'status': 'degraded', 'primary': 'offline'}), 503
-
-    @app.route('/api/debug/cors')
-    def debug_cors():
-        return jsonify({
-            'flask_env': os.getenv('FLASK_ENV'),
-            'cors_origins_env': os.getenv('CORS_ORIGINS'),
-            'frontend_url': os.getenv('FRONTEND_URL'),
-            'app_debug': app.debug,
-        })
 
     return app
 
