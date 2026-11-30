@@ -266,6 +266,7 @@ def create_app():
     db.init_app(app)
 
     production_origins = [
+        "https://test.pazurifish.com",  # debug
         'https://pazurifish.com',
         'https://www.pazurifish.com',
         'https://pazurifish2026.netlify.app',
