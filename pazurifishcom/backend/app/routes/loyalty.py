@@ -1,9 +1,10 @@
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func
+from datetime import datetime
 
 from app.extensions import db
 from app.models import (
-    LoyaltyAccount, LoyaltyTransaction, LoyaltySettings,
+    LoyaltyAccount, LoyaltyTransaction, LoyaltySettings, LoyaltyConsent,
     Customer, Order, OrderItem, Product
 )
 
@@ -17,6 +18,27 @@ def get_loyalty_settings():
         db.session.add(settings)
         db.session.commit()
     return settings
+
+
+def get_loyalty_terms():
+    # Default terms - in production, this could be stored in database
+    return {
+        'version': '1.0',
+        'title': 'Pazuri Rewards Programme Terms & Conditions',
+        'intro': 'Welcome to the Pazuri Rewards Programme. By participating, you agree to these terms.',
+        'sections': [
+            {'title': 'Earning Points', 'content': 'Earn 1 point for every KSh 1 spent on eligible purchases. Points are awarded on the net amount after discounts.'},
+            {'title': 'Point Value', 'content': 'Each point is worth KSh 100. Points can be redeemed for discounts on future orders.'},
+            {'title': 'Redemption', 'content': 'Minimum redemption is 1 point. Maximum redemption is 100% of order value. Points are applied at checkout.'},
+            {'title': 'Expiry', 'content': 'Points expire after 365 days of inactivity. You will be notified before points expire.'},
+            {'title': 'Account Management', 'content': 'Your loyalty account is linked to your phone number. Keep your PIN secure. Contact support for account issues.'},
+            {'title': 'Programme Changes', 'content': 'Pazuri Fish reserves the right to modify the programme terms with 30 days notice.'},
+        ],
+        'privacy_policy_url': '/privacy',
+        'terms_conditions_url': '/terms',
+        'decline_button': 'Decline',
+        'accept_button': 'Accept',
+    }
 
 
 @loyalty_bp.get('/overview')
@@ -220,3 +242,110 @@ def earn_points():
         'account': account.to_dict(),
         'transaction': transaction.to_dict(),
     }), 200
+
+
+# Customer-facing: Transaction history
+@loyalty_bp.get('/transactions')
+def loyalty_transactions():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+
+    customer = Customer.query.filter_by(auth_token=token).first()
+    if not customer:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    if not account:
+        return jsonify({'transactions': []})
+
+    page = int(request.args.get('page', 1))
+    per_page = int(request.args.get('per_page', 20))
+
+    query = LoyaltyTransaction.query.filter_by(account_id=account.id).order_by(LoyaltyTransaction.created_at.desc())
+    total = query.count()
+    pages = (total + per_page - 1) // per_page
+    transactions = query.offset((page - 1) * per_page).limit(per_page).all()
+
+    return jsonify({
+        'transactions': [t.to_dict() for t in transactions],
+        'total': total,
+        'pages': pages,
+        'page': page,
+        'per_page': per_page,
+    })
+
+
+# Loyalty Terms
+@loyalty_bp.get('/terms')
+def loyalty_terms():
+    return jsonify({'terms': get_loyalty_terms()})
+
+
+@loyalty_bp.post('/terms/accept')
+def accept_loyalty_terms():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+
+    customer = Customer.query.filter_by(auth_token=token).first()
+    if not customer:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    terms_version = payload.get('terms_version', '1.0')
+
+    account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    if not account:
+        return jsonify({'error': 'Loyalty account not found'}), 404
+
+    consent = LoyaltyConsent.query.filter_by(account_id=account.id, terms_version=terms_version).first()
+    if not consent:
+        consent = LoyaltyConsent(account_id=account.id, terms_version=terms_version)
+        db.session.add(consent)
+
+    consent.accepted = True
+    consent.accepted_at = datetime.utcnow()
+    db.session.commit()
+
+    return jsonify({
+        'message': 'Terms accepted',
+        'consent': consent.to_dict() if hasattr(consent, 'to_dict') else {'id': consent.id, 'accepted': True},
+        'account': account.to_dict(),
+    })
+
+
+@loyalty_bp.post('/terms/decline')
+def decline_loyalty_terms():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+
+    customer = Customer.query.filter_by(auth_token=token).first()
+    if not customer:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    terms_version = payload.get('terms_version', '1.0')
+
+    account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    if not account:
+        return jsonify({'error': 'Loyalty account not found'}), 404
+
+    consent = LoyaltyConsent.query.filter_by(account_id=account.id, terms_version=terms_version).first()
+    if not consent:
+        consent = LoyaltyConsent(account_id=account.id, terms_version=terms_version)
+        db.session.add(consent)
+
+    consent.accepted = False
+    consent.accepted_at = datetime.utcnow()
+    db.session.commit()
+
+    return jsonify({
+        'message': 'Terms declined',
+        'consent': consent.to_dict() if hasattr(consent, 'to_dict') else {'id': consent.id, 'accepted': False},
+        'account': account.to_dict(),
+    })

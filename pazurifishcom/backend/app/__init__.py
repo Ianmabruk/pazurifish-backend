@@ -12,7 +12,7 @@ from werkzeug.security import generate_password_hash
 from app.config import Config
 from app.extensions import db
 from app.models import (
-    AdminUser, AdminSession, Category, Customer, Deal, HeroContent, LoyaltyAccount, LoyaltyRedemption,
+    AdminUser, AdminSession, Category, Customer, Deal, HeroContent, LoyaltyAccount, LoyaltyConsent, LoyaltyRedemption,
     LoyaltySettings, LoyaltyTransaction, MpesaConfig, MpesaTransaction, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Promotion, Sale, SaleItem,
     StockMovement, WhatsAppMessage
@@ -279,20 +279,15 @@ def create_app():
             'http://127.0.0.1:4173',
         ])
 
-    cors_resources = {r'/api/*': {
-        'origins': cors_origins,
-        'methods': ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        'allow_headers': ['Content-Type', 'Authorization', 'Accept'],
-        'supports_credentials': False,
-        'max_age': 86400,
-    }}
     CORS(
         app,
-        resources=cors_resources,
-        methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allow_headers=['Content-Type', 'Authorization', 'Accept'],
-        supports_credentials=False,
-        max_age=86400,
+        resources={r'/api/*': {
+            'origins': cors_origins,
+            'methods': ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+            'allow_headers': ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With'],
+            'supports_credentials': False,
+            'max_age': 86400,
+        }}
     )
 
     @app.after_request

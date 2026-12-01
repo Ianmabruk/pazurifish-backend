@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 
 from app.extensions import db
-from app.models import Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement
+from app.models import Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement, MpesaConfig, MpesaTransaction
 from app.routes.auth import get_authenticated_admin
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
@@ -172,3 +172,51 @@ def payment_report():
     mpesa = sum(float(sale.total) for sale in Sale.query.filter_by(payment_method='M-Pesa').all())
     card = sum(float(sale.total) for sale in Sale.query.filter_by(payment_method='Card').all())
     return jsonify({'report': {'cash': cash, 'mpesa': mpesa, 'card': card, 'other': 0}})
+
+
+# M-Pesa Admin Routes
+@admin_bp.route('/mpesa/config', methods=['GET', 'POST'])
+def admin_mpesa_config():
+    if request.method == 'POST':
+        payload = request.get_json(silent=True) or {}
+        config = MpesaConfig.query.first()
+        if not config:
+            config = MpesaConfig()
+            db.session.add(config)
+
+        config.env = payload.get('env', config.env)
+        config.consumer_key = payload.get('consumer_key', config.consumer_key)
+        config.consumer_secret = payload.get('consumer_secret', config.consumer_secret)
+        config.shortcode = payload.get('shortcode', config.shortcode)
+        config.passkey = payload.get('passkey', config.passkey)
+        config.callback_url = payload.get('callback_url', config.callback_url)
+        config.transaction_type = payload.get('transaction_type', config.transaction_type)
+        config.account_reference = payload.get('account_reference', config.account_reference)
+        config.is_active = bool(payload.get('is_active', config.is_active))
+
+        db.session.commit()
+        return jsonify({'config': config.to_dict()}), 200
+
+    config = MpesaConfig.query.first()
+    return jsonify({'config': config.to_dict() if config else MpesaConfig.DEFAULTS})
+
+
+@admin_bp.post('/mpesa/reconcile')
+def admin_mpesa_reconcile():
+    payload = request.get_json(silent=True) or {}
+    checkout_request_id = payload.get('checkout_request_id')
+    if not checkout_request_id:
+        return jsonify({'error': 'checkout_request_id is required'}), 400
+
+    transaction = MpesaTransaction.query.filter_by(checkout_request_id=checkout_request_id).first()
+    if not transaction:
+        return jsonify({'error': 'Transaction not found'}), 404
+
+    return jsonify({
+        'query_result': {
+            'checkout_request_id': transaction.checkout_request_id,
+            'result_code': transaction.result_code,
+            'result_desc': transaction.result_desc,
+        },
+        'transaction': transaction.to_dict(),
+    })

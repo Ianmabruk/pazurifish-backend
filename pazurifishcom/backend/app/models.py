@@ -625,6 +625,33 @@ class LoyaltyRedemption(db.Model):
         }
 
 
+class LoyaltyConsent(db.Model):
+    __tablename__ = 'loyalty_consent'
+
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('loyalty_accounts.id'), nullable=False)
+    terms_version = db.Column(db.String(40), default='1.0')
+    accepted = db.Column(db.Boolean, default=False)
+    accepted_at = db.Column(db.DateTime)
+    ip_address = db.Column(db.String(80))
+    user_agent = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    account = db.relationship('LoyaltyAccount', backref=db.backref('consents', lazy=True))
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'account_id': self.account_id,
+            'terms_version': self.terms_version,
+            'accepted': self.accepted,
+            'accepted_at': self.accepted_at.isoformat() if self.accepted_at else None,
+            'ip_address': self.ip_address,
+            'user_agent': self.user_agent,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class LoyaltySettings(db.Model):
     __tablename__ = 'loyalty_settings'
 
