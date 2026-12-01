@@ -11,7 +11,16 @@ products_bp = Blueprint('products', __name__, url_prefix='/api')
 
 @products_bp.get('/products')
 def get_products():
-    products = [product.to_dict() for product in Product.query.filter_by(is_available=True).order_by(Product.name.asc()).all()]
+    category_aliases = {
+        'Raw Fish Butchery': 'Fish Butchery',
+        'Fish & Craft Kitchen': 'Kitchen',
+        'Others': 'Drinks',
+    }
+    products = []
+    for product in Product.query.filter_by(is_available=True).order_by(Product.name.asc()).all():
+        product_data = product.to_dict()
+        product_data['category'] = category_aliases.get(product_data['category'], product_data['category'])
+        products.append(product_data)
     return jsonify({'products': products})
 
 
@@ -34,8 +43,12 @@ def create_product():
     if missing:
         return jsonify({'error': f'Missing required fields: {missing}'}), 400
 
+    sku = payload.get('sku') or f"PF-{Product.query.count() + 1:04d}"
+    if Product.query.filter_by(sku=sku).first():
+        return jsonify({'error': 'A product with this SKU already exists.'}), 409
+
     product = Product(
-        sku=payload.get('sku') or f"PF-{Product.query.count() + 1:04d}",
+        sku=sku,
         name=payload['name'],
         description=payload['description'],
         specifications=payload.get('specifications', ''),

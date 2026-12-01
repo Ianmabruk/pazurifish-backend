@@ -267,6 +267,8 @@ def ensure_schema_compatibility():
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
+    if os.getenv('PYTEST_CURRENT_TEST'):
+        app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
 
     db.init_app(app)
 
@@ -336,7 +338,7 @@ def create_app():
                     name='Fresh Whole Tilapia',
                     description='Fresh whole tilapia, selected for your table.',
                     specifications='Lake Victoria fresh catch; ideal for grilling, frying and stews; locally sourced.',
-                    category='Fish Butchery',
+                    category='Raw Fish Butchery',
                     selling_price=650,
                     cost_price=480,
                     unit='per kg',
@@ -350,7 +352,7 @@ def create_app():
                     name='Fresh Juice',
                     description='Refreshing fruit juice to pair with your fish meal.',
                     specifications='Prepared daily with fresh ingredients for a crisp, clean finish.',
-                    category='Drinks',
+                    category='Others',
                     selling_price=250,
                     cost_price=150,
                     unit='per bottle',
@@ -364,7 +366,7 @@ def create_app():
                     name='Tilapia Fillet',
                     description='Convenient fillets for everyday cooking.',
                     specifications='Cleaned, portioned and ready for quick prep at home or in the kitchen.',
-                    category='Fish Butchery',
+                    category='Raw Fish Butchery',
                     selling_price=1100,
                     cost_price=810,
                     unit='per kg',
@@ -378,7 +380,7 @@ def create_app():
                     name='Fish Fingers',
                     description='Easy-to-prepare fish portions.',
                     specifications='Lightly seasoned and ideal for quick family meals.',
-                    category='Fish Butchery',
+                    category='Raw Fish Butchery',
                     selling_price=750,
                     cost_price=520,
                     unit='per pack',
@@ -392,7 +394,7 @@ def create_app():
                     name='Grilled Tilapia',
                     description='A freshly prepared kitchen favourite.',
                     specifications='Perfectly grilled and served ready for immediate dining.',
-                    category='Kitchen',
+                    category='Fish & Craft Kitchen',
                     selling_price=1200,
                     cost_price=870,
                     unit='per serving',
@@ -407,7 +409,7 @@ def create_app():
                     name='Fish and Chips',
                     description='A satisfying classic meal.',
                     specifications='Crisp golden chips paired with fresh fish for a favourite comfort meal.',
-                    category='Kitchen',
+                    category='Fish & Craft Kitchen',
                     selling_price=950,
                     cost_price=680,
                     unit='per serving',
@@ -436,7 +438,7 @@ def create_app():
                     name='Fresh Nile Perch',
                     description='Quality Nile perch, prepared to order.',
                     specifications='Premium fillets and cuts for family meals and restaurant use.',
-                    category='Fish Butchery',
+                    category='Raw Fish Butchery',
                     selling_price=850,
                     cost_price=620,
                     unit='per kg',
@@ -449,27 +451,27 @@ def create_app():
             db.session.add_all(default_products)
 
         category_products = [
-            ('PF-FISH-01', 'Fresh Whole Tilapia', 'Fish Butchery', 'Whole Lake Victoria tilapia, cleaned and prepared to order.', 760, 'per kg', '/images/categories/fish-butchery/tilapia.jpg'),
-            ('PF-FISH-02', 'Fresh Nile Perch Fillet', 'Fish Butchery', 'Boneless Nile perch fillet, portioned for easy cooking.', 1250, 'per kg', '/images/categories/fish-butchery/nile-perch.jpg'),
-            ('PF-FISH-03', 'Fresh Fish Cuts', 'Fish Butchery', 'A selection of fresh fish cuts, ready for your preferred recipe.', 850, 'per kg', '/images/categories/fish-butchery/fish-cuts.jpg'),
+            ('PF-FISH-01', 'Fresh Whole Tilapia', 'Raw Fish Butchery', 'Whole Lake Victoria tilapia, cleaned and prepared to order.', 760, 'per kg', '/images/categories/fish-butchery/tilapia.jpg'),
+            ('PF-FISH-02', 'Fresh Nile Perch Fillet', 'Raw Fish Butchery', 'Boneless Nile perch fillet, portioned for easy cooking.', 1250, 'per kg', '/images/categories/fish-butchery/nile-perch.jpg'),
+            ('PF-FISH-03', 'Fresh Fish Cuts', 'Raw Fish Butchery', 'A selection of fresh fish cuts, ready for your preferred recipe.', 850, 'per kg', '/images/categories/fish-butchery/fish-cuts.jpg'),
             ('PF-COMBO-01', 'Family Seafood Feast', 'Combos', 'A shareable seafood selection with fresh fish and sides.', 3200, 'per combo', '/images/categories/combos/family-feast.jpg'),
             ('PF-COMBO-02', 'Tilapia and Perch Duo', 'Combos', 'A fresh pairing of tilapia and Nile perch for the table.', 2800, 'per combo', '/images/categories/combos/grill-box.jpg'),
             ('PF-COMBO-03', 'Grill Night Seafood Box', 'Combos', 'A mix of grill-ready seafood portions for a family meal.', 3500, 'per box', '/images/categories/combos/supper-bundle.jpg'),
             ('PF-COMBO-04', 'Fish Supper Bundle', 'Combos', 'Fresh fish portions paired with a classic side.', 1950, 'per combo', '/images/products/fish-and-chips.jpg'),
             ('PF-COMBO-05', 'Lake Catch Sharing Pack', 'Combos', 'A selection of Lake Victoria fish cuts to share.', 2600, 'per pack', '/images/products/family-combo.jpg'),
             ('PF-COMBO-06', 'Weekend Seafood Mix', 'Combos', 'A varied seafood selection prepared for weekend cooking.', 3000, 'per combo', '/images/products/fresh-fish.jpg'),
-            ('PF-KITCHEN-01', 'Grilled Tilapia Meal', 'Kitchen', 'A freshly grilled tilapia meal, served with a choice of sides.', 1450, 'per serving', '/images/categories/kitchen/grilled-tilapia.jpg'),
-            ('PF-KITCHEN-02', 'Fish and Chips', 'Kitchen', 'Crisp golden chips served with freshly prepared fish.', 1050, 'per serving', '/images/categories/kitchen/fish-and-chips.jpg'),
-            ('PF-KITCHEN-03', 'Pan-Seared Nile Perch', 'Kitchen', 'Tender Nile perch, pan-seared and served ready to enjoy.', 1650, 'per serving', '/images/categories/kitchen/pan-seared-perch.jpg'),
-            ('PF-KITCHEN-04', 'Crispy Fish Fillet Plate', 'Kitchen', 'A golden fish fillet plate prepared fresh to order.', 1250, 'per serving', '/images/products/fish-cuts.jpg'),
-            ('PF-KITCHEN-05', 'Seafood Rice Bowl', 'Kitchen', 'A hearty seafood bowl with seasoned rice and fresh vegetables.', 1350, 'per serving', '/images/products/kitchen-meal.jpg'),
-            ('PF-KITCHEN-06', 'Family Fish Platter', 'Kitchen', 'A prepared fish platter designed for sharing.', 2400, 'per platter', '/images/products/family-combo.jpg'),
-            ('PF-DRINK-01', 'Tropical Fruit Cooler', 'Drinks', 'A chilled fruit cooler with a bright, tropical finish.', 280, 'per bottle', '/images/categories/drinks/tropical-cooler.jpg'),
-            ('PF-DRINK-02', 'Orange Sunrise Juice', 'Drinks', 'A bright orange juice served chilled.', 300, 'per bottle', '/images/categories/drinks/orange-juice.jpg'),
-            ('PF-DRINK-03', 'Iced Hibiscus Cooler', 'Drinks', 'A refreshing hibiscus cooler with a hint of citrus.', 280, 'per glass', '/images/categories/drinks/hibiscus-cooler.jpg'),
-            ('PF-DRINK-04', 'Tropical Smoothie', 'Drinks', 'A smooth tropical fruit blend, served cold.', 350, 'per bottle', '/images/categories/drinks/tropical-smoothie.jpg'),
-            ('PF-DRINK-05', 'Lemon Mint Cooler', 'Drinks', 'A cool lemon and mint drink for a refreshing pairing.', 280, 'per glass', '/images/categories/drinks/lemon-mint.jpg'),
-            ('PF-DRINK-06', 'Passion Fruit Juice', 'Drinks', 'A chilled passion fruit juice with a tangy finish.', 300, 'per bottle', '/images/categories/drinks/passion-fruit.jpg'),
+            ('PF-KITCHEN-01', 'Grilled Tilapia Meal', 'Fish & Craft Kitchen', 'A freshly grilled tilapia meal, served with a choice of sides.', 1450, 'per serving', '/images/categories/kitchen/grilled-tilapia.jpg'),
+            ('PF-KITCHEN-02', 'Fish and Chips', 'Fish & Craft Kitchen', 'Crisp golden chips served with freshly prepared fish.', 1050, 'per serving', '/images/categories/kitchen/fish-and-chips.jpg'),
+            ('PF-KITCHEN-03', 'Pan-Seared Nile Perch', 'Fish & Craft Kitchen', 'Tender Nile perch, pan-seared and served ready to enjoy.', 1650, 'per serving', '/images/categories/kitchen/pan-seared-perch.jpg'),
+            ('PF-KITCHEN-04', 'Crispy Fish Fillet Plate', 'Fish & Craft Kitchen', 'A golden fish fillet plate prepared fresh to order.', 1250, 'per serving', '/images/products/fish-cuts.jpg'),
+            ('PF-KITCHEN-05', 'Seafood Rice Bowl', 'Fish & Craft Kitchen', 'A hearty seafood bowl with seasoned rice and fresh vegetables.', 1350, 'per serving', '/images/products/kitchen-meal.jpg'),
+            ('PF-KITCHEN-06', 'Family Fish Platter', 'Fish & Craft Kitchen', 'A prepared fish platter designed for sharing.', 2400, 'per platter', '/images/products/family-combo.jpg'),
+            ('PF-DRINK-01', 'Tropical Fruit Cooler', 'Others', 'A chilled fruit cooler with a bright, tropical finish.', 280, 'per bottle', '/images/categories/drinks/tropical-cooler.jpg'),
+            ('PF-DRINK-02', 'Orange Sunrise Juice', 'Others', 'A bright orange juice served chilled.', 300, 'per bottle', '/images/categories/drinks/orange-juice.jpg'),
+            ('PF-DRINK-03', 'Iced Hibiscus Cooler', 'Others', 'A refreshing hibiscus cooler with a hint of citrus.', 280, 'per glass', '/images/categories/drinks/hibiscus-cooler.jpg'),
+            ('PF-DRINK-04', 'Tropical Smoothie', 'Others', 'A smooth tropical fruit blend, served cold.', 350, 'per bottle', '/images/categories/drinks/tropical-smoothie.jpg'),
+            ('PF-DRINK-05', 'Lemon Mint Cooler', 'Others', 'A cool lemon and mint drink for a refreshing pairing.', 280, 'per glass', '/images/categories/drinks/lemon-mint.jpg'),
+            ('PF-DRINK-06', 'Passion Fruit Juice', 'Others', 'A chilled passion fruit juice with a tangy finish.', 300, 'per bottle', '/images/categories/drinks/passion-fruit.jpg'),
         ]
         seeded_products_by_sku = {sku: details for sku, *details in category_products}
         legacy_skus = [sku.replace('PF-', 'DEMO-', 1) for sku, *_ in category_products]
@@ -484,12 +486,12 @@ def create_app():
             product.sku = category_sku
             product.description = seeded_products_by_sku[category_sku][2]
             product.specifications = 'Prepared and packed for customer orders.'
-            if product.category == 'Kitchen' and not product.serving_sizes:
+            if product.category == 'Fish & Craft Kitchen' and not product.serving_sizes:
                 product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
             existing_skus.add(category_sku)
 
         db.session.flush()
-        for category in ('Fish Butchery', 'Combos', 'Kitchen', 'Drinks'):
+        for category in ('Raw Fish Butchery', 'Combos', 'Fish & Craft Kitchen', 'Others'):
             category_stock = Product.query.filter(
                 db.func.lower(Product.category) == category.lower(),
                 Product.is_available.is_(True),
@@ -609,22 +611,12 @@ def create_app():
 
         if Category.query.count() == 0:
             default_categories = [
-                Category(name='Fish Butchery', image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
-                Category(name='Kitchen', image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
+                Category(name='Raw Fish Butchery', image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
+                Category(name='Fish & Craft Kitchen', image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
                 Category(name='Combos', image_url='https://images.unsplash.com/photo-1515516969-d4008cc6241a?auto=format&fit=crop&w=900&q=80', display_order=2, is_active=True, show_on_homepage=True),
-                Category(name='Drinks', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=3, is_active=True, show_on_homepage=True),
-                Category(name='Other', image_url='/images/products/fresh-fish.jpg', display_order=4, is_active=True, show_on_homepage=True),
+                Category(name='Others', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=3, is_active=True, show_on_homepage=True),
             ]
             db.session.add_all(default_categories)
-
-        if Category.query.filter(db.func.lower(Category.name) == 'other').first() is None:
-            db.session.add(Category(
-                name='Other',
-                image_url='/images/products/fresh-fish.jpg',
-                display_order=4,
-                is_active=True,
-                show_on_homepage=True,
-            ))
 
         db.session.commit()
 
