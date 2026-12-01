@@ -107,8 +107,9 @@ def ensure_schema_compatibility():
             order.tracking_number = f"PAZ-{order.created_at.strftime('%Y%m%d') if order.created_at else datetime.utcnow().strftime('%Y%m%d')}-{order.id:06d}"
         db.session.commit()
 
-    # New tables for promotions, loyalty, M-Pesa (SQLite compatible)
-    new_tables = {
+    # New tables for promotions, loyalty, M-Pesa (use SQLAlchemy models for dialect-aware creation)
+    # Raw SQL creation is SQLite-specific; rely on db.create_all() for PostgreSQL
+    new_tables_sqlite = {
         'promotions': '''
             CREATE TABLE IF NOT EXISTS promotions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,10 +255,13 @@ def ensure_schema_compatibility():
         ''',
     }
 
-    for table_name, ddl in new_tables.items():
-        if table_name not in tables:
-            with db.engine.begin() as conn:
-                conn.execute(text(ddl))
+    # Only run raw SQLite DDL for SQLite databases
+    dialect = db.engine.dialect.name
+    if dialect == 'sqlite':
+        for table_name, ddl in new_tables_sqlite.items():
+            if table_name not in tables:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
 
 
 def create_app():
