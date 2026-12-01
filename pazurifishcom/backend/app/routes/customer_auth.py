@@ -6,22 +6,9 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
 from app.models import Customer, LoyaltyAccount, LoyaltySettings
+from app.phone_numbers import normalize_kenyan_phone
 
 customer_auth_bp = Blueprint('customer_auth', __name__, url_prefix='/api/customer')
-
-
-def normalize_phone(phone: str) -> str:
-    """Normalize Kenyan phone numbers to 254XXXXXXXXX format."""
-    if not phone:
-        return ''
-    phone = re.sub(r'[^0-9]', '', phone.strip())
-    if phone.startswith('254'):
-        return phone
-    if phone.startswith('0'):
-        return '254' + phone[1:]
-    if phone.startswith('7') or phone.startswith('1'):
-        return '254' + phone
-    return phone
 
 
 def validate_pin(pin: str) -> bool:
@@ -38,12 +25,14 @@ def get_customer_from_token(token: str):
 def register_customer():
     payload = request.get_json(silent=True) or {}
     full_name = (payload.get('full_name') or payload.get('name') or '').strip()
-    phone = normalize_phone(payload.get('phone') or '')
+    phone = normalize_kenyan_phone(payload.get('phone') or '')
     pin = (payload.get('pin') or '').strip()
     confirm_pin = (payload.get('confirm_pin') or '').strip()
 
     if not all([full_name, phone, pin]):
         return jsonify({'error': 'full_name, phone, and pin are required'}), 400
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
 
     if not validate_pin(pin):
         return jsonify({'error': 'PIN must be exactly 4 digits'}), 400
@@ -80,17 +69,20 @@ def register_customer():
         'message': 'Registration successful',
         'token': token,
         'customer': customer.to_dict(),
+        'loyalty': loyalty_account.to_dict(),
     }), 201
 
 
 @customer_auth_bp.post('/login')
 def login_customer():
     payload = request.get_json(silent=True) or {}
-    phone = normalize_phone(payload.get('phone') or '')
+    phone = normalize_kenyan_phone(payload.get('phone') or '')
     pin = (payload.get('pin') or '').strip()
 
     if not all([phone, pin]):
         return jsonify({'error': 'phone and pin are required'}), 400
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
 
     if not validate_pin(pin):
         return jsonify({'error': 'PIN must be exactly 4 digits'}), 400

@@ -3,9 +3,10 @@ from datetime import datetime
 from flask import Blueprint, jsonify, request
 
 from app.extensions import db
-
-from app.extensions import db
 from app.models import Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement
+from app.loyalty_redemptions import LoyaltyRedemptionError, apply_points_to_order, customer_from_request
+from app.phone_numbers import normalize_kenyan_phone
+from app.routes.auth import get_authenticated_admin
 
 orders_bp = Blueprint('orders', __name__, url_prefix='/api')
 
@@ -40,9 +41,23 @@ def create_order():
             return jsonify({'order': existing.to_dict(), 'duplicate': True}), 200
 
     name = str(customer.get('name') or customer.get('full_name') or '').strip()
-    phone = str(customer.get('phone') or customer.get('mobile') or '').strip()
+    phone = normalize_kenyan_phone(customer.get('phone') or customer.get('mobile') or '')
     if not name or not phone:
-        return jsonify({'error': 'Customer name and phone are required.'}), 400
+        return jsonify({'error': 'Customer name and a valid Kenyan mobile number are required.'}), 400
+    raw_loyalty_points = payload.get('loyalty_points', 0)
+    if isinstance(raw_loyalty_points, bool):
+        return jsonify({'error': 'Loyalty points must be a whole number.'}), 400
+    try:
+        loyalty_points = int(raw_loyalty_points or 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Loyalty points must be a whole number.'}), 400
+    if loyalty_points < 0:
+        return jsonify({'error': 'Loyalty points cannot be negative.'}), 400
+    loyalty_customer = None
+    if loyalty_points:
+        loyalty_customer = customer_from_request()
+        if loyalty_customer is None:
+            return jsonify({'error': 'Sign in to your loyalty account to use points.'}), 401
 
     subtotal = 0.0
     prepared_items = []
@@ -60,7 +75,11 @@ def create_order():
             return jsonify({'error': f"{product.name} is currently unavailable."}), 400
         if quantity > product.stock_quantity:
             return jsonify({'error': f"Only {product.stock_quantity} units of {product.name} are available."}), 400
-        unit_price = float(item.get('price', product.selling_price))
+        unit_price = float(
+            product.discount_price
+            if product.discount_price is not None and 0 < product.discount_price < product.selling_price
+            else product.selling_price
+        )
         line_total = unit_price * quantity
         subtotal += line_total
         prepared_items.append({
@@ -89,6 +108,13 @@ def create_order():
     )
     db.session.add(order)
     db.session.flush()
+    if loyalty_points:
+        try:
+            apply_points_to_order(loyalty_customer, order, loyalty_points)
+        except LoyaltyRedemptionError as redemption_error:
+            db.session.rollback()
+            return jsonify({'error': str(redemption_error)}), 400
+
     db.session.add(OrderStatusUpdate(
         order_id=order.id,
         status='PENDING_CONFIRMATION',
@@ -125,6 +151,9 @@ def create_order():
 
 @orders_bp.post('/pos/sales')
 def create_pos_sale():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
     payload = request.get_json(silent=True) or {}
     items = payload.get('items', [])
     if not items:
@@ -140,20 +169,27 @@ def create_pos_sale():
         quantity = int(item.get('quantity', 0) or 0)
         if quantity <= 0:
             return jsonify({'error': 'Item quantity must be greater than zero.'}), 400
-        if quantity > product.stock_quantity:
+        if not product.is_available or quantity > product.stock_quantity:
             return jsonify({'error': f"Only {product.stock_quantity} units of {product.name} are available."}), 400
-        unit_price = float(item.get('price', product.selling_price))
+        unit_price = float(
+            product.discount_price
+            if product.discount_price is not None and 0 < product.discount_price < product.selling_price
+            else product.selling_price
+        )
         line_total = unit_price * quantity
         subtotal += line_total
         prepared_items.append({'product': product, 'quantity': quantity, 'unit_price': unit_price, 'line_total': line_total})
 
+    discount = float(payload.get('discount', 0) or 0)
+    if discount < 0 or discount > subtotal:
+        return jsonify({'error': 'Discount must be between zero and the sale subtotal.'}), 400
     sale = Sale(
         receipt_number=next_receipt_number(),
-        cashier_id=str(payload.get('cashier_id') or 'cashier'),
+        cashier_id=str(admin.id),
         source='POS',
         subtotal=subtotal,
-        discount=float(payload.get('discount', 0) or 0),
-        total=float(payload.get('total', subtotal) or subtotal),
+        discount=discount,
+        total=subtotal - discount,
         payment_method=str(payload.get('payment_method') or 'Cash'),
         payment_reference=str(payload.get('payment_reference') or ''),
         sale_status='COMPLETED',

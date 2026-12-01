@@ -4,6 +4,7 @@ import os
 
 from app.extensions import db
 from app.models import MpesaTransaction, MpesaConfig, Order
+from app.phone_numbers import normalize_kenyan_phone
 
 mpesa_bp = Blueprint('mpesa', __name__, url_prefix='/api/mpesa')
 
@@ -19,13 +20,9 @@ def initiate_stk_push():
     if not phone or amount <= 0:
         return jsonify({'error': 'phone and amount are required'}), 400
 
-    # Normalize phone
-    import re
-    phone = re.sub(r'[^0-9]', '', phone)
-    if phone.startswith('0'):
-        phone = '254' + phone[1:]
-    elif not phone.startswith('254'):
-        phone = '254' + phone
+    phone = normalize_kenyan_phone(phone)
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
 
     # Get M-Pesa config
     config = MpesaConfig.query.first()

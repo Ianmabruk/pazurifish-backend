@@ -1,4 +1,5 @@
 import json
+import math
 
 from flask import Blueprint, jsonify, request
 
@@ -7,6 +8,22 @@ from app.models import Product
 from app.routes.auth import get_authenticated_admin
 
 products_bp = Blueprint('products', __name__, url_prefix='/api')
+
+
+def parse_non_negative_number(value, field_name, integer=False, allow_none=False):
+    if allow_none and value in (None, ''):
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f'{field_name} must be a non-negative number.')
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f'{field_name} must be a non-negative number.') from error
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f'{field_name} must be a non-negative number.')
+    if integer and not number.is_integer():
+        raise ValueError(f'{field_name} must be a whole number.')
+    return int(number) if integer else number
 
 
 @products_bp.get('/products')
@@ -43,6 +60,15 @@ def create_product():
     if missing:
         return jsonify({'error': f'Missing required fields: {missing}'}), 400
 
+    try:
+        selling_price = parse_non_negative_number(payload['selling_price'], 'selling_price')
+        cost_price = parse_non_negative_number(payload.get('cost_price') if payload.get('cost_price') not in (None, '') else 0, 'cost_price')
+        stock_quantity = parse_non_negative_number(payload.get('stock_quantity') if payload.get('stock_quantity') not in (None, '') else 0, 'stock_quantity', integer=True)
+        minimum_stock = parse_non_negative_number(payload.get('minimum_stock') if payload.get('minimum_stock') not in (None, '') else 0, 'minimum_stock', integer=True)
+        discount_price = parse_non_negative_number(payload.get('discount_price'), 'discount_price', allow_none=True)
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
+
     sku = payload.get('sku') or f"PF-{Product.query.count() + 1:04d}"
     if Product.query.filter_by(sku=sku).first():
         return jsonify({'error': 'A product with this SKU already exists.'}), 409
@@ -53,16 +79,16 @@ def create_product():
         description=payload['description'],
         specifications=payload.get('specifications', ''),
         category=payload['category'],
-        selling_price=float(payload['selling_price']),
-        cost_price=float(payload.get('cost_price', 0) or 0),
+        selling_price=selling_price,
+        cost_price=cost_price,
         unit=payload['unit'],
         image_url=payload.get('image_url') or payload.get('image') or '',
-        stock_quantity=int(payload.get('stock_quantity', 0) or 0),
-        minimum_stock=int(payload.get('minimum_stock', 0) or 0),
+        stock_quantity=stock_quantity,
+        minimum_stock=minimum_stock,
         is_available=bool(payload.get('is_available', True)),
         featured=bool(payload.get('featured', False)),
         status=str(payload.get('status', 'Active')),
-        discount_price=float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None,
+        discount_price=discount_price,
         serving_sizes=json.dumps(payload.get('serving_sizes', []) if isinstance(payload.get('serving_sizes', []), list) else []),
     )
     db.session.add(product)
@@ -83,27 +109,51 @@ def manage_product(product_id):
         return jsonify({'deleted': True, 'id': product_id})
 
     payload = request.get_json(silent=True) or {}
+    numeric_updates = {}
+    numeric_fields = (
+        ('selling_price', False, False),
+        ('cost_price', False, False),
+        ('stock_quantity', True, False),
+        ('minimum_stock', True, False),
+        ('discount_price', False, True),
+    )
+    try:
+        for field_name, integer, allow_none in numeric_fields:
+            if field_name in payload:
+                current = payload[field_name]
+                if current is None and not allow_none:
+                    return jsonify({'error': f'{field_name} must be a non-negative number.'}), 400
+                numeric_updates[field_name] = parse_non_negative_number(
+                    current,
+                    field_name,
+                    integer=integer,
+                    allow_none=allow_none,
+                )
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
+
+    if 'sku' in payload and payload['sku'] != product.sku:
+        if not payload['sku'] or Product.query.filter_by(sku=payload['sku']).first():
+            return jsonify({'error': 'A product with this SKU already exists.'}), 409
+
     product.name = payload.get('name', product.name)
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
     product.category = payload.get('category', product.category)
-    product.selling_price = float(payload.get('selling_price', product.selling_price) or product.selling_price)
-    product.cost_price = float(payload.get('cost_price', product.cost_price) or product.cost_price)
+    for field_name, value in numeric_updates.items():
+        setattr(product, field_name, value)
     product.unit = payload.get('unit', product.unit)
     product.image_url = payload.get('image_url') or payload.get('image') or product.image_url
-    product.stock_quantity = int(payload.get('stock_quantity', product.stock_quantity) or product.stock_quantity)
-    product.minimum_stock = int(payload.get('minimum_stock', product.minimum_stock) or product.minimum_stock)
     product.is_available = bool(payload.get('is_available', product.is_available))
     if 'featured' in payload:
         product.featured = bool(payload['featured'])
     if 'status' in payload:
         product.status = str(payload['status'])
-    if 'discount_price' in payload:
-        product.discount_price = float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None
     if 'serving_sizes' in payload:
         sizes = payload['serving_sizes']
         product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
-    product.sku = payload.get('sku', product.sku)
+    if 'sku' in payload:
+        product.sku = payload['sku']
     db.session.commit()
     return jsonify({'product': product.to_dict()})
 

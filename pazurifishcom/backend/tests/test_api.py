@@ -1,6 +1,8 @@
 import os
 
 from app import create_app
+from app.extensions import db
+from app.models import LoyaltyAccount, LoyaltySettings, Product
 
 
 def test_production_cors_preflight():
@@ -147,6 +149,167 @@ def test_admin_login_requires_valid_credentials():
     assert good_response.status_code == 200
     payload = good_response.get_json()
     assert 'token' in payload
+    token = payload['token']
+    assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {token}'}).status_code == 200
+    assert client.post('/api/auth/logout', headers={'Authorization': f'Bearer {token}'}).status_code == 200
+    assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {token}'}).status_code == 401
+
+
+def test_customer_registration_creates_loyalty_account_and_normalizes_kenyan_phone():
+    app = create_app()
+    client = app.test_client()
+
+    response = client.post('/api/customer/register', json={
+        'full_name': 'Jane Doe',
+        'phone': '0712345678',
+        'pin': '1234',
+        'confirm_pin': '1234',
+    })
+
+    assert response.status_code == 201
+    payload = response.get_json()
+    assert payload['customer']['full_name'] == 'Jane Doe'
+    assert payload['customer']['phone'] == '254712345678'
+    assert payload['loyalty']['available_points'] == 0
+
+    assert client.post('/api/customer/register', json={
+        'full_name': 'Jane Doe',
+        'phone': '+254712345678',
+        'pin': '1234',
+        'confirm_pin': '1234',
+    }).status_code == 409
+    assert client.post('/api/customer/register', json={
+        'full_name': 'Invalid Phone',
+        'phone': '071234567',
+        'pin': '1234',
+        'confirm_pin': '1234',
+    }).status_code == 400
+
+
+def test_loyalty_admin_routes_and_earn_are_protected():
+    app = create_app()
+    client = app.test_client()
+
+    assert client.get('/api/loyalty/overview').status_code == 401
+    assert client.get('/api/loyalty/customers').status_code == 401
+    assert client.post('/api/loyalty/earn', json={
+        'account_id': 1,
+        'points': 10,
+    }).status_code == 401
+    assert client.post('/api/loyalty/redeem', json={
+        'account_id': 1,
+        'points': 1,
+    }).status_code == 401
+
+
+def test_checkout_loyalty_redemption_is_idempotent_and_released_on_cancellation():
+    app = create_app()
+    client = app.test_client()
+    registration = client.post('/api/customer/register', json={
+        'full_name': 'Rewards Customer',
+        'phone': '0712345678',
+        'pin': '1234',
+        'confirm_pin': '1234',
+    })
+    assert registration.status_code == 201
+    customer_token = registration.get_json()['token']
+
+    product = client.get('/api/products/1').get_json()['product']
+    with app.app_context():
+        db_product = db.session.get(Product, product['id'])
+        db_product.discount_price = 0
+        account = LoyaltyAccount.query.filter_by(customer_id=registration.get_json()['customer']['id']).first()
+        account.available_points = 20
+        settings = LoyaltySettings.query.first()
+        if settings is None:
+            settings = LoyaltySettings()
+            db.session.add(settings)
+        settings.point_value_kes = 100
+        settings.min_redemption_points = 2
+        settings.max_redemption_percent = 50
+        db.session.commit()
+
+    order_data = {
+        'idempotency_key': 'loyalty-redemption-cancel-test',
+        'items': [{'product_id': product['id'], 'quantity': 1}],
+        'customer': {'name': 'Rewards Customer', 'phone': '0712345678'},
+        'loyalty_points': 2,
+    }
+    created = client.post('/api/orders', headers={
+        'Authorization': f'Bearer {customer_token}',
+    }, json=order_data)
+    assert created.status_code == 201
+    order = created.get_json()['order']
+    assert order['discount'] == 200
+    assert order['total'] == order['subtotal'] - 200
+
+    repeated = client.post('/api/orders', headers={
+        'Authorization': f'Bearer {customer_token}',
+    }, json=order_data)
+    assert repeated.status_code == 200
+    assert repeated.get_json()['duplicate'] is True
+    with app.app_context():
+        account = LoyaltyAccount.query.filter_by(customer_id=registration.get_json()['customer']['id']).first()
+        assert account.available_points == 18
+
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'test-loyalty-provision-secret'
+    provisioned = client.post('/api/auth/provision-admin', headers={
+        'X-Admin-Provision-Token': 'test-loyalty-provision-secret',
+    }, json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    assert provisioned.status_code == 201
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    assert login.status_code == 200
+    admin_token = login.get_json()['token']
+    cancelled = client.put(f"/api/admin/orders/{order['id']}/status", headers={
+        'Authorization': f'Bearer {admin_token}',
+    }, json={'status': 'CANCELLED'})
+    assert cancelled.status_code == 200
+
+    with app.app_context():
+        account = LoyaltyAccount.query.filter_by(customer_id=registration.get_json()['customer']['id']).first()
+        assert account.available_points == 20
+
+
+def test_pos_sales_require_admin_and_use_database_prices():
+    app = create_app()
+    client = app.test_client()
+
+    product = client.get('/api/products/1').get_json()['product']
+    with app.app_context():
+        db_product = db.session.get(Product, product['id'])
+        db_product.discount_price = 0
+        db.session.commit()
+
+    denied = client.post('/api/pos/sales', json={
+        'items': [{'product_id': product['id'], 'quantity': 1, 'price': 1}],
+        'total': 1,
+    })
+    assert denied.status_code == 401
+
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'test-pos-provision-secret'
+    client.post('/api/auth/provision-admin', headers={
+        'X-Admin-Provision-Token': 'test-pos-provision-secret',
+    }, json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    token = login.get_json()['token']
+
+    created = client.post('/api/pos/sales', headers={
+        'Authorization': f'Bearer {token}',
+    }, json={
+        'items': [{'product_id': product['id'], 'quantity': 1, 'price': 1}],
+        'discount': 0,
+        'total': 1,
+    })
+    assert created.status_code == 201
+    sale = created.get_json()['sale']
+    assert sale['items'][0]['unit_price'] == product['price']
+    assert sale['total'] == product['price']
 
 
 def test_product_detail_endpoint_uses_database_id():
@@ -160,12 +323,55 @@ def test_product_detail_endpoint_uses_database_id():
     assert 'name' in payload
 
 
+def test_product_update_preserves_zero_values_and_rejects_invalid_numbers():
+    app = create_app()
+    client = app.test_client()
+
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'test-product-numeric-provision-secret'
+    provisioned = client.post('/api/auth/provision-admin', headers={
+        'X-Admin-Provision-Token': 'test-product-numeric-provision-secret',
+    }, json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    assert provisioned.status_code == 201
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    token = login.get_json()['token']
+    headers = {'Authorization': f'Bearer {token}'}
+
+    updated = client.put('/api/products/1', headers=headers, json={
+        'selling_price': 0,
+        'cost_price': 0,
+        'stock_quantity': 0,
+        'minimum_stock': 0,
+        'discount_price': 0,
+    })
+    assert updated.status_code == 200
+    product = updated.get_json()['product']
+    assert product['selling_price'] == 0
+    assert product['cost_price'] == 0
+    assert product['stock_quantity'] == 0
+    assert product['minimum_stock'] == 0
+    assert product['discount_price'] == 0
+
+    invalid_price = client.put('/api/products/1', headers=headers, json={'selling_price': 'NaN'})
+    invalid_stock = client.put('/api/products/1', headers=headers, json={'stock_quantity': 1.5})
+    assert invalid_price.status_code == 400
+    assert invalid_stock.status_code == 400
+    assert client.get('/api/products/1').get_json()['product']['selling_price'] == 0
+
+
 def test_order_reduces_stock_and_blocks_over_quantity():
     app = create_app()
     client = app.test_client()
 
     product_response = client.get('/api/products/1')
-    product_before = product_response.get_json()['product']['stock_quantity']
+    product = product_response.get_json()['product']
+    product_before = product['stock_quantity']
+    with app.app_context():
+        db_product = db.session.get(Product, product['id'])
+        db_product.discount_price = 0
+        db.session.commit()
 
     order_response = client.post(
         '/api/orders',
@@ -175,6 +381,8 @@ def test_order_reduces_stock_and_blocks_over_quantity():
         },
     )
     assert order_response.status_code == 201
+    order = order_response.get_json()['order']
+    assert order['items'][0]['unit_price'] == product['price']
 
     updated_product = client.get('/api/products/1').get_json()['product']
     assert updated_product['stock_quantity'] == product_before - 2

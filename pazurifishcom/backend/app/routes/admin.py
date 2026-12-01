@@ -4,6 +4,7 @@ from flask import Blueprint, jsonify, request
 
 from app.extensions import db
 from app.models import Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement, MpesaConfig, MpesaTransaction
+from app.loyalty_redemptions import release_order_redemption
 from app.routes.auth import get_authenticated_admin
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
@@ -44,6 +45,8 @@ def update_order_status(order_id):
         status=order.order_status,
         note=str(payload.get('note') or ''),
     ))
+    if str(order.order_status).upper() in {'CANCELLED', 'CANCELED'}:
+        release_order_redemption(order)
     db.session.commit()
     return jsonify({'order': order.to_dict()})
 
@@ -53,6 +56,7 @@ def cancel_order(order_id):
     order = Order.query.get_or_404(order_id)
     order.order_status = 'CANCELLED'
     order.payment_status = 'CANCELLED'
+    release_order_redemption(order)
     db.session.commit()
     return jsonify({'deleted': True, 'order': order.to_dict()})
 

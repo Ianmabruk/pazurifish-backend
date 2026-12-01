@@ -1,14 +1,14 @@
 import os
 import secrets
+from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
-from app.models import AdminUser
+from app.models import AdminSession, AdminUser
 
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
-ADMIN_TOKENS = {}
 
 DEFAULT_ADMIN_EMAILS = {
     'ian@gmail.com',
@@ -32,13 +32,20 @@ def get_authenticated_admin():
     if not header.startswith('Bearer '):
         return None
     token = header.split(' ', 1)[1].strip()
-    email = ADMIN_TOKENS.get(token)
-    if not email:
+    session = AdminSession.query.filter_by(token=token).first()
+    if session is None:
         return None
-    email = normalize_admin_email(email)
+    if session.is_expired():
+        db.session.delete(session)
+        db.session.commit()
+        return None
+    admin = AdminUser.query.get(session.admin_id)
+    if admin is None or admin.role != 'administrator':
+        return None
+    email = normalize_admin_email(admin.email)
     if email not in get_allowed_admin_emails():
         return None
-    return AdminUser.query.filter_by(email=email).first()
+    return admin
 
 
 @auth_bp.post('/register')
@@ -104,7 +111,12 @@ def login_user():
             return jsonify({'error': 'Invalid credentials'}), 401
 
     token = secrets.token_urlsafe(32)
-    ADMIN_TOKENS[token] = email
+    db.session.add(AdminSession(
+        admin_id=user.id,
+        token=token,
+        expires_at=datetime.utcnow() + timedelta(hours=12),
+    ))
+    db.session.commit()
     return jsonify({'message': 'Login successful.', 'token': token, 'user': user.to_dict()}), 200
 
 
@@ -128,6 +140,7 @@ def provision_admin():
     if user:
         user.full_name = full_name
         user.password_hash = generate_password_hash(password)
+        AdminSession.query.filter_by(admin_id=user.id).delete()
     else:
         db.session.add(AdminUser(
             email=email,
@@ -144,7 +157,10 @@ def logout_user():
     header = request.headers.get('Authorization', '')
     if header.startswith('Bearer '):
         token = header.split(' ', 1)[1].strip()
-        ADMIN_TOKENS.pop(token, None)
+        session = AdminSession.query.filter_by(token=token).first()
+        if session is not None:
+            db.session.delete(session)
+            db.session.commit()
     return jsonify({'message': 'Logged out successfully.'}), 200
 
 
@@ -169,5 +185,6 @@ def change_password():
     if len(new_password) < 8:
         return jsonify({'error': 'New password must be at least 8 characters.'}), 400
     user.password_hash = generate_password_hash(new_password)
+    AdminSession.query.filter_by(admin_id=user.id).delete()
     db.session.commit()
     return jsonify({'message': 'Password changed successfully.'})
