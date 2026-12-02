@@ -9,7 +9,7 @@ settings_bp = Blueprint('settings', __name__, url_prefix='/api')
 
 DEFAULT_SETTINGS = {
     'business_name': 'Pazuri Fish',
-    'contact_phone': '',
+    'contact_phone': '+254792198117',
     'contact_email': '',
     'business_location': '',
     'delivery_information': '',

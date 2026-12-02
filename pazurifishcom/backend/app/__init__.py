@@ -38,6 +38,24 @@ def ensure_schema_compatibility():
     inspector = inspect(db.engine)
     tables = set(inspector.get_table_names())
 
+    if 'customers' in tables:
+        customer_columns = {column['name'] for column in inspector.get_columns('customers')}
+        for column_name, ddl in {
+            'pin_hash': 'ALTER TABLE customers ADD COLUMN pin_hash VARCHAR(255)',
+            'auth_token': 'ALTER TABLE customers ADD COLUMN auth_token VARCHAR(255)',
+            'is_active': 'ALTER TABLE customers ADD COLUMN is_active BOOLEAN DEFAULT 1',
+            'updated_at': 'ALTER TABLE customers ADD COLUMN updated_at TIMESTAMP',
+        }.items():
+            if column_name not in customer_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
+    if 'loyalty_accounts' in tables:
+        loyalty_columns = {column['name'] for column in inspector.get_columns('loyalty_accounts')}
+        if 'customer_id' not in loyalty_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE loyalty_accounts ADD COLUMN customer_id INTEGER'))
+
     if 'products' in tables:
         product_columns = {column['name'] for column in inspector.get_columns('products')}
         if 'specifications' not in product_columns:

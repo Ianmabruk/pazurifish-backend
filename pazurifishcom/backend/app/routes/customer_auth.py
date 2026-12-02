@@ -2,6 +2,7 @@ import re
 import secrets
 from datetime import datetime
 from flask import Blueprint, jsonify, request
+from sqlalchemy.exc import IntegrityError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
@@ -46,24 +47,33 @@ def register_customer():
 
     pin_hash = generate_password_hash(pin)
     token = secrets.token_urlsafe(32)
-    customer = Customer(
-        full_name=full_name,
-        phone=phone,
-        email=payload.get('email') or None,
-        pin_hash=pin_hash,
-        auth_token=token,
-    )
-    db.session.add(customer)
-    db.session.flush()
+    try:
+        customer = Customer(
+            full_name=full_name,
+            phone=phone,
+            email=payload.get('email') or None,
+            pin_hash=pin_hash,
+            auth_token=token,
+        )
+        db.session.add(customer)
+        db.session.flush()
 
-    loyalty_account = LoyaltyAccount(
-        customer_id=customer.id,
-        available_points=0,
-        total_earned=0,
-        total_redeemed=0,
-    )
-    db.session.add(loyalty_account)
-    db.session.commit()
+        loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+        if loyalty_account is None:
+            loyalty_account = LoyaltyAccount(
+                customer_id=customer.id,
+                available_points=0,
+                total_earned=0,
+                total_redeemed=0,
+            )
+            db.session.add(loyalty_account)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({'error': 'An account with this phone number already exists'}), 409
+    except Exception:
+        db.session.rollback()
+        return jsonify({'error': 'Unable to create the rewards account. Please try again.'}), 500
 
     return jsonify({
         'message': 'Registration successful',
@@ -91,7 +101,7 @@ def login_customer():
     if not customer or not customer.is_active:
         return jsonify({'error': 'Invalid credentials'}), 401
 
-    if not check_password_hash(customer.pin_hash, pin):
+    if not customer.pin_hash or not check_password_hash(customer.pin_hash, pin):
         return jsonify({'error': 'Invalid credentials'}), 401
 
     token = secrets.token_urlsafe(32)
