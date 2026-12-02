@@ -52,9 +52,51 @@ def ensure_schema_compatibility():
 
     if 'loyalty_accounts' in tables:
         loyalty_columns = {column['name'] for column in inspector.get_columns('loyalty_accounts')}
-        if 'customer_id' not in loyalty_columns:
+        for column_name, ddl in {
+            'customer_id': 'ALTER TABLE loyalty_accounts ADD COLUMN customer_id INTEGER',
+            'customer_name': 'ALTER TABLE loyalty_accounts ADD COLUMN customer_name VARCHAR(200)',
+            'phone': 'ALTER TABLE loyalty_accounts ADD COLUMN phone VARCHAR(80)',
+        }.items():
+            if column_name not in loyalty_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
+    if 'loyalty_settings' in tables:
+        settings_columns = {
+            column['name']: column
+            for column in inspector.get_columns('loyalty_settings')
+        }
+        for column_name, ddl in {
+            'points_per_kes': 'ALTER TABLE loyalty_settings ADD COLUMN points_per_kes FLOAT DEFAULT 1.0',
+            'point_value_kes': 'ALTER TABLE loyalty_settings ADD COLUMN point_value_kes FLOAT DEFAULT 100.0',
+            'min_redemption_points': 'ALTER TABLE loyalty_settings ADD COLUMN min_redemption_points INTEGER DEFAULT 1',
+            'max_redemption_percent': 'ALTER TABLE loyalty_settings ADD COLUMN max_redemption_percent FLOAT DEFAULT 100.0',
+            'min_order_for_points': 'ALTER TABLE loyalty_settings ADD COLUMN min_order_for_points FLOAT DEFAULT 0.0',
+            'points_expire_days': 'ALTER TABLE loyalty_settings ADD COLUMN points_expire_days INTEGER DEFAULT 365',
+            'earn_on_discounted': 'ALTER TABLE loyalty_settings ADD COLUMN earn_on_discounted BOOLEAN DEFAULT TRUE',
+            'earn_on_redeemed_portion': 'ALTER TABLE loyalty_settings ADD COLUMN earn_on_redeemed_portion BOOLEAN DEFAULT FALSE',
+            'programme_active': 'ALTER TABLE loyalty_settings ADD COLUMN programme_active BOOLEAN DEFAULT TRUE',
+        }.items():
+            if column_name not in settings_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
+        legacy_key = settings_columns.get('key')
+        if legacy_key and not legacy_key['nullable']:
             with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE loyalty_accounts ADD COLUMN customer_id INTEGER'))
+                has_settings = conn.execute(
+                    text('SELECT 1 FROM loyalty_settings LIMIT 1')
+                ).first()
+                if not has_settings:
+                    legacy_value = settings_columns.get('value')
+                    if legacy_value:
+                        conn.execute(text(
+                            'INSERT INTO loyalty_settings ("key", "value") VALUES (:key, :value)'
+                        ), {'key': 'default', 'value': ''})
+                    else:
+                        conn.execute(text(
+                            'INSERT INTO loyalty_settings ("key") VALUES (:key)'
+                        ), {'key': 'default'})
 
     if 'products' in tables:
         product_columns = {column['name'] for column in inspector.get_columns('products')}

@@ -1,8 +1,10 @@
 import os
 
 from app import create_app
+from app import ensure_schema_compatibility
 from app.extensions import db
 from app.models import LoyaltyAccount, LoyaltySettings, Product
+from sqlalchemy import text
 
 
 def test_production_cors_preflight():
@@ -155,6 +157,21 @@ def test_admin_login_requires_valid_credentials():
     assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {token}'}).status_code == 401
 
 
+def test_admin_password_environment_variable_bootstraps_login(monkeypatch):
+    monkeypatch.setenv('ADMIN_PASSWORD', 'deployment-test-password')
+    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
+    app = create_app()
+    client = app.test_client()
+
+    response = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'deployment-test-password',
+    })
+
+    assert response.status_code == 200
+    assert 'token' in response.get_json()
+
+
 def test_customer_registration_creates_loyalty_account_and_normalizes_kenyan_phone():
     app = create_app()
     client = app.test_client()
@@ -184,6 +201,54 @@ def test_customer_registration_creates_loyalty_account_and_normalizes_kenyan_pho
         'pin': '1234',
         'confirm_pin': '1234',
     }).status_code == 400
+
+
+def test_loyalty_endpoints_upgrade_legacy_loyalty_tables():
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        db.session.execute(text('PRAGMA foreign_keys=OFF'))
+        db.session.execute(text('DROP TABLE loyalty_accounts'))
+        db.session.execute(text('DROP TABLE loyalty_settings'))
+        db.session.execute(text('''
+            CREATE TABLE loyalty_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_name VARCHAR(200),
+                phone VARCHAR(80) UNIQUE NOT NULL,
+                available_points INTEGER DEFAULT 0,
+                total_earned INTEGER DEFAULT 0,
+                total_redeemed INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT 1,
+                last_activity_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        '''))
+        db.session.execute(text('''
+            CREATE TABLE loyalty_settings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key VARCHAR(100) UNIQUE NOT NULL,
+                value TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        '''))
+        db.session.commit()
+        ensure_schema_compatibility()
+
+    settings_response = client.get('/api/loyalty/settings')
+    assert settings_response.status_code == 200
+    assert settings_response.get_json()['settings']['programme_active'] is True
+
+    registration = client.post('/api/customer/register', json={
+        'full_name': 'Legacy Schema Customer',
+        'phone': '0712345678',
+        'pin': '1234',
+        'confirm_pin': '1234',
+    })
+    assert registration.status_code == 201
+    assert registration.get_json()['loyalty']['available_points'] == 0
 
 
 def test_loyalty_admin_routes_and_earn_are_protected():

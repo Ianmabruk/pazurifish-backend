@@ -62,6 +62,8 @@ def register_customer():
         if loyalty_account is None:
             loyalty_account = LoyaltyAccount(
                 customer_id=customer.id,
+                customer_name=full_name,
+                phone=phone,
                 available_points=0,
                 total_earned=0,
                 total_redeemed=0,

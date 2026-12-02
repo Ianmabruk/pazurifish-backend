@@ -538,6 +538,8 @@ class LoyaltyAccount(db.Model):
     __tablename__ = 'loyalty_accounts'
 
     id = db.Column(db.Integer, primary_key=True)
+    customer_name = db.Column(db.String(200))
+    phone = db.Column(db.String(80))
     customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), unique=True, nullable=False)
     available_points = db.Column(db.Integer, default=0)
     total_earned = db.Column(db.Integer, default=0)
