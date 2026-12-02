@@ -172,6 +172,41 @@ def test_admin_password_environment_variable_bootstraps_login(monkeypatch):
     assert 'token' in response.get_json()
 
 
+def test_admin_login_upgrades_legacy_null_password_hash(monkeypatch):
+    monkeypatch.setenv('ADMIN_PASSWORD', 'deployment-test-password')
+    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        db.session.execute(text('PRAGMA foreign_keys=OFF'))
+        db.session.commit()
+        db.session.execute(text('DROP TABLE admin_users'))
+        db.session.execute(text('''
+            CREATE TABLE admin_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email VARCHAR(200) UNIQUE NOT NULL,
+                full_name VARCHAR(200),
+                role VARCHAR(80),
+                created_at TIMESTAMP
+            )
+        '''))
+        db.session.execute(text('''
+            INSERT INTO admin_users (email, full_name, role)
+            VALUES ('ian@gmail.com', 'Legacy Admin', 'administrator')
+        '''))
+        db.session.commit()
+        ensure_schema_compatibility()
+
+    response = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'deployment-test-password',
+    })
+
+    assert response.status_code == 200
+    assert 'token' in response.get_json()
+
+
 def test_customer_registration_creates_loyalty_account_and_normalizes_kenyan_phone():
     app = create_app()
     client = app.test_client()

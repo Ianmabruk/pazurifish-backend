@@ -102,7 +102,7 @@ def login_user():
             db.session.commit()
         else:
             return jsonify({'error': 'Invalid credentials'}), 401
-    elif not check_password_hash(user.password_hash, password):
+    elif not user.password_hash or not check_password_hash(user.password_hash, password):
         # Allow rotation: if password matches env var, update hash.
         if admin_password and secrets.compare_digest(password, admin_password):
             user.password_hash = generate_password_hash(password)
