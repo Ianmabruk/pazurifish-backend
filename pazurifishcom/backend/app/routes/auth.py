@@ -83,13 +83,13 @@ def login_user():
 
     if not all([email, password]):
         return jsonify({'error': 'email and password are required'}), 400
-    if email not in get_allowed_admin_emails():
-        return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
 
     admin_password = os.getenv('ADMIN_PASSWORD', '')
     user = AdminUser.query.filter_by(email=email).first()
 
     if user is None:
+        if email not in get_allowed_admin_emails():
+            return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
         # Allow first-time login with the shared admin password, provisioning securely.
         if admin_password and secrets.compare_digest(password, admin_password):
             user = AdminUser(

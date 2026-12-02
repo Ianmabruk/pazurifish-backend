@@ -99,7 +99,12 @@ def login_customer():
     if not validate_pin(pin):
         return jsonify({'error': 'PIN must be exactly 4 digits'}), 400
 
-    customer = Customer.query.filter_by(phone=phone).first()
+    phone_variants = [
+        phone,
+        f'+{phone}',
+        f'0{phone[3:]}',
+    ]
+    customer = Customer.query.filter(Customer.phone.in_(phone_variants)).first()
     if not customer or not customer.is_active:
         return jsonify({'error': 'Invalid credentials'}), 401
 

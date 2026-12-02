@@ -3,8 +3,9 @@ import os
 from app import create_app
 from app import ensure_schema_compatibility
 from app.extensions import db
-from app.models import LoyaltyAccount, LoyaltySettings, Product
+from app.models import AdminUser, Customer, LoyaltyAccount, LoyaltySettings, Product
 from sqlalchemy import text
+from werkzeug.security import generate_password_hash
 
 
 def test_production_cors_preflight():
@@ -172,6 +173,29 @@ def test_admin_password_environment_variable_bootstraps_login(monkeypatch):
     assert 'token' in response.get_json()
 
 
+def test_existing_admin_can_login_when_not_in_default_allowlist(monkeypatch):
+    monkeypatch.delenv('ADMIN_ALLOWED_EMAILS', raising=False)
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        db.session.add(AdminUser(
+            email='legacy-admin@example.com',
+            full_name='Legacy Administrator',
+            role='administrator',
+            password_hash=generate_password_hash('LegacyPass123!'),
+        ))
+        db.session.commit()
+
+    response = client.post('/api/auth/login', json={
+        'email': 'legacy-admin@example.com',
+        'password': 'LegacyPass123!',
+    })
+
+    assert response.status_code == 200
+    assert 'token' in response.get_json()
+
+
 def test_admin_login_upgrades_legacy_null_password_hash(monkeypatch):
     monkeypatch.setenv('ADMIN_PASSWORD', 'deployment-test-password')
     monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
@@ -236,6 +260,35 @@ def test_customer_registration_creates_loyalty_account_and_normalizes_kenyan_pho
         'pin': '1234',
         'confirm_pin': '1234',
     }).status_code == 400
+
+
+def test_customer_login_accepts_legacy_phone_format():
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        customer = Customer(
+            full_name='Legacy Customer',
+            phone='0712345678',
+            pin_hash=generate_password_hash('1234'),
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        db.session.add(LoyaltyAccount(
+            customer_id=customer.id,
+            customer_name='Legacy Customer',
+            phone='0712345678',
+        ))
+        db.session.commit()
+
+    response = client.post('/api/customer/login', json={
+        'phone': '0712345678',
+        'pin': '1234',
+    })
+
+    assert response.status_code == 200
+    assert response.get_json()['customer']['phone'] == '0712345678'
 
 
 def test_loyalty_endpoints_upgrade_legacy_loyalty_tables():
