@@ -287,6 +287,11 @@ def create_app():
     app.config.from_object(Config)
     if os.getenv('PYTEST_CURRENT_TEST'):
         app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+    if app.config['SQLALCHEMY_DATABASE_URI'].startswith(('postgresql://', 'postgresql+')):
+        app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+            'pool_pre_ping': True,
+            'pool_recycle': 300,
+        }
 
     db.init_app(app)
 
