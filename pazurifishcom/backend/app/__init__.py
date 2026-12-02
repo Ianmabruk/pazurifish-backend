@@ -43,7 +43,7 @@ def ensure_schema_compatibility():
         for column_name, ddl in {
             'pin_hash': 'ALTER TABLE customers ADD COLUMN pin_hash VARCHAR(255)',
             'auth_token': 'ALTER TABLE customers ADD COLUMN auth_token VARCHAR(255)',
-            'is_active': 'ALTER TABLE customers ADD COLUMN is_active BOOLEAN DEFAULT 1',
+            'is_active': 'ALTER TABLE customers ADD COLUMN is_active BOOLEAN DEFAULT TRUE',
             'updated_at': 'ALTER TABLE customers ADD COLUMN updated_at TIMESTAMP',
         }.items():
             if column_name not in customer_columns:
@@ -102,15 +102,15 @@ def ensure_schema_compatibility():
         product_columns = {column['name'] for column in inspector.get_columns('products')}
         if 'specifications' not in product_columns:
             with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE products ADD COLUMN specifications TEXT DEFAULT ""'))
+                conn.execute(text("ALTER TABLE products ADD COLUMN specifications TEXT DEFAULT ''"))
         if 'is_available' not in product_columns:
             with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE products ADD COLUMN is_available BOOLEAN DEFAULT 1'))
+                conn.execute(text('ALTER TABLE products ADD COLUMN is_available BOOLEAN DEFAULT TRUE'))
         for column_name, ddl in {
-            'featured': 'ALTER TABLE products ADD COLUMN featured BOOLEAN DEFAULT 0',
+            'featured': 'ALTER TABLE products ADD COLUMN featured BOOLEAN DEFAULT FALSE',
             'status': "ALTER TABLE products ADD COLUMN status VARCHAR(20) DEFAULT 'Active'",
             'discount_price': 'ALTER TABLE products ADD COLUMN discount_price FLOAT',
-            'serving_sizes': 'ALTER TABLE products ADD COLUMN serving_sizes TEXT DEFAULT ""',
+            'serving_sizes': "ALTER TABLE products ADD COLUMN serving_sizes TEXT DEFAULT ''",
             'category_id': 'ALTER TABLE products ADD COLUMN category_id INTEGER',
         }.items():
             if column_name not in product_columns:
@@ -141,7 +141,7 @@ def ensure_schema_compatibility():
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE hero_content ADD COLUMN sort_order INTEGER DEFAULT 0'))
         for column_name, ddl in {
-            'description': 'ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ""',
+            'description': "ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ''",
             'cta_label': "ALTER TABLE hero_content ADD COLUMN cta_label VARCHAR(80) DEFAULT ''",
             'cta_url': "ALTER TABLE hero_content ADD COLUMN cta_url VARCHAR(500) DEFAULT ''",
         }.items():
@@ -153,7 +153,7 @@ def ensure_schema_compatibility():
         sale_columns = {column['name'] for column in inspector.get_columns('sales')}
         if 'source' not in sale_columns:
             with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE sales ADD COLUMN source VARCHAR(40) DEFAULT "POS"'))
+                conn.execute(text("ALTER TABLE sales ADD COLUMN source VARCHAR(40) DEFAULT 'POS'"))
 
     if 'orders' in tables:
         order_columns = {column['name'] for column in inspector.get_columns('orders')}
