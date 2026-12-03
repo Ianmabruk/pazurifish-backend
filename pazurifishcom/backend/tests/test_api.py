@@ -3,7 +3,7 @@ import os
 from app import create_app
 from app import ensure_schema_compatibility
 from app.extensions import db
-from app.models import AdminUser, Customer, LoyaltyAccount, LoyaltySettings, Product
+from app.models import AdminSession, AdminUser, Customer, LoyaltyAccount, LoyaltySettings, Product
 from sqlalchemy import text
 from werkzeug.security import generate_password_hash
 
@@ -156,6 +156,41 @@ def test_admin_login_requires_valid_credentials():
     assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {token}'}).status_code == 200
     assert client.post('/api/auth/logout', headers={'Authorization': f'Bearer {token}'}).status_code == 200
     assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {token}'}).status_code == 401
+
+
+def test_admin_login_migrates_legacy_admin_sessions_table():
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        db.session.execute(text('DROP TABLE admin_sessions'))
+        db.session.execute(text('''
+            CREATE TABLE admin_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token VARCHAR(255) UNIQUE NOT NULL,
+                expires_at TIMESTAMP NOT NULL,
+                created_at TIMESTAMP
+            )
+        '''))
+        db.session.add(AdminUser(
+            email='ian@gmail.com',
+            full_name='Ian',
+            role='administrator',
+            password_hash=generate_password_hash('ChangeMe123!'),
+        ))
+        db.session.commit()
+        ensure_schema_compatibility()
+
+    response = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+
+    assert response.status_code == 200
+    with app.app_context():
+        session = AdminSession.query.filter_by(token=response.get_json()['token']).first()
+        assert session is not None
+        assert session.admin_id is not None
 
 
 def test_admin_password_environment_variable_bootstraps_login(monkeypatch):

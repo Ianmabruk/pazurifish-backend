@@ -136,6 +136,14 @@ def ensure_schema_compatibility():
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE admin_users ADD COLUMN password_hash VARCHAR(255)'))
 
+    if 'admin_sessions' in tables:
+        session_columns = {column['name'] for column in inspector.get_columns('admin_sessions')}
+        if 'admin_id' not in session_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text(
+                    'ALTER TABLE admin_sessions ADD COLUMN admin_id INTEGER REFERENCES admin_users(id)'
+                ))
+
     if 'hero_content' in tables:
         hero_columns = {column['name'] for column in inspector.get_columns('hero_content')}
         if 'sort_order' not in hero_columns:
