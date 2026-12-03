@@ -1,6 +1,7 @@
 import type { ImgHTMLAttributes } from 'react'
+import { publicApi, authApi, customerApi, walletApi, loyaltyApi, adminApi, apiUrl, clearApiCache, type ApiError } from '../lib/api'
 
-export type Category = 'All Products' | 'Fish Butchery' | 'Combos' | 'Drinks' | 'Kitchen' | 'Other'
+export type Category = 'All Products' | 'Raw Fish Butchery' | 'Fish & Craft Kitchen' | 'Combos' | 'Others'
 
 export type HomepageCategory = {
   id: number
@@ -37,6 +38,59 @@ export type CartItem = Product & {
   quantity: number
 }
 
+export const CART_STORAGE_KEY = 'pazuri-cart-v1'
+
+export const normalizeCartItems = (value: unknown): CartItem[] => {
+  if (!Array.isArray(value)) return []
+
+  const normalized = new Map<number, CartItem>()
+  value.forEach((entry) => {
+    if (!entry || typeof entry !== 'object') return
+    const item = entry as CartItem
+    if (!Number.isInteger(item.id) || item.id <= 0) return
+    const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1))
+    const existing = normalized.get(item.id)
+    if (existing) {
+      existing.quantity += quantity
+    } else {
+      normalized.set(item.id, { ...item, quantity })
+    }
+  })
+  return Array.from(normalized.values())
+}
+
+export const readCartItems = (): CartItem[] => {
+  if (typeof window === 'undefined') return []
+  try {
+    return normalizeCartItems(JSON.parse(localStorage.getItem(CART_STORAGE_KEY) || '[]'))
+  } catch {
+    return []
+  }
+}
+
+export const writeCartItems = (items: CartItem[]) => {
+  const normalized = normalizeCartItems(items)
+  if (typeof window !== 'undefined') {
+    localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(normalized))
+    window.dispatchEvent(new CustomEvent('pazuri:cartchange', {
+      detail: normalized.reduce((total, item) => total + item.quantity, 0),
+    }))
+  }
+  return normalized
+}
+
+export const getProductPricing = (product: Pick<Product, 'price' | 'selling_price' | 'discount_price'>) => {
+  const listedPrice = Number(product.price ?? product.selling_price ?? 0)
+  const discountPrice = Number(product.discount_price)
+  if (Number.isFinite(discountPrice) && discountPrice > 0 && discountPrice < listedPrice) {
+    return { price: discountPrice, originalPrice: listedPrice }
+  }
+  if (Number.isFinite(discountPrice) && discountPrice > listedPrice) {
+    return { price: listedPrice, originalPrice: discountPrice }
+  }
+  return { price: listedPrice, originalPrice: undefined }
+}
+
 export type Offer = {
   id: number
   product_id?: number
@@ -68,74 +122,245 @@ export type HeroContent = {
   cta_url?: string
 }
 
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL
-  || (import.meta.env.DEV ? 'http://localhost:5000/api' : '')
-).replace(/\/+$/, '')
-
-export const apiUrl = (path: string) => {
-  const base = API_BASE_URL
-  const p = path.replace(/^\//, '')
-  return base ? `${base}/${p}` : `/${p}`
+export type Promotion = {
+  id: number
+  title: string
+  description: string
+  image_url?: string
+  badge?: string
+  discount_type: 'percentage' | 'fixed'
+  discount_value: number
+  product_ids: number[]
+  category_ids: number[]
+  original_price: number
+  promo_price: number
+  start_date?: string
+  end_date?: string
+  is_active: boolean
+  is_featured: boolean
+  display_order: number
+  cta_label: string
+  cta_url: string
+  is_currently_active: boolean
 }
 
-const resourceCache = new Map<string, { expiresAt: number; request: Promise<unknown> }>()
-const RESOURCE_CACHE_MS = 30_000
-
-export function clearApiCache() {
-  resourceCache.clear()
+export type LoyaltySettings = {
+  points_per_kes: string
+  point_value_kes: string
+  min_redemption_points: string
+  max_redemption_percent: string
+  min_order_for_points: string
+  points_expire_days: string
+  earn_on_discounted: string
+  earn_on_redeemed_portion: string
+  programme_active: string
 }
 
-export async function fetchApiJson<T>(path: string, retries = 1): Promise<T> {
-  const url = apiUrl(path)
-  const cached = resourceCache.get(url)
-  if (cached && cached.expiresAt > Date.now()) return cached.request as Promise<T>
+export type LoyaltyAccount = {
+  id: number
+  customer_name: string
+  phone: string
+  email: string
+  available_points: number
+  total_earned: number
+  total_redeemed: number
+  is_active: boolean
+  last_activity_at?: string
+  created_at?: string
+}
 
-  const request = (async () => {
-    let lastError: Error | null = null
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      try {
-        const response = await fetch(url)
-        if (!response.ok) {
-          const payload = await response.json().catch(() => undefined)
-          const message = payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string'
-            ? payload.error
-            : `Unable to load ${path} (${response.status}).`
-          throw new Error(message)
-        }
-        return await response.json() as T
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error('Unknown error')
-        if (attempt < retries) {
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)))
-        }
-      }
-    }
-    throw lastError
-  })()
+export type LoyaltyTransaction = {
+  id: number
+  account_id: number
+  transaction_type: string
+  points: number
+  balance_after: number
+  reference_type?: string
+  reference_id?: string
+  description: string
+  order_amount?: number
+  admin_id?: number
+  created_at: string
+}
 
-  const entry = { expiresAt: Date.now() + RESOURCE_CACHE_MS, request }
-  resourceCache.set(url, entry)
-  void request.catch(() => {
-    if (resourceCache.get(url) === entry) resourceCache.delete(url)
-  })
+export type LoyaltyRedemption = {
+  id: number
+  account_id: number
+  order_id?: number
+  points_reserved: number
+  monetary_value: number
+  status: 'pending' | 'confirmed' | 'released' | 'expired'
+  expires_at: string
+  confirmed_at?: string
+  created_at: string
+}
 
-  return request
+export type LoyaltyConsent = {
+  id: number
+  account_id: number
+  terms_version: string
+  accepted: boolean
+  accepted_at?: string
+  created_at?: string
+}
+
+export type WalletAccount = {
+  id: number
+  customer_id: number
+  balance: number
+  total_deposited: number
+  total_spent: number
+  is_active: boolean
+  created_at?: string
+}
+
+export type WalletTransaction = {
+  id: number
+  account_id: number
+  transaction_type: string
+  amount: number
+  balance_after: number
+  reference_type?: string
+  reference_id?: string
+  description: string
+  status: string
+  admin_id?: number
+  created_at: string
+}
+
+export type RechargeRequest = {
+  id: number
+  customer_id: number
+  customer_name?: string
+  phone?: string
+  amount: number
+  payment_reference: string
+  payment_method: string
+  status: 'pending' | 'approved' | 'rejected'
+  admin_note?: string
+  approved_by?: number
+  approved_at?: string
+  created_at: string
+}
+
+export type LoyaltyTerms = {
+  version: string
+  title: string
+  intro: string
+  sections: Array<{
+    title: string
+    content: string
+  }>
+  privacy_policy_url: string
+  terms_conditions_url: string
+  decline_button: string
+  accept_button: string
+}
+
+export type MpesaTransaction = {
+  id: number
+  order_id?: number
+  loyalty_redemption_id?: number
+  phone: string
+  customer_name?: string
+  amount: number
+  account_reference: string
+  transaction_desc: string
+  checkout_request_id: string
+  merchant_request_id: string
+  mpesa_receipt_number?: string
+  transaction_date?: string
+  result_code?: number
+  result_desc?: string
+  callback_data?: string
+  status: 'initiated' | 'pending' | 'completed' | 'failed' | 'cancelled' | 'timeout'
+  retry_count: number
+  last_retry_at?: string
+  created_at: string
+  updated_at: string
+  completed_at?: string
+}
+
+export type MpesaConfig = {
+  env: string
+  consumer_key: string
+  consumer_secret: string
+  shortcode: string
+  passkey: string
+  callback_url: string
+  transaction_type: string
+  account_reference: string
+  is_active: boolean
+}
+
+export type Order = {
+  id: number
+  order_number: string
+  tracking_number: string
+  idempotency_key: string | null
+  customer_name: string
+  customer_phone: string
+  delivery_area: string
+  delivery_address: string
+  source: string
+  subtotal: number
+  discount: number
+  delivery_fee: number
+  total: number
+  order_status: string
+  payment_status: string
+  whatsapp_status: string
+  items: Array<{
+    id: number
+    product_id: number
+    product_name: string
+    quantity: number
+    unit_price: number
+    total_price: number
+  }>
+  created_at: string
+  status_history: Array<{
+    id: number
+    status: string
+    note: string
+    created_at: string
+  }>
+}
+
+// Category name mapping from legacy names to approved categories
+export const CATEGORY_NAME_MAP: Record<string, string> = {
+  'fish butchery': 'Raw Fish Butchery',
+  'fish & craft kitchen': 'Fish & Craft Kitchen',
+  'kitchen': 'Fish & Craft Kitchen',
+  'drinks': 'Others',
+  'other': 'Others',
+  'miscellaneous': 'Others',
+  'accessories': 'Others',
+  'merchandise': 'Others',
+}
+
+export const normalizeCategoryName = (name: string): string => {
+  const lower = name.toLowerCase().trim()
+  return CATEGORY_NAME_MAP[lower] || name
 }
 
 export const DEFAULT_SHOP_CATEGORIES: HomepageCategory[] = [
-  { id: -1, name: 'Fish Butchery', image_url: '/images/products/fish-cuts.jpg', display_order: 0, is_active: true, show_on_homepage: true },
-  { id: -2, name: 'Combos', image_url: '/images/products/family-combo.jpg', display_order: 1, is_active: true, show_on_homepage: true },
-  { id: -3, name: 'Drinks', image_url: '/images/products/fresh-drink.jpg', display_order: 2, is_active: true, show_on_homepage: true },
-  { id: -4, name: 'Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 3, is_active: true, show_on_homepage: true },
-  { id: -5, name: 'Other', image_url: '/images/products/fresh-fish.jpg', display_order: 4, is_active: true, show_on_homepage: true },
+  { id: -1, name: 'Raw Fish Butchery', image_url: '/images/products/fish-cuts.jpg', display_order: 0, is_active: true, show_on_homepage: true },
+  { id: -2, name: 'Fish & Craft Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 1, is_active: true, show_on_homepage: true },
+  { id: -3, name: 'Combos', image_url: '/images/products/family-combo.jpg', display_order: 2, is_active: true, show_on_homepage: true },
+  { id: -4, name: 'Others', image_url: '/images/products/fresh-drink.jpg', display_order: 3, is_active: true, show_on_homepage: true },
 ]
 
 export const categorySlugFor = (name: string) =>
   name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 
 export const getShopCategories = (categories: HomepageCategory[], includeHidden = false) => {
-  const activeCategories = categories.filter((category) => category.is_active !== false)
+  // Normalize category names from backend
+  const normalizedCategories = categories.map(cat => ({
+    ...cat,
+    name: normalizeCategoryName(cat.name)
+  }))
+  const activeCategories = normalizedCategories.filter((category) => category.is_active !== false)
   const defaultCategories = DEFAULT_SHOP_CATEGORIES.map((fallback) => {
     const category = activeCategories.find((item) => item.name.toLowerCase() === fallback.name.toLowerCase())
     return category ? { ...fallback, ...category, image_url: category.image_url || fallback.image_url } : fallback
@@ -148,12 +373,17 @@ export const getShopCategories = (categories: HomepageCategory[], includeHidden 
   return [...defaultCategories, ...additionalCategories]
 }
 
-export const formatKsh = (value: number) =>
-  new Intl.NumberFormat('en-KE', {
-    style: 'currency',
-    currency: 'KES',
-    maximumFractionDigits: 0,
-  }).format(value)
+export const formatInteger = (value: number | string) =>
+  new Intl.NumberFormat('en-KE', { maximumFractionDigits: 0 }).format(Number(value) || 0)
+
+export const formatKsh = (value: number | string, fractionDigits = 0) =>
+  `KSh ${new Intl.NumberFormat('en-KE', {
+    minimumFractionDigits: fractionDigits,
+    maximumFractionDigits: fractionDigits,
+  }).format(Number(value) || 0)}`
+
+export const formatPercentage = (value: number | string) =>
+  `${formatInteger(value)}%`
 
 const knownLocalImages: Record<string, string> = {
   'photo-1544943910-4c1dc44aab77': '/images/products/fish-cuts.jpg',
@@ -232,3 +462,6 @@ export function StorefrontImage({
     />
   )
 }
+
+// Re-export API client
+export { publicApi, authApi, customerApi, walletApi, loyaltyApi, adminApi, apiUrl, clearApiCache, type ApiError }
