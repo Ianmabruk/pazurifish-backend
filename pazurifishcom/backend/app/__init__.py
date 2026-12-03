@@ -14,8 +14,8 @@ from app.extensions import db
 from app.models import (
     AdminUser, AdminSession, Category, Customer, Deal, HeroContent, LoyaltyAccount, LoyaltyConsent, LoyaltyRedemption,
     LoyaltySettings, LoyaltyTransaction, MpesaConfig, MpesaTransaction, Offer,
-    Order, OrderItem, OrderStatusUpdate, Product, Promotion, Sale, SaleItem,
-    StockMovement, WhatsAppMessage
+    Order, OrderItem, OrderStatusUpdate, Product, Promotion, RechargeRequest, Sale, SaleItem,
+    StockMovement, WalletAccount, WalletTransaction, WhatsAppMessage
 )
 
 from app.routes.admin import admin_bp
@@ -30,6 +30,7 @@ from app.routes.orders import orders_bp
 from app.routes.products import products_bp
 from app.routes.promotions import promotions_bp
 from app.routes.settings import settings_bp
+from app.routes.wallet import wallet_bp
 from app.routes.whatsapp import whatsapp_bp
 from app.routes.categories import categories_bp
 
@@ -166,6 +167,57 @@ def ensure_schema_compatibility():
         for order in Order.query.filter(Order.tracking_number.is_(None)).all():
             order.tracking_number = f"PAZ-{order.created_at.strftime('%Y%m%d') if order.created_at else datetime.utcnow().strftime('%Y%m%d')}-{order.id:06d}"
         db.session.commit()
+
+    if 'wallet_accounts' not in tables:
+        with db.engine.begin() as conn:
+            conn.execute(text('''
+                CREATE TABLE wallet_accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER UNIQUE NOT NULL REFERENCES customers(id),
+                    balance REAL DEFAULT 0.0,
+                    total_deposited REAL DEFAULT 0.0,
+                    total_spent REAL DEFAULT 0.0,
+                    is_active BOOLEAN DEFAULT 1,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            '''))
+
+    if 'wallet_transactions' not in tables:
+        with db.engine.begin() as conn:
+            conn.execute(text('''
+                CREATE TABLE wallet_transactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id INTEGER NOT NULL REFERENCES wallet_accounts(id),
+                    transaction_type VARCHAR(50) NOT NULL,
+                    amount REAL NOT NULL,
+                    balance_after REAL NOT NULL,
+                    reference_type VARCHAR(50),
+                    reference_id VARCHAR(120),
+                    description TEXT DEFAULT '',
+                    status VARCHAR(40) DEFAULT 'completed',
+                    admin_id INTEGER REFERENCES admin_users(id),
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            '''))
+
+    if 'recharge_requests' not in tables:
+        with db.engine.begin() as conn:
+            conn.execute(text('''
+                CREATE TABLE recharge_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL REFERENCES customers(id),
+                    amount REAL NOT NULL,
+                    payment_reference VARCHAR(200),
+                    payment_method VARCHAR(80) DEFAULT 'M-Pesa',
+                    status VARCHAR(40) DEFAULT 'pending',
+                    admin_note TEXT DEFAULT '',
+                    approved_by INTEGER REFERENCES admin_users(id),
+                    approved_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            '''))
 
     # New tables for promotions, loyalty, M-Pesa (use SQLAlchemy models for dialect-aware creation)
     # Raw SQL creation is SQLite-specific; rely on db.create_all() for PostgreSQL
@@ -699,6 +751,7 @@ def create_app():
     app.register_blueprint(mpesa_bp)
     app.register_blueprint(settings_bp)
     app.register_blueprint(customer_auth_bp)
+    app.register_blueprint(wallet_bp)
 
     @app.route('/api/health')
     def health():

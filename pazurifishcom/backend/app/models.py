@@ -788,3 +788,98 @@ class MpesaTransaction(db.Model):
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'completed_at': self.completed_at.isoformat() if self.completed_at else None,
         }
+
+
+class WalletAccount(db.Model):
+    __tablename__ = 'wallet_accounts'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), unique=True, nullable=False)
+    balance = db.Column(db.Float, default=0.0)
+    total_deposited = db.Column(db.Float, default=0.0)
+    total_spent = db.Column(db.Float, default=0.0)
+    is_active = db.Column(db.Boolean, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    customer = db.relationship('Customer', backref=db.backref('wallet_account', uselist=False), lazy=True)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'customer_id': self.customer_id,
+            'balance': float(self.balance),
+            'total_deposited': float(self.total_deposited),
+            'total_spent': float(self.total_spent),
+            'is_active': self.is_active,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class WalletTransaction(db.Model):
+    __tablename__ = 'wallet_transactions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('wallet_accounts.id'), nullable=False)
+    transaction_type = db.Column(db.String(50), nullable=False)  # 'recharge_pending', 'recharge_approved', 'recharge_rejected', 'purchase_deduction', 'refund', 'adjustment'
+    amount = db.Column(db.Float, nullable=False)  # positive for credit, negative for debit
+    balance_after = db.Column(db.Float, nullable=False)
+    reference_type = db.Column(db.String(50))  # 'recharge', 'order', 'adjustment'
+    reference_id = db.Column(db.String(120))
+    description = db.Column(db.Text, default='')
+    status = db.Column(db.String(40), default='completed')  # 'pending', 'completed', 'failed', 'reversed'
+    admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    account = db.relationship('WalletAccount', backref=db.backref('transactions', lazy=True, order_by='WalletTransaction.created_at.desc()'))
+    admin = db.relationship('AdminUser', backref=db.backref('wallet_adjustments', lazy=True))
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'account_id': self.account_id,
+            'transaction_type': self.transaction_type,
+            'amount': float(self.amount),
+            'balance_after': float(self.balance_after),
+            'reference_type': self.reference_type,
+            'reference_id': self.reference_id,
+            'description': self.description,
+            'status': self.status,
+            'admin_id': self.admin_id,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class RechargeRequest(db.Model):
+    __tablename__ = 'recharge_requests'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False)
+    amount = db.Column(db.Float, nullable=False)
+    payment_reference = db.Column(db.String(200))
+    payment_method = db.Column(db.String(80), default='M-Pesa')
+    status = db.Column(db.String(40), default='pending')  # 'pending', 'approved', 'rejected'
+    admin_note = db.Column(db.Text, default='')
+    approved_by = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    approved_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    customer = db.relationship('Customer', backref=db.backref('recharge_requests', lazy=True))
+    approver = db.relationship('AdminUser', foreign_keys=[approved_by], backref=db.backref('approved_recharges', lazy=True))
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'customer_id': self.customer_id,
+            'customer_name': self.customer.full_name if self.customer else '',
+            'phone': self.customer.phone if self.customer else '',
+            'amount': float(self.amount),
+            'payment_reference': self.payment_reference,
+            'payment_method': self.payment_method,
+            'status': self.status,
+            'admin_note': self.admin_note,
+            'approved_by': self.approved_by,
+            'approved_at': self.approved_at.isoformat() if self.approved_at else None,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }

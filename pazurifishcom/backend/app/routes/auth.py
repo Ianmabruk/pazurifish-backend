@@ -12,7 +12,7 @@ auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 
 DEFAULT_ADMIN_EMAILS = {
     'ian@gmail.com',
-    'dickson@gmail.com',
+    'ian.dickson@gmail.com',
     'noah@gmail.com',
 }
 
