@@ -33,12 +33,30 @@ def get_products():
         'Fish & Craft Kitchen': 'Kitchen',
         'Others': 'Drinks',
     }
+    page = max(request.args.get('page', 1, type=int), 1)
+    per_page = min(max(request.args.get('per_page', 100, type=int), 1), 100)
+    query = Product.query.filter_by(is_available=True)
+    category = request.args.get('category', '').strip()
+    search = request.args.get('search', '').strip()
+    if category:
+        query = query.filter(db.func.lower(Product.category) == category.lower())
+    if search:
+        query = query.filter(db.func.lower(Product.name).like(f'%{search.lower()}%'))
+    pagination = query.order_by(Product.featured.desc(), Product.name.asc()).paginate(
+        page=page, per_page=per_page, error_out=False
+    )
     products = []
-    for product in Product.query.filter_by(is_available=True).order_by(Product.name.asc()).all():
+    for product in pagination.items:
         product_data = product.to_dict()
         product_data['category'] = category_aliases.get(product_data['category'], product_data['category'])
         products.append(product_data)
-    return jsonify({'products': products})
+    return jsonify({
+        'products': products,
+        'total': pagination.total,
+        'pages': pagination.pages,
+        'page': pagination.page,
+        'per_page': pagination.per_page,
+    })
 
 
 @products_bp.get('/products/<int:product_id>')

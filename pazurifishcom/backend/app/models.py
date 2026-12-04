@@ -207,6 +207,64 @@ class HeroContent(db.Model):
         }
 
 
+class BlogArticle(db.Model):
+    __tablename__ = 'blog_articles'
+
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(200), nullable=False)
+    slug = db.Column(db.String(220), unique=True, nullable=False, index=True)
+    short_description = db.Column(db.String(500), default='')
+    featured_image = db.Column(db.String(1000), default='')
+    featured_image_alt = db.Column(db.String(300), default='')
+    content = db.Column(db.Text, nullable=False, default='')
+    category = db.Column(db.String(100), default='News and Updates')
+    status = db.Column(db.String(20), default='draft', index=True)
+    meta_title = db.Column(db.String(200), default='')
+    meta_description = db.Column(db.String(500), default='')
+    canonical_url = db.Column(db.String(500), default='')
+    author_name = db.Column(db.String(200), default='')
+    author_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    related_product_ids = db.Column(db.Text, default='[]')
+    gallery = db.Column(db.Text, default='[]')
+    scheduled_at = db.Column(db.DateTime)
+    published_at = db.Column(db.DateTime)
+    views = db.Column(db.Integer, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self, include_content=True):
+        try:
+            related_product_ids = json.loads(self.related_product_ids or '[]')
+        except (TypeError, ValueError):
+            related_product_ids = []
+        try:
+            gallery = json.loads(self.gallery or '[]')
+        except (TypeError, ValueError):
+            gallery = []
+        return {
+            'id': self.id,
+            'title': self.title,
+            'slug': self.slug,
+            'short_description': self.short_description or '',
+            'featured_image': get_cdn_url(self.featured_image or ''),
+            'featured_image_alt': self.featured_image_alt or '',
+            'content': self.content if include_content else '',
+            'category': self.category or 'News and Updates',
+            'status': self.status,
+            'meta_title': self.meta_title or '',
+            'meta_description': self.meta_description or '',
+            'canonical_url': self.canonical_url or '',
+            'author': self.author_name or 'Pazuri Fish',
+            'related_product_ids': related_product_ids if isinstance(related_product_ids, list) else [],
+            'gallery': gallery if isinstance(gallery, list) else [],
+            'scheduled_at': self.scheduled_at.isoformat() if self.scheduled_at else None,
+            'published_at': self.published_at.isoformat() if self.published_at else None,
+            'views': self.views or 0,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class AdminUser(db.Model):
     __tablename__ = 'admin_users'
 

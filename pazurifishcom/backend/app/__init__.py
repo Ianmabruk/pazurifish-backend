@@ -33,6 +33,7 @@ from app.routes.settings import settings_bp
 from app.routes.wallet import wallet_bp
 from app.routes.whatsapp import whatsapp_bp
 from app.routes.categories import categories_bp
+from app.routes.blog import blog_bp
 
 
 def ensure_schema_compatibility():
@@ -760,6 +761,7 @@ def create_app():
     app.register_blueprint(settings_bp)
     app.register_blueprint(customer_auth_bp)
     app.register_blueprint(wallet_bp)
+    app.register_blueprint(blog_bp)
 
     @app.route('/api/health')
     def health():
