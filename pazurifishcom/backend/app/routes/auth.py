@@ -4,7 +4,6 @@ import logging
 from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
-from sqlalchemy import inspect as sa_inspect
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
@@ -59,7 +58,7 @@ def register_user():
 
     if not all([name, email, password]):
         return jsonify({'error': 'full_name, email and password are required'}), 400
-    if email not in get_allowed_admin_emails():
+    if email not in DEFAULT_ADMIN_EMAILS:
         return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
     if len(password) < 8:
         return jsonify({'error': 'Password must contain at least 8 characters.'}), 400
@@ -75,27 +74,6 @@ def register_user():
     ))
     db.session.commit()
     return jsonify({'message': 'User registered successfully.'}), 201
-
-
-@auth_bp.get('/login-diagnostic/<email>')
-def login_diagnostic(email):
-    normalized = normalize_admin_email(email)
-    if normalized not in get_allowed_admin_emails():
-        return jsonify({'authorized': False}), 200
-    user = AdminUser.query.filter_by(email=normalized).first()
-    session_columns = []
-    try:
-        session_columns = [column['name'] for column in sa_inspect(db.engine).get_columns('admin_sessions')]
-    except Exception:
-        session_columns = []
-    return jsonify({
-        'authorized': True,
-        'account_exists': user is not None,
-        'role': user.role if user else None,
-        'password_hash_present': bool(user and user.password_hash),
-        'shared_password_configured': bool(os.getenv('ADMIN_PASSWORD') or os.getenv('INITIAL_ADMIN_PASSWORD')),
-        'session_table_columns': session_columns,
-    }), 200
 
 
 @auth_bp.post('/login')

@@ -801,7 +801,7 @@ def create_app():
 
     @app.route('/api/health/app')
     def health_app():
-        return jsonify({'status': 'ok', 'application': 'healthy', 'build': 'c02c716'})
+        return jsonify({'status': 'ok', 'application': 'healthy', 'build': '3a6f3cb-explicit-allowlist'})
 
     @app.route('/api/health/db')
     def health_db():
