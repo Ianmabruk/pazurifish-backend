@@ -12,7 +12,7 @@ from app.models import AdminSession, AdminUser
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 
 DEFAULT_ADMIN_EMAILS = {
-    'ian@gmail.com',
+    'ien@gmail.com',
     'dickson@gmail.com',
     'noah@gmail.com',
 }
@@ -21,7 +21,7 @@ DEFAULT_ADMIN_EMAILS = {
 def get_allowed_admin_emails():
     configured = os.getenv('ADMIN_ALLOWED_EMAILS', '')
     emails = {item.strip().lower() for item in configured.split(',') if item.strip()}
-    return emails | DEFAULT_ADMIN_EMAILS
+    return emails if configured.strip() else DEFAULT_ADMIN_EMAILS
 
 
 def normalize_admin_email(email):

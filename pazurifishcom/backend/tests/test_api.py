@@ -143,12 +143,12 @@ def test_admin_login_requires_valid_credentials():
 
     os.environ['ADMIN_PROVISION_TOKEN'] = 'test-provision-secret'
     provision = client.post('/api/auth/provision-admin', headers={'X-Admin-Provision-Token': 'test-provision-secret'}, json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'ChangeMe123!',
         'full_name': 'Ian',
     })
     assert provision.status_code == 201
-    good_response = client.post('/api/auth/login', json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    good_response = client.post('/api/auth/login', json={'email': 'ien@gmail.com', 'password': 'ChangeMe123!'})
     assert good_response.status_code == 200
     payload = good_response.get_json()
     assert 'token' in payload
@@ -173,7 +173,7 @@ def test_admin_login_migrates_legacy_admin_sessions_table():
             )
         '''))
         db.session.add(AdminUser(
-            email='ian@gmail.com',
+            email='ien@gmail.com',
             full_name='Ian',
             role='administrator',
             password_hash=generate_password_hash('ChangeMe123!'),
@@ -182,7 +182,7 @@ def test_admin_login_migrates_legacy_admin_sessions_table():
         ensure_schema_compatibility()
 
     response = client.post('/api/auth/login', json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'ChangeMe123!',
     })
 
@@ -195,12 +195,12 @@ def test_admin_login_migrates_legacy_admin_sessions_table():
 
 def test_admin_password_environment_variable_bootstraps_login(monkeypatch):
     monkeypatch.setenv('ADMIN_PASSWORD', 'deployment-test-password')
-    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
+    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'ien@gmail.com')
     app = create_app()
     client = app.test_client()
 
     response = client.post('/api/auth/login', json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'deployment-test-password',
     })
 
@@ -212,6 +212,13 @@ def test_configured_admin_can_register_login_and_access_session(monkeypatch):
     monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'configured-admin@example.com')
     app = create_app()
     client = app.test_client()
+
+    denied_registration = client.post('/api/auth/register', json={
+        'full_name': 'Former Administrator',
+        'email': 'ian@gmail.com',
+        'password': 'FormerPass123!',
+    })
+    assert denied_registration.status_code == 403
 
     registration = client.post('/api/auth/register', json={
         'full_name': 'Configured Administrator',
@@ -263,7 +270,7 @@ def test_existing_admin_can_login_when_not_in_default_allowlist(monkeypatch):
 
 def test_admin_login_upgrades_legacy_null_password_hash(monkeypatch):
     monkeypatch.setenv('ADMIN_PASSWORD', 'deployment-test-password')
-    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
+    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'ien@gmail.com')
     app = create_app()
     client = app.test_client()
 
@@ -282,13 +289,13 @@ def test_admin_login_upgrades_legacy_null_password_hash(monkeypatch):
         '''))
         db.session.execute(text('''
             INSERT INTO admin_users (email, full_name, role)
-            VALUES ('ian@gmail.com', 'Legacy Admin', 'administrator')
+            VALUES ('ien@gmail.com', 'Legacy Admin', 'administrator')
         '''))
         db.session.commit()
         ensure_schema_compatibility()
 
     response = client.post('/api/auth/login', json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'deployment-test-password',
     })
 
@@ -499,10 +506,10 @@ def test_checkout_loyalty_redemption_is_idempotent_and_released_on_cancellation(
     os.environ['ADMIN_PROVISION_TOKEN'] = 'test-loyalty-provision-secret'
     provisioned = client.post('/api/auth/provision-admin', headers={
         'X-Admin-Provision-Token': 'test-loyalty-provision-secret',
-    }, json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    }, json={'email': 'ien@gmail.com', 'password': 'ChangeMe123!'})
     assert provisioned.status_code == 201
     login = client.post('/api/auth/login', json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'ChangeMe123!',
     })
     assert login.status_code == 200
@@ -536,9 +543,9 @@ def test_pos_sales_require_admin_and_use_database_prices():
     os.environ['ADMIN_PROVISION_TOKEN'] = 'test-pos-provision-secret'
     client.post('/api/auth/provision-admin', headers={
         'X-Admin-Provision-Token': 'test-pos-provision-secret',
-    }, json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    }, json={'email': 'ien@gmail.com', 'password': 'ChangeMe123!'})
     login = client.post('/api/auth/login', json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'ChangeMe123!',
     })
     token = login.get_json()['token']
@@ -574,10 +581,10 @@ def test_product_update_preserves_zero_values_and_rejects_invalid_numbers():
     os.environ['ADMIN_PROVISION_TOKEN'] = 'test-product-numeric-provision-secret'
     provisioned = client.post('/api/auth/provision-admin', headers={
         'X-Admin-Provision-Token': 'test-product-numeric-provision-secret',
-    }, json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    }, json={'email': 'ien@gmail.com', 'password': 'ChangeMe123!'})
     assert provisioned.status_code == 201
     login = client.post('/api/auth/login', json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'ChangeMe123!',
     })
     token = login.get_json()['token']
@@ -655,11 +662,11 @@ def test_admin_can_assign_kitchen_serving_sizes():
 
     os.environ['ADMIN_PROVISION_TOKEN'] = 'test-provision-secret'
     client.post('/api/auth/provision-admin', headers={'X-Admin-Provision-Token': 'test-provision-secret'}, json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'ChangeMe123!',
     })
     login = client.post('/api/auth/login', json={
-        'email': 'ian@gmail.com',
+        'email': 'ien@gmail.com',
         'password': 'ChangeMe123!',
     })
     token = login.get_json()['token']
