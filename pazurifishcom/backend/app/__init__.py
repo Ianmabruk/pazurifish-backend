@@ -144,6 +144,21 @@ def ensure_schema_compatibility():
                 conn.execute(text(
                     'ALTER TABLE admin_sessions ADD COLUMN admin_id INTEGER REFERENCES admin_users(id)'
                 ))
+        if 'token' not in session_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text(
+                    'ALTER TABLE admin_sessions ADD COLUMN token VARCHAR(255)'
+                ))
+        if 'expires_at' not in session_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text(
+                    'ALTER TABLE admin_sessions ADD COLUMN expires_at TIMESTAMP WITHOUT TIME ZONE'
+                ))
+        if 'created_at' not in session_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text(
+                    'ALTER TABLE admin_sessions ADD COLUMN created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP'
+                ))
 
     if 'hero_content' in tables:
         hero_columns = {column['name'] for column in inspector.get_columns('hero_content')}
