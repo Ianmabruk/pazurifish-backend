@@ -3,7 +3,7 @@ import os
 from app import create_app
 from app import ensure_schema_compatibility
 from app.extensions import db
-from app.models import AdminSession, AdminUser, Customer, LoyaltyAccount, LoyaltySettings, Product
+from app.models import AdminSession, AdminUser, Customer, LoyaltyAccount, LoyaltySettings, Order, Product
 from sqlalchemy import text
 from werkzeug.security import generate_password_hash
 
@@ -82,6 +82,62 @@ def test_order_creation_calculates_subtotal_and_reference():
     assert payload['delivery_area'] == 'Langata'
     assert 'order_number' in payload
     assert payload['status'] == 'PENDING_CONFIRMATION'
+
+
+def test_latest_orders_requires_admin_and_reports_new_order_cursor(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+
+    unauthorized = client.get('/api/orders/latest')
+    assert unauthorized.status_code == 401
+
+    monkeypatch.setenv('ADMIN_PROVISION_TOKEN', 'order-alert-provision-secret')
+    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'order-alert-admin@example.com')
+    provision = client.post(
+        '/api/auth/provision-admin',
+        headers={'X-Admin-Provision-Token': 'order-alert-provision-secret'},
+        json={
+            'email': 'order-alert-admin@example.com',
+            'password': 'ChangeMe123!',
+            'full_name': 'Order Alert Admin',
+        },
+    )
+    assert provision.status_code == 201
+    login = client.post('/api/auth/login', json={
+        'email': 'order-alert-admin@example.com',
+        'password': 'ChangeMe123!',
+    })
+    assert login.status_code == 200
+    headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+    with app.app_context():
+        baseline_order = Order(order_number='PF-ORDER-ALERT-BASELINE')
+        db.session.add(baseline_order)
+        db.session.commit()
+        baseline_id = baseline_order.id
+
+    baseline = client.get('/api/orders/latest', headers=headers)
+    assert baseline.status_code == 200
+    assert baseline.get_json() == {
+        'latestOrderId': baseline_id,
+        'newOrdersCount': 0,
+    }
+
+    with app.app_context():
+        new_order = Order(order_number='PF-ORDER-ALERT-NEW')
+        db.session.add(new_order)
+        db.session.commit()
+        new_order_id = new_order.id
+
+    updated = client.get(f'/api/orders/latest?after_id={baseline_id}', headers=headers)
+    assert updated.status_code == 200
+    assert updated.get_json() == {
+        'latestOrderId': new_order_id,
+        'newOrdersCount': 1,
+    }
+
+    assert client.get('/api/orders/latest?after_id=-1', headers=headers).status_code == 400
+    assert client.get('/api/orders/latest?after_id=invalid', headers=headers).status_code == 400
 
 
 def test_hero_and_offer_endpoints_expose_content():

@@ -11,6 +11,10 @@ from app.routes.auth import get_authenticated_admin
 orders_bp = Blueprint('orders', __name__, url_prefix='/api')
 
 
+def require_admin():
+    return get_authenticated_admin() is not None
+
+
 def next_order_number():
     count = Order.query.count() + 1
     return f"PF-{datetime.utcnow().strftime('%Y%m%d')}-{count:05d}"
@@ -227,8 +231,33 @@ def create_pos_sale():
 
 @orders_bp.get('/orders')
 def list_orders():
+    if not require_admin():
+        return jsonify({'error': 'Unauthorized'}), 401
     orders = [order.to_dict() for order in Order.query.order_by(Order.created_at.desc()).all()]
     return jsonify({'orders': orders})
+
+
+@orders_bp.get('/orders/latest')
+def latest_orders():
+    if not require_admin():
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    raw_after_id = request.args.get('after_id')
+    after_id = None
+    if raw_after_id is not None:
+        try:
+            after_id = int(raw_after_id)
+        except ValueError:
+            return jsonify({'error': 'after_id must be a non-negative integer.'}), 400
+        if after_id < 0:
+            return jsonify({'error': 'after_id must be a non-negative integer.'}), 400
+
+    latest_order_id = db.session.query(db.func.max(Order.id)).scalar()
+    new_orders_count = Order.query.filter(Order.id > after_id).count() if after_id is not None else 0
+    return jsonify({
+        'latestOrderId': latest_order_id,
+        'newOrdersCount': new_orders_count,
+    })
 
 
 @orders_bp.get('/orders/tracking/<tracking_number>')
@@ -257,5 +286,7 @@ def track_order(tracking_number):
 
 @orders_bp.get('/sales')
 def list_sales():
+    if not require_admin():
+        return jsonify({'error': 'Unauthorized'}), 401
     sales = [sale.to_dict() for sale in Sale.query.order_by(Sale.created_at.desc()).all()]
     return jsonify({'sales': sales})
