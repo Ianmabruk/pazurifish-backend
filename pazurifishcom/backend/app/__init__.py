@@ -787,6 +787,25 @@ def create_app():
         except Exception:
             return jsonify({'status': 'degraded', 'primary': 'offline'}), 503
 
+    @app.route('/api/health/app')
+    def health_app():
+        return jsonify({'status': 'ok', 'application': 'healthy'})
+
+    @app.route('/api/health/db')
+    def health_db():
+        try:
+            with db.engine.connect() as connection:
+                connection.execute(text('SELECT 1'))
+            inspector = inspect(db.engine)
+            required_tables = {'admin_users', 'admin_sessions', 'customers', 'loyalty_accounts', 'products', 'orders'}
+            tables = set(inspector.get_table_names())
+            missing = sorted(required_tables - tables)
+            if missing:
+                return jsonify({'status': 'degraded', 'database': 'connected', 'missing_tables': missing}), 503
+            return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present'})
+        except Exception:
+            return jsonify({'status': 'degraded', 'database': 'offline'}), 503
+
     return app
 
 
