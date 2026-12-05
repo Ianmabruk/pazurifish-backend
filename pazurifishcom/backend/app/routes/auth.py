@@ -45,7 +45,7 @@ def get_authenticated_admin():
     if admin is None or admin.role != 'administrator':
         return None
     email = normalize_admin_email(admin.email)
-    if email not in get_allowed_admin_emails():
+    if email not in DEFAULT_ADMIN_EMAILS:
         return None
     return admin
 
