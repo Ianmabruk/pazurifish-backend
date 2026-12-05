@@ -167,6 +167,10 @@ def ensure_schema_compatibility():
             if column_name not in session_columns:
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
+        if db.engine.dialect.name == 'postgresql':
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE admin_sessions ALTER COLUMN admin_user_id DROP NOT NULL'))
+                conn.execute(text('ALTER TABLE admin_sessions ALTER COLUMN token_hash DROP NOT NULL'))
 
     if 'hero_content' in tables:
         hero_columns = {column['name'] for column in inspector.get_columns('hero_content')}
