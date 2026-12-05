@@ -1,5 +1,6 @@
 import os
 import secrets
+import logging
 from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
@@ -12,7 +13,7 @@ auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 
 DEFAULT_ADMIN_EMAILS = {
     'ian@gmail.com',
-    'ian.dickson@gmail.com',
+    'dickson@gmail.com',
     'noah@gmail.com',
 }
 
@@ -77,47 +78,57 @@ def register_user():
 
 @auth_bp.post('/login')
 def login_user():
-    payload = request.get_json(silent=True) or {}
-    email = normalize_admin_email(payload.get('email'))
-    password = payload.get('password') or ''
+    try:
+        payload = request.get_json(silent=True) or {}
+        email = normalize_admin_email(payload.get('email'))
+        password = payload.get('password') or ''
 
-    if not all([email, password]):
-        return jsonify({'error': 'email and password are required'}), 400
+        if not all([email, password]):
+            return jsonify({'error': 'email and password are required'}), 400
 
-    admin_password = os.getenv('ADMIN_PASSWORD', '')
-    user = AdminUser.query.filter_by(email=email).first()
-
-    if user is None:
         if email not in get_allowed_admin_emails():
             return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
-        # Allow first-time login with the shared admin password, provisioning securely.
-        if admin_password and secrets.compare_digest(password, admin_password):
-            user = AdminUser(
-                email=email,
-                full_name='Pazuri Administrator',
-                role='administrator',
-                password_hash=generate_password_hash(password),
-            )
-            db.session.add(user)
-            db.session.commit()
-        else:
-            return jsonify({'error': 'Invalid credentials'}), 401
-    elif not user.password_hash or not check_password_hash(user.password_hash, password):
-        # Allow rotation: if password matches env var, update hash.
-        if admin_password and secrets.compare_digest(password, admin_password):
-            user.password_hash = generate_password_hash(password)
-            db.session.commit()
-        else:
-            return jsonify({'error': 'Invalid credentials'}), 401
 
-    token = secrets.token_urlsafe(32)
-    db.session.add(AdminSession(
-        admin_id=user.id,
-        token=token,
-        expires_at=datetime.utcnow() + timedelta(hours=12),
-    ))
-    db.session.commit()
-    return jsonify({'message': 'Login successful.', 'token': token, 'user': user.to_dict()}), 200
+        admin_password = os.getenv('ADMIN_PASSWORD') or os.getenv('INITIAL_ADMIN_PASSWORD') or ''
+        user = AdminUser.query.filter_by(email=email).first()
+
+        if user is None:
+            if admin_password and secrets.compare_digest(password, admin_password):
+                user = AdminUser(
+                    email=email,
+                    full_name='Pazuri Administrator',
+                    role='administrator',
+                    password_hash=generate_password_hash(password),
+                )
+                db.session.add(user)
+                db.session.commit()
+            else:
+                return jsonify({'error': 'Invalid credentials'}), 401
+        elif not user.password_hash or not check_password_hash(user.password_hash, password):
+            if admin_password and secrets.compare_digest(password, admin_password):
+                user.password_hash = generate_password_hash(password)
+                db.session.commit()
+            else:
+                return jsonify({'error': 'Invalid credentials'}), 401
+
+        token = secrets.token_urlsafe(32)
+        db.session.add(AdminSession(
+            admin_id=user.id,
+            token=token,
+            expires_at=datetime.utcnow() + timedelta(hours=12),
+        ))
+        db.session.commit()
+        return jsonify({'message': 'Login successful.', 'token': token, 'user': user.to_dict()}), 200
+    except Exception as exc:
+        db.session.rollback()
+        logging.exception('Administrator login failed')
+        return jsonify({
+            'error': 'Authentication service temporarily unavailable',
+            'diagnostic': {
+                'exception_type': type(exc).__name__,
+                'exception_message': str(exc),
+            },
+        }), 500
 
 
 @auth_bp.post('/provision-admin')

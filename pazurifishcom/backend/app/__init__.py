@@ -802,6 +802,18 @@ def create_app():
             missing = sorted(required_tables - tables)
             if missing:
                 return jsonify({'status': 'degraded', 'database': 'connected', 'missing_tables': missing}), 503
+            required_columns = {
+                'admin_users': {'id', 'email', 'password_hash', 'role'},
+                'admin_sessions': {'id', 'admin_id', 'token', 'expires_at', 'created_at'},
+            }
+            missing_columns = {}
+            for table_name, required in required_columns.items():
+                columns = {column['name'] for column in inspector.get_columns(table_name)}
+                missing = sorted(required - columns)
+                if missing:
+                    missing_columns[table_name] = missing
+            if missing_columns:
+                return jsonify({'status': 'degraded', 'database': 'connected', 'missing_columns': missing_columns}), 503
             return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present'})
         except Exception:
             return jsonify({'status': 'degraded', 'database': 'offline'}), 503
