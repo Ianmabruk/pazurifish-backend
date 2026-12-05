@@ -297,6 +297,32 @@ def test_customer_registration_creates_loyalty_account_and_normalizes_kenyan_pho
     }).status_code == 400
 
 
+def test_authenticated_customer_can_restore_loyalty_account():
+    app = create_app()
+    client = app.test_client()
+
+    assert client.get('/api/loyalty/account').status_code == 401
+
+    registration = client.post('/api/customer/register', json={
+        'full_name': 'Rewards Customer',
+        'phone': '0712345678',
+        'pin': '1234',
+        'confirm_pin': '1234',
+    })
+    assert registration.status_code == 201
+    registration_data = registration.get_json()
+
+    response = client.get('/api/loyalty/account', headers={
+        'Authorization': f"Bearer {registration_data['token']}",
+    })
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload['account']['customer_id'] == registration_data['customer']['id']
+    assert payload['settings']
+    assert payload['has_consented'] is False
+
+
 def test_customer_login_accepts_legacy_phone_format():
     app = create_app()
     client = app.test_client()

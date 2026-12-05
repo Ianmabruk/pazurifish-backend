@@ -164,6 +164,30 @@ def update_settings():
     return jsonify({'settings': settings.to_dict()})
 
 
+@loyalty_bp.get('/account')
+def get_account():
+    customer = customer_from_request()
+    if customer is None or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    if not account:
+        return jsonify({'error': 'Loyalty account not found'}), 404
+
+    settings = get_loyalty_settings()
+    terms_version = settings.terms_version if hasattr(settings, 'terms_version') else '1.0'
+    consent = LoyaltyConsent.query.filter_by(
+        account_id=account.id,
+        terms_version=terms_version,
+    ).first()
+
+    return jsonify({
+        'account': account.to_dict(),
+        'settings': settings.to_dict(),
+        'has_consented': consent.accepted if consent else False,
+    })
+
+
 @loyalty_bp.post('/adjust')
 def adjust_points():
     admin = require_admin()
