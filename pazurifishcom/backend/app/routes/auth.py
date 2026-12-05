@@ -86,13 +86,12 @@ def login_user():
         if not all([email, password]):
             return jsonify({'error': 'email and password are required'}), 400
 
-        if email not in get_allowed_admin_emails():
-            return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
-
         admin_password = os.getenv('ADMIN_PASSWORD') or os.getenv('INITIAL_ADMIN_PASSWORD') or ''
         user = AdminUser.query.filter_by(email=email).first()
 
         if user is None:
+            if email not in get_allowed_admin_emails():
+                return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
             if admin_password and secrets.compare_digest(password, admin_password):
                 user = AdminUser(
                     email=email,
@@ -104,6 +103,8 @@ def login_user():
                 db.session.commit()
             else:
                 return jsonify({'error': 'Invalid credentials'}), 401
+        elif user.role != 'administrator':
+            return jsonify({'error': 'This account does not have administrator access.'}), 403
         elif not user.password_hash or not check_password_hash(user.password_hash, password):
             if admin_password and secrets.compare_digest(password, admin_password):
                 user.password_hash = generate_password_hash(password)
