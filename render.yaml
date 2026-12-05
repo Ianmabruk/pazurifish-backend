@@ -3,7 +3,7 @@ services:
     name: pazuri-backend
     runtime: python
     rootDir: pazurifishcom/backend
-    buildCommand: pip install --no-cache-dir -r requirements.txt && echo "BUILD v3"
+    buildCommand: pip install --no-cache-dir -r requirements.txt && echo "BUILD v5"
     startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --threads 2 --timeout 120
     envVars:
       - key: DATABASE_URL
@@ -16,6 +16,12 @@ services:
         generateValue: true
       - key: ADMIN_PASSWORD
         sync: false
+      - key: INITIAL_ADMIN_EMAIL
+        sync: false
+      - key: INITIAL_ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_ALLOWED_EMAILS
+        value: "ien@gmail.com,dickson@gmail.com,noah@gmail.com"
       - key: FLASK_ENV
         value: production
       - key: CORS_ORIGINS
