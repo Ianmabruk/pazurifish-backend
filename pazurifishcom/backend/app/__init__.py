@@ -159,6 +159,14 @@ def ensure_schema_compatibility():
                 conn.execute(text(
                     'ALTER TABLE admin_sessions ADD COLUMN created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP'
                 ))
+        for column_name, ddl in {
+            'admin_user_id': 'ALTER TABLE admin_sessions ADD COLUMN admin_user_id INTEGER REFERENCES admin_users(id)',
+            'token_hash': 'ALTER TABLE admin_sessions ADD COLUMN token_hash VARCHAR(255)',
+            'revoked_at': 'ALTER TABLE admin_sessions ADD COLUMN revoked_at TIMESTAMP WITHOUT TIME ZONE',
+        }.items():
+            if column_name not in session_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
 
     if 'hero_content' in tables:
         hero_columns = {column['name'] for column in inspector.get_columns('hero_content')}

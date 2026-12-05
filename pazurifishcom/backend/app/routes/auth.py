@@ -22,7 +22,7 @@ DEFAULT_ADMIN_EMAILS = {
 def get_allowed_admin_emails():
     configured = os.getenv('ADMIN_ALLOWED_EMAILS', '')
     emails = {item.strip().lower() for item in configured.split(',') if item.strip()}
-    return emails or DEFAULT_ADMIN_EMAILS
+    return emails | DEFAULT_ADMIN_EMAILS
 
 
 def normalize_admin_email(email):
@@ -137,6 +137,8 @@ def login_user():
         db.session.add(AdminSession(
             admin_id=user.id,
             token=token,
+            admin_user_id=user.id,
+            token_hash=token,
             expires_at=datetime.utcnow() + timedelta(hours=12),
         ))
         db.session.commit()

@@ -290,6 +290,9 @@ class AdminSession(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'), nullable=False)
     token = db.Column(db.String(255), unique=True, nullable=False)
+    admin_user_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    token_hash = db.Column(db.String(255))
+    revoked_at = db.Column(db.DateTime)
     expires_at = db.Column(db.DateTime, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
