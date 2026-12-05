@@ -296,7 +296,11 @@ class AdminSession(db.Model):
     expires_at = db.Column(db.DateTime, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-    admin = db.relationship('AdminUser', backref=db.backref('sessions', lazy=True))
+    admin = db.relationship(
+        'AdminUser',
+        foreign_keys=[admin_id],
+        backref=db.backref('sessions', lazy=True),
+    )
 
     def is_expired(self):
         return datetime.utcnow() > self.expires_at
