@@ -1,17 +1,17 @@
 import os
 import secrets
+from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
-from app.models import AdminUser
+from app.models import AdminUser, AdminToken
 
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
-ADMIN_TOKENS = {}
 
 DEFAULT_ADMIN_EMAILS = {
-    'ian@gmail.com',
+    'ien@gmail.com',
     'dickson@gmail.com',
     'noah@gmail.com',
 }
@@ -20,6 +20,10 @@ DEFAULT_ADMIN_EMAILS = {
 def get_allowed_admin_emails():
     configured = os.getenv('ADMIN_ALLOWED_EMAILS', '')
     emails = {item.strip().lower() for item in configured.split(',') if item.strip()}
+    # Also include INITIAL_ADMIN_EMAIL if set
+    initial_email = os.getenv('INITIAL_ADMIN_EMAIL', '').strip().lower()
+    if initial_email:
+        emails.add(initial_email)
     return emails or DEFAULT_ADMIN_EMAILS
 
 
@@ -32,13 +36,27 @@ def get_authenticated_admin():
     if not header.startswith('Bearer '):
         return None
     token = header.split(' ', 1)[1].strip()
-    email = ADMIN_TOKENS.get(token)
-    if not email:
+    admin_token = AdminToken.query.filter_by(token=token).first()
+    if not admin_token or not admin_token.is_valid():
         return None
-    email = normalize_admin_email(email)
+    email = normalize_admin_email(admin_token.email)
     if email not in get_allowed_admin_emails():
         return None
+    # Update last used timestamp
+    admin_token.last_used_at = datetime.utcnow()
+    db.session.commit()
     return AdminUser.query.filter_by(email=email).first()
+
+
+def cleanup_expired_tokens():
+    """Remove expired and revoked tokens from the database."""
+    try:
+        AdminToken.query.filter(
+            (AdminToken.expires_at < datetime.utcnow()) | (AdminToken.revoked == True)
+        ).delete()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
 
 
 @auth_bp.post('/register')
@@ -70,42 +88,51 @@ def register_user():
 
 @auth_bp.post('/login')
 def login_user():
-    payload = request.get_json(silent=True) or {}
-    email = normalize_admin_email(payload.get('email'))
-    password = payload.get('password') or ''
+    try:
+        payload = request.get_json(silent=True) or {}
+        email = normalize_admin_email(payload.get('email'))
+        password = payload.get('password') or ''
 
-    if not all([email, password]):
-        return jsonify({'error': 'email and password are required'}), 400
-    if email not in get_allowed_admin_emails():
-        return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
+        if not all([email, password]):
+            return jsonify({'error': 'email and password are required'}), 400
+        if email not in get_allowed_admin_emails():
+            return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
 
-    admin_password = os.getenv('ADMIN_PASSWORD', '')
-    user = AdminUser.query.filter_by(email=email).first()
+        admin_password = os.getenv('ADMIN_PASSWORD', '')
+        user = AdminUser.query.filter_by(email=email).first()
 
-    if user is None:
-        # Allow first-time login with the shared admin password, provisioning securely.
-        if admin_password and secrets.compare_digest(password, admin_password):
-            user = AdminUser(
-                email=email,
-                full_name='Pazuri Administrator',
-                role='administrator',
-                password_hash=generate_password_hash(password),
-            )
-            db.session.add(user)
-            db.session.commit()
-        else:
-            return jsonify({'error': 'Invalid credentials'}), 401
-    elif not check_password_hash(user.password_hash, password):
-        # Allow rotation: if password matches env var, update hash.
-        if admin_password and secrets.compare_digest(password, admin_password):
-            user.password_hash = generate_password_hash(password)
-            db.session.commit()
-        else:
-            return jsonify({'error': 'Invalid credentials'}), 401
+        if user is None:
+            # Allow first-time login with the shared admin password, provisioning securely.
+            if admin_password and secrets.compare_digest(password, admin_password):
+                user = AdminUser(
+                    email=email,
+                    full_name='Pazuri Administrator',
+                    role='administrator',
+                    password_hash=generate_password_hash(password),
+                )
+                db.session.add(user)
+                db.session.commit()
+            else:
+                return jsonify({'error': 'Invalid credentials'}), 401
+        elif not check_password_hash(user.password_hash, password):
+            # Allow rotation: if password matches env var, update hash.
+            if admin_password and secrets.compare_digest(password, admin_password):
+                user.password_hash = generate_password_hash(password)
+                db.session.commit()
+            else:
+                return jsonify({'error': 'Invalid credentials'}), 401
 
-    token = secrets.token_urlsafe(32)
-    ADMIN_TOKENS[token] = email
-    return jsonify({'message': 'Login successful.', 'token': token, 'user': user.to_dict()}), 200
+        token = secrets.token_urlsafe(32)
+        expires_at = datetime.utcnow() + timedelta(days=30)
+        admin_token = AdminToken(token=token, email=email, expires_at=expires_at)
+        db.session.add(admin_token)
+        db.session.commit()
+        return jsonify({'message': 'Login successful.', 'token': token, 'user': user.to_dict()}), 200
+    except Exception as e:
+        db.session.rollback()
+        import logging
+        logging.exception('Administrator login failed')
+        return jsonify({'error': 'Authentication service temporarily unavailable'}), 500
 
 
 @auth_bp.post('/provision-admin')
@@ -144,7 +171,10 @@ def logout_user():
     header = request.headers.get('Authorization', '')
     if header.startswith('Bearer '):
         token = header.split(' ', 1)[1].strip()
-        ADMIN_TOKENS.pop(token, None)
+        admin_token = AdminToken.query.filter_by(token=token).first()
+        if admin_token:
+            admin_token.revoked = True
+            db.session.commit()
     return jsonify({'message': 'Logged out successfully.'}), 200
 
 

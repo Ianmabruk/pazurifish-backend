@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard,
@@ -38,8 +38,9 @@ import {
   MoreHorizontal,
   ChevronLeft,
   ChevronRight,
+  Newspaper,
 } from 'lucide-react'
-import { adminApi, publicApi, formatKsh, type Product, type Promotion, type HeroContent, type Deal, type LoyaltyAccount, type LoyaltySettings, type LoyaltyTransaction, type Order, type WalletAccount, type WalletTransaction, type RechargeRequest } from '../storefront/shared'
+import { adminApi, publicApi, formatKsh, type Product, type Promotion, type HeroContent, type Deal, type LoyaltyAccount, type LoyaltySettings, type LoyaltyTransaction, type Order, type WalletAccount, type WalletTransaction, type RechargeRequest, isUnauthorizedError, handleUnauthorizedError } from '../storefront/shared'
 import { Button, Input, Select, Textarea, Badge, Modal, ConfirmDialog, LoadingState, EmptyState, Table, PageHeader, Container, Section, Card, Tabs, TabList, TabTrigger, TabContent } from '../components/SharedComponents'
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand'
 
@@ -51,6 +52,7 @@ const TABS = [
   { id: 'hero', label: 'Hero Section', icon: Image },
   { id: 'deals', label: 'Deals of the Week', icon: Star },
   { id: 'orders', label: 'Orders', icon: ShoppingBag },
+  { id: 'blog', label: 'Blog Management', icon: Newspaper },
   { id: 'loyalty', label: 'Loyalty', icon: Gift },
   { id: 'wallet', label: 'Wallet & Recharge', icon: Wallet },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -58,7 +60,7 @@ const TABS = [
 
 type TabId = typeof TABS[number]['id']
 
-const CATEGORIES = ['Raw Fish Butchery', 'Fish & Craft Kitchen', 'Combos', 'Others']
+const CATEGORIES = ['Raw Fish Butchery', 'Fish and Craft Kitchen', 'Combos', 'Others']
 
 export default function AdminDashboard() {
   const navigate = useNavigate()
@@ -84,6 +86,22 @@ export default function AdminDashboard() {
   const [walletSearch, setWalletSearch] = useState('')
   const [walletStatusFilter, setWalletStatusFilter] = useState('')
   const [settings, setSettings] = useState<any>(null)
+  const [blogArticles, setBlogArticles] = useState<any[]>([])
+  const [blogForm, setBlogForm] = useState({
+    id: 0,
+    title: '',
+    slug: '',
+    short_description: '',
+    featured_image: '',
+    featured_image_alt: '',
+    content: '',
+    category: 'Recipes',
+    status: 'draft',
+    meta_title: '',
+    meta_description: '',
+    scheduled_at: '',
+    gallery: [] as string[],
+  })
 
   // Form states
   const [showProductForm, setShowProductForm] = useState(false)
@@ -203,6 +221,9 @@ export default function AdminDashboard() {
           case 'orders':
             await loadOrders()
             break
+          case 'blog':
+            await loadBlog()
+            break
           case 'loyalty':
             await loadLoyaltyOverview()
             await loadLoyaltyCustomers()
@@ -216,6 +237,10 @@ export default function AdminDashboard() {
             break
         }
       } catch (err) {
+        if (isUnauthorizedError(err)) {
+          handleUnauthorizedError(navigate)
+          return
+        }
         setError(err instanceof Error ? err.message : 'Failed to load data')
       } finally {
         setLoading(false)
@@ -296,6 +321,88 @@ export default function AdminDashboard() {
     setSettings(res.settings)
   }
 
+  async function loadBlog() {
+    const res = await adminApi.blog.list(token!)
+    setBlogArticles(res.articles)
+  }
+
+  function resetBlogForm() {
+    setBlogForm({ id: 0, title: '', slug: '', short_description: '', featured_image: '', featured_image_alt: '', content: '', category: 'Recipes', status: 'draft', meta_title: '', meta_description: '', scheduled_at: '', gallery: [] })
+  }
+
+  function editBlog(article: any) {
+    setBlogForm({
+      id: article.id,
+      title: article.title || '',
+      slug: article.slug || '',
+      short_description: article.short_description || '',
+      featured_image: article.featured_image || '',
+      featured_image_alt: article.featured_image_alt || '',
+      content: article.content || '',
+      category: article.category || 'Recipes',
+      status: article.status || 'draft',
+      meta_title: article.meta_title || '',
+      meta_description: article.meta_description || '',
+      scheduled_at: article.scheduled_at ? article.scheduled_at.slice(0, 16) : '',
+      gallery: Array.isArray(article.gallery) ? article.gallery : [],
+    })
+  }
+
+  async function saveBlog(status: 'draft' | 'published' | 'scheduled') {
+    if (!blogForm.title.trim()) {
+      setError('Article title is required')
+      return
+    }
+    if (status === 'scheduled' && !blogForm.scheduled_at) {
+      setError('Choose a scheduled publication date')
+      return
+    }
+    const data = { ...blogForm, status, id: undefined }
+    if (blogForm.id) await adminApi.blog.update(token!, blogForm.id, data)
+    else await adminApi.blog.create(token!, data)
+    resetBlogForm()
+    await loadBlog()
+  }
+
+  async function deleteBlog(id: number) {
+    if (!window.confirm('Delete this article?')) return
+    await adminApi.blog.delete(token!, id)
+    await loadBlog()
+  }
+
+  async function uploadBlogImage(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    try {
+      const uploaded = await adminApi.blog.upload(token!, file)
+      setBlogForm((current) => ({
+        ...current,
+        featured_image: uploaded.url,
+      }))
+    } catch (uploadError) {
+      setError(uploadError instanceof Error ? uploadError.message : 'Image upload failed')
+    } finally {
+      event.target.value = ''
+    }
+
+    async function uploadInlineBlogImage(event: React.ChangeEvent<HTMLInputElement>) {
+      const file = event.target.files?.[0]
+      if (!file) return
+      try {
+        const uploaded = await adminApi.blog.upload(token!, file)
+        setBlogForm((current) => ({
+          ...current,
+          gallery: [...current.gallery, uploaded.url],
+          content: `${current.content}<figure><img src="${uploaded.url}" alt="" /><figcaption>Image caption</figcaption></figure>`,
+        }))
+      } catch (uploadError) {
+        setError(uploadError instanceof Error ? uploadError.message : 'Image upload failed')
+      } finally {
+        event.target.value = ''
+      }
+    }
+  }
+
   async function loadCategories() {
     const res = await adminApi.categories.list(token!)
     setCategories(res.categories)
@@ -320,6 +427,10 @@ export default function AdminDashboard() {
       setProductForm(initialProductForm())
       await loadProducts()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to save product')
     }
   }
@@ -330,6 +441,10 @@ export default function AdminDashboard() {
       await adminApi.products.delete(token!, id)
       await loadProducts()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete product')
     }
   }
@@ -370,6 +485,10 @@ export default function AdminDashboard() {
       setCategoryForm(initialCategoryForm())
       await loadCategories()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to save category')
     }
   }
@@ -380,6 +499,10 @@ export default function AdminDashboard() {
       await adminApi.categories.delete(token!, id)
       await loadCategories()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete category')
     }
   }
@@ -411,6 +534,10 @@ export default function AdminDashboard() {
       setPromoForm(initialPromoForm())
       await loadPromotions()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to save promotion')
     }
   }
@@ -421,6 +548,10 @@ export default function AdminDashboard() {
       await adminApi.promotions.delete(token!, id)
       await loadPromotions()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete promotion')
     }
   }
@@ -463,6 +594,10 @@ export default function AdminDashboard() {
       setHeroForm(initialHeroForm())
       await loadHero()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to save hero slide')
     }
   }
@@ -473,6 +608,10 @@ export default function AdminDashboard() {
       await adminApi.hero.delete(token!, id)
       await loadHero()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete hero slide')
     }
   }
@@ -507,6 +646,10 @@ export default function AdminDashboard() {
       setDealForm(initialDealForm())
       await loadDeals()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to save deal')
     }
   }
@@ -517,6 +660,10 @@ export default function AdminDashboard() {
       await adminApi.deals.delete(token!, id)
       await loadDeals()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete deal')
     }
   }
@@ -547,6 +694,10 @@ export default function AdminDashboard() {
       await adminApi.orders.updateStatus(token!, orderId, status)
       await loadOrders()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to update order')
     }
   }
@@ -561,6 +712,10 @@ export default function AdminDashboard() {
       await loadLoyaltyCustomers()
       await loadLoyaltyOverview()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to adjust points')
     }
   }
@@ -576,6 +731,10 @@ export default function AdminDashboard() {
       await adminApi.wallet.approveRecharge(token!, recharge.id)
       await loadWalletRecharges()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to approve recharge')
     }
   }
@@ -586,6 +745,10 @@ export default function AdminDashboard() {
       await adminApi.wallet.rejectRecharge(token!, recharge.id)
       await loadWalletRecharges()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to reject recharge')
     }
   }
@@ -597,6 +760,10 @@ export default function AdminDashboard() {
       await adminApi.loyalty.settings.update(token!, loyaltySettings!)
       await loadLoyaltySettings()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to save settings')
     }
   }
@@ -608,6 +775,10 @@ export default function AdminDashboard() {
       await adminApi.settings.update(token!, settings)
       await loadSettings()
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Failed to save settings')
     }
   }
@@ -621,6 +792,10 @@ export default function AdminDashboard() {
       const url = await uploadImage(file)
       setter(url)
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorizedError(navigate)
+        return
+      }
       setError(err instanceof Error ? err.message : 'Upload failed')
     }
   }
@@ -830,6 +1005,61 @@ export default function AdminDashboard() {
                     kicker="Orders"
                   />
                   <OrdersTable orders={orders} onStatusChange={updateOrderStatus} loading={loading} />
+                </div>
+              )}
+
+              {activeTab === 'blog' && (
+                <div>
+                  <PageHeader title="Blog Management" subtitle="Create and publish seafood education" kicker="Blog" />
+                  <div className="admin-grid" style={{ gridTemplateColumns: 'minmax(280px, 1fr) minmax(320px, 1.4fr)' }}>
+                    <Card>
+                      <h3 style={{ marginBottom: '16px' }}>Articles</h3>
+                      {blogArticles.map((article) => (
+                        <div key={article.id} className="blog-admin-row">
+                          <button type="button" onClick={() => editBlog(article)}>
+                            <strong>{article.title}</strong>
+                            <span>{article.status} · {article.category}</span>
+                          </button>
+                          <Button variant="ghost" size="sm" onClick={() => deleteBlog(article.id)} aria-label={`Delete ${article.title}`}><Trash2 size={16} /></Button>
+                        </div>
+                      ))}
+                      {blogArticles.length === 0 && <EmptyState title="No articles yet" description="Create the first article." />}
+                    </Card>
+                    <Card>
+                      <h3 style={{ marginBottom: '16px' }}>{blogForm.id ? 'Edit article' : 'Create article'}</h3>
+                      <div className="grid gap-4">
+                        <Input label="Article title" value={blogForm.title} onChange={(event) => setBlogForm((current) => ({ ...current, title: event.target.value }))} />
+                        <Input label="Slug" value={blogForm.slug} onChange={(event) => setBlogForm((current) => ({ ...current, slug: event.target.value }))} />
+                        <Textarea label="Short description" value={blogForm.short_description} onChange={(event) => setBlogForm((current) => ({ ...current, short_description: event.target.value }))} />
+                        <Input label="Featured image URL" value={blogForm.featured_image} onChange={(event) => setBlogForm((current) => ({ ...current, featured_image: event.target.value }))} />
+                        <Input label="Upload featured image" type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={uploadBlogImage} />
+                        {blogForm.featured_image && <img src={blogForm.featured_image} alt="Featured image preview" style={{ width: '100%', maxHeight: '220px', objectFit: 'cover', borderRadius: '12px' }} />}
+                        <Input label="Featured image alt text" value={blogForm.featured_image_alt} onChange={(event) => setBlogForm((current) => ({ ...current, featured_image_alt: event.target.value }))} />
+                        <Select label="Category" value={blogForm.category} onChange={(event) => setBlogForm((current) => ({ ...current, category: event.target.value }))}>
+                          <option>Recipes</option><option>Fish Benefits</option><option>Cooking Guides</option><option>Seafood Education</option><option>Product Guides</option><option>News and Updates</option>
+                        </Select>
+                        <div className="blog-editor-toolbar" aria-label="Article formatting">
+                          <Button type="button" size="sm" variant="secondary" onClick={() => setBlogForm((current) => ({ ...current, content: `${current.content}<h2>Heading</h2>` }))}>H2</Button>
+                          <Button type="button" size="sm" variant="secondary" onClick={() => setBlogForm((current) => ({ ...current, content: `${current.content}<strong>Bold text</strong>` }))}>Bold</Button>
+                          <Button type="button" size="sm" variant="secondary" onClick={() => setBlogForm((current) => ({ ...current, content: `${current.content}<em>Italic text</em>` }))}>Italic</Button>
+                          <Button type="button" size="sm" variant="secondary" onClick={() => setBlogForm((current) => ({ ...current, content: `${current.content}<ul><li>List item</li></ul>` }))}>List</Button>
+                          <Button type="button" size="sm" variant="secondary" onClick={() => setBlogForm((current) => ({ ...current, content: `${current.content}<blockquote>Quote</blockquote>` }))}>Quote</Button>
+                          <Button type="button" size="sm" variant="secondary" onClick={() => setBlogForm((current) => ({ ...current, content: `${current.content}<table><tbody><tr><th>Item</th><th>Value</th></tr></tbody></table>` }))}>Table</Button>
+                        </div>
+                        <Textarea label="Article content (HTML)" value={blogForm.content} onChange={(event) => setBlogForm((current) => ({ ...current, content: event.target.value }))} rows={12} />
+                        <Input label="Upload inline image" type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={uploadInlineBlogImage} />
+                        <Input label="Meta title" value={blogForm.meta_title} onChange={(event) => setBlogForm((current) => ({ ...current, meta_title: event.target.value }))} />
+                        <Textarea label="Meta description" value={blogForm.meta_description} onChange={(event) => setBlogForm((current) => ({ ...current, meta_description: event.target.value }))} />
+                        <Input label="Schedule publication" type="datetime-local" value={blogForm.scheduled_at} onChange={(event) => setBlogForm((current) => ({ ...current, scheduled_at: event.target.value }))} />
+                        <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                          <Button variant="secondary" onClick={() => saveBlog('draft')}><Download size={16} /> Save draft</Button>
+                          <Button variant="primary" onClick={() => saveBlog('published')}><Upload size={16} /> Publish</Button>
+                          <Button variant="outline" onClick={() => saveBlog('scheduled')}><Calendar size={16} /> Schedule</Button>
+                          {blogForm.id > 0 && <Button variant="ghost" onClick={resetBlogForm}>Cancel</Button>}
+                        </div>
+                      </div>
+                    </Card>
+                  </div>
                 </div>
               )}
 

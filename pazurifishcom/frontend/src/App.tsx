@@ -58,6 +58,7 @@ import {
   CircleCheck,
   CircleDot,
   ListChecks,
+  Newspaper,
 } from 'lucide-react'
 import { FaFacebookF, FaInstagram, FaTiktok } from 'react-icons/fa6'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
@@ -81,6 +82,8 @@ import {
   Table,
   PaymentSuccessAnimation,
   CheckoutPrintingAnimation,
+  ProductCatalogSection,
+  FloatingMobileNav,
 } from './components/SharedComponents'
 import {
   apiUrl,
@@ -350,7 +353,7 @@ function StorefrontPage() {
     const loadContent = async () => {
       setProductsLoading(true)
       const results = await Promise.allSettled([
-        publicApi.products.list(),
+        publicApi.products.list({ per_page: 20 }),
         publicApi.hero.get(),
         publicApi.offers.list(),
         publicApi.categories.homepage(),
@@ -739,6 +742,7 @@ function StorefrontPage() {
         <section className="category-grid-section" id="categories" aria-label="Product categories">
           <div className="category-grid-heading">
             <h2>Categories</h2>
+            <button type="button" className="category-grid-view-all" onClick={() => navigate('/shop')}>View All</button>
           </div>
           <div className="category-grid">
             {homepageCategories.map((category) => (
@@ -811,90 +815,25 @@ function StorefrontPage() {
           )}
         </section>
 
-        {/* FEATURED PRODUCTS SECTION - Redesigned */}
-        <section id="shop" className="featured-section-redesigned">
-          <div className="featured-section-heading">
+        {/* FEATURED PRODUCTS SECTION - Using ProductCatalogSection */}
+        {productsError ? (
+          <section className="featured-section-redesigned" aria-label="Product loading error">
             <h2>Featured Products</h2>
-            <button type="button" className="featured-view-all-btn" onClick={() => {
-              setSelectedCategory('All Products')
-              setQuery('')
-              setShowAllProducts((showAll) => !showAll)
-            }}>
-              {showAllProducts ? 'Show Featured' : 'View All'} <ArrowRight size={15} />
-            </button>
-          </div>
-
-          {productsLoading ? (
-            <div className="empty-state" role="status" style={{ textAlign: 'center', padding: '60px 24px' }}>
-              <p>Loading products…</p>
-            </div>
-          ) : productsError ? (
-            <div className="empty-state" role="alert" style={{ textAlign: 'center', padding: '60px 24px' }}>
-              <p>Products are temporarily unavailable. Please try again.</p>
-              <button type="button" className="brand-action-button" onClick={handleProductsRetry}>Try again</button>
-            </div>
-          ) : visibleProducts.length === 0 ? (
-            <div className="empty-state" style={{ textAlign: 'center', padding: '60px 24px', color: 'var(--secondary)' }}>
-              <p style={{ margin: '0 0 16px', fontSize: '1.1rem' }}>No products match your search just yet.</p>
-              <button type="button" className="brand-action-button" onClick={() => { setQuery(''); setShowAllProducts(false) }}>Clear Search</button>
-            </div>
-          ) : (
-            <div className="featured-products-grid" ref={featuredProductsRef}>
-              {visibleProducts.map((product) => {
-                const productOffer = liveOfferCards.find((offer) => offer.product.id === product.id)
-                const pricing = getProductPricing(product)
-                const currentPrice = productOffer ? Number(productOffer.promo_price ?? pricing.price) : pricing.price
-                const originalPrice = Number(productOffer?.original_price ?? pricing.originalPrice ?? 0)
-                const discount = originalPrice > currentPrice
-                  ? Math.round((1 - currentPrice / originalPrice) * 100)
-                  : 0
-                const isOutOfStock = product.is_available === false || Number(product.stock_quantity ?? 0) <= 0
-
-                return (
-                  <article key={product.id} className="featured-product-card-new">
-                    <div className="featured-product-image-wrap">
-                      <button
-                        type="button"
-                        className="product-image-button"
-                        onClick={() => navigate(`/products/${product.id}`)}
-                        aria-label={`View ${product.name}`}
-                        style={{ width: '100%', height: '100%', padding: 0, border: 0, background: 'transparent' }}
-                      >
-                        <StorefrontImage
-                          source={product.image_url || product.image}
-                          alt={product.name}
-                          fallback={defaultHero.image_url}
-                          sizes="(max-width: 760px) 45vw, (max-width: 980px) 23vw, 25vw"
-                        />
-                      </button>
-                      {discount > 0 && (
-                        <span className="featured-product-badge">{discount}% OFF</span>
-                      )}
-                    </div>
-                    <div className="featured-product-info-new">
-                      <h3 className="featured-product-name">{product.name}</h3>
-                      <p className="featured-product-desc">{product.description}</p>
-                      <div className="featured-product-price-row">
-                        <strong className="featured-product-price">{formatKsh(currentPrice)}</strong>
-                        {originalPrice > currentPrice && <del className="featured-product-original-price">{formatKsh(originalPrice)}</del>}
-                        {discount > 0 && <span className="featured-product-discount">{discount}% off</span>}
-                      </div>
-                      <button
-                        type="button"
-                        className="featured-product-add-btn"
-                        onClick={() => addToCart(product)}
-                        disabled={isOutOfStock}
-                      >
-                        {recentlyAddedId === product.id ? 'Added to Basket' : 'Add to Cart'}
-                        <ShoppingBasket size={15} />
-                      </button>
-                    </div>
-                  </article>
-                )
-              })}
-            </div>
-          )}
-        </section>
+            <p role="alert">Products are temporarily unavailable. Please try again.</p>
+            <button type="button" onClick={() => { clearApiCache(); setProductsRetryCount((count) => count + 1) }}>Try again</button>
+          </section>
+        ) : (
+        <ProductCatalogSection
+          id="shop"
+          className="featured-products-grid featured-section-redesigned"
+          categories={['All Products', ...homepageCategories.map(c => c.name)]}
+          products={visibleProducts.filter(p => !p.demo_only && p.is_available !== false && Number(p.stock_quantity ?? 0) > 0)}
+          onAddToCart={addToCart}
+          onViewDetails={(product) => navigate(`/products/${product.id}`)}
+          showSort={true}
+          loading={productsLoading}
+        />
+        )}
 
         {/* DEALS SECTION - Redesigned */}
         <section className="deals-section-redesigned" aria-label="Deals of the Week">
@@ -1154,34 +1093,53 @@ function MobileBottomNavigation() {
   }, [])
 
   if (pathname.startsWith('/admin')) return null
-  const openCart = () => {
-    if (pathname === '/') {
-      window.dispatchEvent(new Event('pazuri:open-cart'))
-    } else {
-      navigate('/', { state: { openCart: true } })
+
+  const navItems = [
+    { id: 'home', label: 'Home', icon: <Home size={22} /> },
+    { id: 'shop', label: 'Shop', icon: <Package size={22} /> },
+    { id: 'cart', label: 'Cart', icon: <ShoppingCart size={22} strokeWidth={2} /> },
+    { id: 'rewards', label: 'Rewards', icon: <Gift size={22} /> },
+    { id: 'blog', label: 'Blog', icon: <Newspaper size={22} /> },
+  ]
+
+  const getActiveId = () => {
+    if (pathname === '/' && !hash) return 'home'
+    if (pathname.startsWith('/shop') || pathname.startsWith('/products/')) return 'shop'
+    if (pathname === '/loyalty') return 'rewards'
+    if (pathname.startsWith('/blog')) return 'blog'
+    return 'home'
+  }
+
+  const handleNavSelect = (id: string) => {
+    switch (id) {
+      case 'home':
+        navigate('/')
+        break
+      case 'shop':
+        navigate('/shop/raw-fish-butchery')
+        break
+      case 'cart':
+        if (pathname === '/') {
+          window.dispatchEvent(new Event('pazuri:open-cart'))
+        } else {
+          navigate('/', { state: { openCart: true } })
+        }
+        break
+      case 'rewards':
+        navigate('/loyalty')
+        break
+      case 'blog':
+        navigate('/blog')
+        break
     }
   }
 
   return (
-    <nav className="mobile-nav" aria-label="Mobile navigation">
-      <button type="button" className={`mobile-link${pathname === '/' && !hash ? ' active' : ''}`} aria-current={pathname === '/' && !hash ? 'page' : undefined} onClick={() => navigate('/')}>
-        <Home size={22} /><span>Home</span>
-      </button>
-      <button type="button" className={`mobile-link${pathname.startsWith('/shop') || pathname.startsWith('/products/') ? ' active' : ''}`} aria-current={pathname.startsWith('/shop') ? 'page' : undefined} onClick={() => navigate('/shop/raw-fish-butchery')}>
-        <Package size={22} /><span>Shop</span>
-      </button>
-      <button type="button" className="mobile-link" onClick={openCart}>
-        <ShoppingCart className="cart-icon" size={22} strokeWidth={2} aria-hidden="true" />
-        <span>Cart</span>
-        {cartCount > 0 && <span className="cart-count">{cartCount}</span>}
-      </button>
-      <button type="button" className={`mobile-link${pathname === '/loyalty' ? ' active' : ''}`} aria-current={pathname === '/loyalty' ? 'page' : undefined} onClick={() => navigate('/loyalty')}>
-        <Gift size={22} /><span>Rewards</span>
-      </button>
-      <button type="button" className={`mobile-link${pathname === '/' && hash === '#categories' ? ' active' : ''}`} aria-current={pathname === '/' && hash === '#categories' ? 'page' : undefined} onClick={() => navigate('/#categories')}>
-        <Tag size={22} /><span>Categories</span>
-      </button>
-    </nav>
+    <FloatingMobileNav
+      items={navItems}
+      activeId={getActiveId()}
+      onSelect={handleNavSelect}
+    />
   )
 }
 
@@ -4683,6 +4641,75 @@ function AdminRegisterPage() {
   )
 }
 
+function PublicBlogPage() {
+  const [articles, setArticles] = useState<any[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    setLoading(true)
+    publicApi.blog.list()
+      .then((data) => setArticles(Array.isArray(data.articles) ? data.articles : []))
+      .catch((item) => setError(item instanceof Error ? item.message : 'Unable to load articles'))
+      .finally(() => setLoading(false))
+  }, [])
+  return (
+    <main className="public-blog-page">
+      <Container>
+        <PageHeader title="Pazuri Fish Journal" kicker="Recipes & seafood education" />
+        {loading && <LoadingState />}
+        {error && <EmptyState title="Unable to load the blog" description={error} />}
+        {!loading && !error && articles.length === 0 && <EmptyState title="No published articles yet" description="Check back soon for fresh recipes and seafood guidance." />}
+        <div className="blog-card-grid">
+          {articles.map((article) => (
+            <article className="blog-card" key={article.id}>
+              {article.featured_image && <img src={article.featured_image} alt={article.featured_image_alt || article.title} loading="lazy" />}
+              <div className="blog-card-body">
+                <span className="blog-category">{article.category}</span>
+                <h2><Link to={`/blog/${article.slug}`}>{article.title}</Link></h2>
+                <p>{article.short_description}</p>
+                <Link className="blog-read-link" to={`/blog/${article.slug}`}>Read article <ArrowRight size={16} /></Link>
+              </div>
+            </article>
+          ))}
+        </div>
+      </Container>
+    </main>
+  )
+}
+
+function PublicArticlePage() {
+  const { slug = '' } = useParams()
+  const [article, setArticle] = useState<any>(null)
+  const [related, setRelated] = useState<any[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    setLoading(true)
+    publicApi.blog.get(slug)
+      .then((data) => { setArticle(data.article); setRelated(data.related || []) })
+      .catch((item) => setError(item instanceof Error ? item.message : 'Unable to load this article'))
+      .finally(() => setLoading(false))
+  }, [slug])
+  if (loading) return <Container><LoadingState /></Container>
+  if (error || !article) return <Container><EmptyState title="Article unavailable" description={error || 'The requested article could not be found.'} /></Container>
+  return (
+    <main className="public-blog-page public-article-page">
+      <Container>
+        <Link className="blog-back-link" to="/blog"><ArrowLeft size={17} /> Back to journal</Link>
+        {article.featured_image && <img className="article-featured-image" src={article.featured_image} alt={article.featured_image_alt || article.title} />}
+        <article className="article-content">
+          <span className="blog-category">{article.category}</span>
+          <h1>{article.title}</h1>
+          <p className="article-byline">By {article.author} · {article.published_at ? new Date(article.published_at).toLocaleDateString() : ''} · {article.views} views</p>
+          {article.short_description && <p className="article-deck">{article.short_description}</p>}
+          <div dangerouslySetInnerHTML={{ __html: article.content }} />
+        </article>
+        {related.length > 0 && <section className="related-articles"><h2>Related articles</h2><div className="blog-card-grid">{related.map((item) => <article className="blog-card" key={item.id}><div className="blog-card-body"><span className="blog-category">{item.category}</span><h3><Link to={`/blog/${item.slug}`}>{item.title}</Link></h3></div></article>)}</div></section>}
+      </Container>
+    </main>
+  )
+}
+
 function AppRoot() {
   return (
     <BrowserRouter>
@@ -4692,6 +4719,8 @@ function AppRoot() {
         <Route path="/shop" element={<Navigate to="/shop/raw-fish-butchery" replace />} />
         <Route path="/products/:productId" element={<ProductDetailPage />} />
         <Route path="/loyalty" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading loyalty…</p></div>}><LazyLoyaltyPage /></Suspense>} />
+        <Route path="/blog" element={<PublicBlogPage />} />
+        <Route path="/blog/:slug" element={<PublicArticlePage />} />
         <Route path="/admin" element={<AdminLoginPage />} />
         <Route path="/admin/register" element={<AdminRegisterPage />} />
         <Route path="/admin/dashboard" element={<AdminDashboardPage />} />

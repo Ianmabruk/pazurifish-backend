@@ -1,7 +1,7 @@
 import type { ImgHTMLAttributes } from 'react'
 import { publicApi, authApi, customerApi, walletApi, loyaltyApi, adminApi, apiUrl, clearApiCache, type ApiError } from '../lib/api'
 
-export type Category = 'All Products' | 'Raw Fish Butchery' | 'Fish & Craft Kitchen' | 'Combos' | 'Others'
+export type Category = 'All Products' | 'Raw Fish Butchery' | 'Fish and Craft Kitchen' | 'Combos' | 'Others'
 
 export type HomepageCategory = {
   id: number
@@ -330,8 +330,14 @@ export type Order = {
 // Category name mapping from legacy names to approved categories
 export const CATEGORY_NAME_MAP: Record<string, string> = {
   'fish butchery': 'Raw Fish Butchery',
-  'fish & craft kitchen': 'Fish & Craft Kitchen',
-  'kitchen': 'Fish & Craft Kitchen',
+  'raw fish': 'Raw Fish Butchery',
+  'fish and crustaceans': 'Fish and Craft Kitchen',
+  'fish & crustaceans': 'Fish and Craft Kitchen',
+  'fish & craft': 'Fish and Craft Kitchen',
+  'fish & craft kitchen': 'Fish and Craft Kitchen',
+  'fish and craft': 'Fish and Craft Kitchen',
+  'fish and kitchen': 'Fish and Craft Kitchen',
+  'kitchen': 'Fish and Craft Kitchen',
   'drinks': 'Others',
   'other': 'Others',
   'miscellaneous': 'Others',
@@ -346,7 +352,7 @@ export const normalizeCategoryName = (name: string): string => {
 
 export const DEFAULT_SHOP_CATEGORIES: HomepageCategory[] = [
   { id: -1, name: 'Raw Fish Butchery', image_url: '/images/products/fish-cuts.jpg', display_order: 0, is_active: true, show_on_homepage: true },
-  { id: -2, name: 'Fish & Craft Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 1, is_active: true, show_on_homepage: true },
+  { id: -2, name: 'Fish and Craft Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 1, is_active: true, show_on_homepage: true },
   { id: -3, name: 'Combos', image_url: '/images/products/family-combo.jpg', display_order: 2, is_active: true, show_on_homepage: true },
   { id: -4, name: 'Others', image_url: '/images/products/fresh-drink.jpg', display_order: 3, is_active: true, show_on_homepage: true },
 ]
@@ -355,11 +361,10 @@ export const categorySlugFor = (name: string) =>
   name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 
 export const getShopCategories = (categories: HomepageCategory[], includeHidden = false) => {
-  // Normalize category names from backend
   const normalizedCategories = categories.map(cat => ({
     ...cat,
     name: normalizeCategoryName(cat.name)
-  }))
+  })).filter((category) => DEFAULT_SHOP_CATEGORIES.some((fallback) => fallback.name === category.name))
   const activeCategories = normalizedCategories.filter((category) => category.is_active !== false)
   const defaultCategories = DEFAULT_SHOP_CATEGORIES.map((fallback) => {
     const category = activeCategories.find((item) => item.name.toLowerCase() === fallback.name.toLowerCase())

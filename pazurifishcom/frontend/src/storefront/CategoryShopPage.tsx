@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Home, Minus, Plus, X, RotateCcw, Search, Filter, ChevronDown, Package, Tag, ShoppingCart } from 'lucide-react'
+import { Home, Minus, Plus, X, RotateCcw, ShoppingCart } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
   DEFAULT_SHOP_CATEGORIES,
@@ -19,7 +19,7 @@ import {
   type Product,
   normalizeCategoryName,
 } from './shared'
-import { Button, Input, Select, Badge, LoadingState, EmptyState, ProductCard, Modal, ConfirmDialog } from '../components/SharedComponents'
+import { Button, Input, Select, Badge, LoadingState, EmptyState, Modal, ConfirmDialog, ProductCatalogSection } from '../components/SharedComponents'
 
 export default function CategoryShopPage() {
   const { categorySlug, servingSlug } = useParams()
@@ -40,45 +40,59 @@ export default function CategoryShopPage() {
   const [recentlyAddedId, setRecentlyAddedId] = useState<number | null>(null)
   const [pendingServingSlug, setPendingServingSlug] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
-  const [sortBy, setSortBy] = useState<'name' | 'price-low' | 'price-high'>('name')
   const [showOutOfStock, setShowOutOfStock] = useState(false)
   const [deleteConfirm, setDeleteConfirm] = useState<{ id: number; name: string } | null>(null)
   const [filterOpen, setFilterOpen] = useState(false)
+  const [productPage, setProductPage] = useState(1)
+  const [hasMoreProducts, setHasMoreProducts] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
 
   const handleRetry = () => {
     setRetryCount((c) => c + 1)
     setError('')
   }
 
+  const loadProducts = async (page: number, append = false) => {
+    setLoadingMore(true)
+    setError('')
+    try {
+      const [productPayload, categoryPayload] = await Promise.all([
+        publicApi.products.list({ per_page: 50, page }),
+        publicApi.categories.list(),
+      ])
+      const serverProducts = Array.isArray(productPayload.products) ? productPayload.products : []
+      const categoryList = Array.isArray(categoryPayload.categories) ? categoryPayload.categories : []
+      const shopCategories = getShopCategories(categoryList, true)
+      const category = shopCategories.find((item) => categorySlugFor(item.name) === categorySlug)
+      const resolvedName = category?.name || (categorySlug ? categorySlug.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ') : 'Shop')
+
+      if (append) {
+        setProducts((prev) => [...prev, ...serverProducts])
+      } else {
+        setProducts(serverProducts)
+      }
+      setCategories(shopCategories)
+      setCategoryName(resolvedName)
+      setHasMoreProducts(serverProducts.length >= 50)
+      setProductPage(page)
+    } catch (loadError) {
+      console.error('Unable to load category products.', loadError)
+      setError(loadError instanceof Error ? loadError.message : 'Unable to load this category.')
+      if (!append) setProducts([])
+    } finally {
+      setLoading(false)
+      setLoadingMore(false)
+    }
+  }
+
+  const handleLoadMore = () => {
+    loadProducts(productPage + 1, true)
+  }
+
   useEffect(() => {
     let active = true
     const load = async () => {
-      setLoading(true)
-      setError('')
-      try {
-        const [productPayload, categoryPayload] = await Promise.all([
-          publicApi.products.list(),
-          publicApi.categories.list(),
-        ])
-        if (!active) return
-
-        const serverProducts = Array.isArray(productPayload.products) ? productPayload.products : []
-        const categoryList = Array.isArray(categoryPayload.categories) ? categoryPayload.categories : []
-        const shopCategories = getShopCategories(categoryList, true)
-        const category = shopCategories.find((item) => categorySlugFor(item.name) === categorySlug)
-        const resolvedName = category?.name || (categorySlug ? categorySlug.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ') : 'Shop')
-
-        setCategoryName(resolvedName)
-        setProducts(serverProducts)
-        setCategories(shopCategories)
-      } catch (loadError) {
-        if (!active) return
-        console.error('Unable to load category products.', loadError)
-        setError(loadError instanceof Error ? loadError.message : 'Unable to load this category.')
-        setProducts([])
-      } finally {
-        if (active) setLoading(false)
-      }
+      await loadProducts(1, false)
     }
 
     void load()
@@ -138,8 +152,12 @@ export default function CategoryShopPage() {
   ]
   const selectedServing = servingSizes.find((size) => size.slug === servingSlug)
   const normalizedCategoryName = normalizeCategoryName(categoryName)
-  const isKitchen = normalizedCategoryName.toLowerCase() === 'fish & craft kitchen'
+  const isKitchen = normalizedCategoryName.toLowerCase() === 'kitchen'
 
+  // Get all unique categories from products for the filter tabs
+  const allCategories = ['All Products', ...Array.from(new Set(products.map(p => normalizeCategoryName(p.category))))]
+
+  // Apply filters
   const filteredProducts = products.filter((product) => {
     if (normalizeCategoryName(product.category).toLowerCase() !== normalizedCategoryName.toLowerCase()) return false
     if (!isKitchen || !selectedServing) return true
@@ -154,14 +172,15 @@ export default function CategoryShopPage() {
   }).filter((product) => {
     if (!showOutOfStock && (product.is_available === false || Number(product.stock_quantity ?? 0) <= 0)) return false
     return true
-  }).sort((a, b) => {
-    if (sortBy === 'name') return a.name.localeCompare(b.name)
-    if (sortBy === 'price-low') return Number(a.price ?? a.selling_price ?? 0) - Number(b.price ?? b.selling_price ?? 0)
-    if (sortBy === 'price-high') return Number(b.price ?? b.selling_price ?? 0) - Number(a.price ?? a.selling_price ?? 0)
-    return 0
   })
 
-  const hasActiveFilters = searchQuery || !showOutOfStock
+  const openCart = () => {
+    if (window.location.pathname === '/') {
+      window.dispatchEvent(new Event('pazuri:open-cart'))
+    } else {
+      navigate('/', { state: { openCart: true } })
+    }
+  }
 
   return (
     <div className="category-shop-page">
@@ -172,7 +191,7 @@ export default function CategoryShopPage() {
         <button
           type="button"
           className="basket-button"
-          onClick={() => setBasketOpen(true)}
+          onClick={openCart}
           aria-label={`Open shopping basket with ${cartItemCount} items`}
         >
           <ShoppingCart className="cart-icon" size={22} strokeWidth={2} aria-hidden="true" />
@@ -181,7 +200,8 @@ export default function CategoryShopPage() {
       </header>
 
       <main className="category-shop-main">
-        <nav className="shop-category-nav" aria-label="Product categories">
+        {/* Category Navigation Tabs - Desktop */}
+        <nav className="shop-category-nav desktop-only" aria-label="Product categories">
           {categories.map((category) => (
             <button
               key={category.name}
@@ -193,7 +213,6 @@ export default function CategoryShopPage() {
             </button>
           ))}
         </nav>
-
         <div className="category-shop-heading">
           <div>
             <h1>{categoryName}</h1>
@@ -261,32 +280,28 @@ export default function CategoryShopPage() {
               : { label: 'Browse All Products', onClick: () => navigate('/') }}
           />
         ) : (
-          <div className="category-product-grid">
-            {filteredProducts.map((product) => {
-              const { price: currentPrice, originalPrice = 0 } = getProductPricing(product)
-              const discount = originalPrice > currentPrice && originalPrice > 0
-                ? Math.round((1 - currentPrice / originalPrice) * 100)
-                : 0
-              const isOutOfStock = product.is_available === false || Number(product.stock_quantity ?? 0) <= 0
-
-              return (
-                <ProductCard
-                  key={product.id}
-                  image={localImage(product.image_url || product.image, FALLBACK_PRODUCT_IMAGE)}
-                  name={product.name}
-                  description={product.description}
-                  price={currentPrice}
-                  originalPrice={originalPrice > currentPrice ? originalPrice : undefined}
-                  discount={discount > 0 ? discount : undefined}
-                  badge={product.featured ? 'Featured' : undefined}
-                  onAddToCart={() => addToCart(product)}
-                  onViewDetails={() => navigate(`/products/${product.id}`)}
-                  addingToCart={recentlyAddedId === product.id}
-                  outOfStock={isOutOfStock}
-                />
-              )
-            })}
-          </div>
+          <>
+            <ProductCatalogSection
+              categories={allCategories}
+              products={filteredProducts}
+              onAddToCart={addToCart}
+              onViewDetails={(product) => navigate(`/products/${product.id}`)}
+              showSort={true}
+              loading={loading}
+            />
+            {hasMoreProducts && !loadingMore && (
+              <div style={{ textAlign: 'center', marginTop: 'var(--space-8)' }}>
+                <Button
+                  variant="secondary"
+                  size="lg"
+                  onClick={handleLoadMore}
+                  loading={loadingMore}
+                >
+                  {loadingMore ? 'Loading...' : 'Load More Products'}
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </main>
 

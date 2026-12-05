@@ -1,5 +1,8 @@
 import os
 
+os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
+os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
+
 from app import create_app
 
 
@@ -220,3 +223,60 @@ def test_order_tracking_returns_sanitized_order_and_generated_tracking_number():
     assert 'customer_name' not in payload
     assert 'customer_phone' not in payload
     assert payload['items']
+
+
+def test_blog_public_list_and_admin_authorization():
+    app = create_app()
+    client = app.test_client()
+
+    public = client.get('/api/blog')
+    assert public.status_code == 200
+    assert 'articles' in public.get_json()
+
+    unauthorized = client.post('/api/admin/blog', json={
+        'title': 'Unauthorized article',
+        'content': '<p>Should not be created</p>',
+    })
+    assert unauthorized.status_code == 401
+
+    upload = client.post('/api/admin/blog/upload')
+    assert upload.status_code == 401
+
+
+def test_admin_can_create_edit_publish_and_delete_blog_article():
+    app = create_app()
+    client = app.test_client()
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'test-blog-provision'
+    provision = client.post(
+        '/api/auth/provision-admin',
+        headers={'X-Admin-Provision-Token': 'test-blog-provision'},
+        json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!', 'full_name': 'Pazuri Administrator'},
+    )
+    assert provision.status_code in (201, 200)
+    login = client.post('/api/auth/login', json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'})
+    assert login.status_code == 200
+    token = login.get_json()['token']
+    headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+
+    created = client.post('/api/admin/blog', headers=headers, json={
+        'title': 'Benefits of Tilapia',
+        'slug': 'benefits-of-tilapia',
+        'short_description': 'A fresh seafood education article.',
+        'content': '<h2>Nutrients</h2><p>Tilapia provides protein.</p>',
+        'category': 'Fish Benefits',
+        'status': 'draft',
+    })
+    assert created.status_code == 201
+    article_id = created.get_json()['article']['id']
+
+    edited = client.put(f'/api/admin/blog/{article_id}', headers=headers, json={
+        'status': 'published',
+        'title': 'Health Benefits of Tilapia',
+    })
+    assert edited.status_code == 200
+
+    public_article = client.get('/api/blog/benefits-of-tilapia')
+    assert public_article.status_code == 200
+
+    deleted = client.delete(f'/api/admin/blog/{article_id}', headers=headers)
+    assert deleted.status_code == 200
