@@ -43,9 +43,6 @@ def get_authenticated_admin():
     admin = AdminUser.query.get(session.admin_id)
     if admin is None or admin.role != 'administrator':
         return None
-    email = normalize_admin_email(admin.email)
-    if email not in DEFAULT_ADMIN_EMAILS:
-        return None
     return admin
 
 
@@ -58,7 +55,7 @@ def register_user():
 
     if not all([name, email, password]):
         return jsonify({'error': 'full_name, email and password are required'}), 400
-    if email not in DEFAULT_ADMIN_EMAILS:
+    if email not in get_allowed_admin_emails():
         return jsonify({'error': 'This email is not authorized for administrator access.'}), 403
     if len(password) < 8:
         return jsonify({'error': 'Password must contain at least 8 characters.'}), 400

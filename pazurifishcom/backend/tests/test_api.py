@@ -208,6 +208,31 @@ def test_admin_password_environment_variable_bootstraps_login(monkeypatch):
     assert 'token' in response.get_json()
 
 
+def test_configured_admin_can_register_login_and_access_session(monkeypatch):
+    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', 'configured-admin@example.com')
+    app = create_app()
+    client = app.test_client()
+
+    registration = client.post('/api/auth/register', json={
+        'full_name': 'Configured Administrator',
+        'email': 'configured-admin@example.com',
+        'password': 'ConfiguredPass123!',
+    })
+    assert registration.status_code == 201
+
+    login = client.post('/api/auth/login', json={
+        'email': 'configured-admin@example.com',
+        'password': 'ConfiguredPass123!',
+    })
+    assert login.status_code == 200
+
+    session = client.get('/api/auth/me', headers={
+        'Authorization': f"Bearer {login.get_json()['token']}",
+    })
+    assert session.status_code == 200
+    assert session.get_json()['user']['email'] == 'configured-admin@example.com'
+
+
 def test_existing_admin_can_login_when_not_in_default_allowlist(monkeypatch):
     monkeypatch.delenv('ADMIN_ALLOWED_EMAILS', raising=False)
     app = create_app()
@@ -229,6 +254,11 @@ def test_existing_admin_can_login_when_not_in_default_allowlist(monkeypatch):
 
     assert response.status_code == 200
     assert 'token' in response.get_json()
+    session = client.get('/api/auth/me', headers={
+        'Authorization': f"Bearer {response.get_json()['token']}",
+    })
+    assert session.status_code == 200
+    assert session.get_json()['user']['email'] == 'legacy-admin@example.com'
 
 
 def test_admin_login_upgrades_legacy_null_password_hash(monkeypatch):
