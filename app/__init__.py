@@ -13,7 +13,7 @@ from app.extensions import db
 from app.models import (
     AdminUser, AdminToken, Category, Deal, HeroContent, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
-    StockMovement, WhatsAppMessage
+    StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation
 )
 
 from app.routes.admin import admin_bp
@@ -52,6 +52,16 @@ def ensure_schema_compatibility():
             'category_id': 'ALTER TABLE products ADD COLUMN category_id INTEGER',
         }.items():
             if column_name not in product_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
+    if 'order_items' in tables:
+        order_item_columns = {column['name'] for column in inspector.get_columns('order_items')}
+        for column_name, ddl in {
+            'variation_id': 'ALTER TABLE order_items ADD COLUMN variation_id INTEGER',
+            'variation_name': 'ALTER TABLE order_items ADD COLUMN variation_name VARCHAR(100)',
+        }.items():
+            if column_name not in order_item_columns:
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
 
@@ -210,6 +220,13 @@ def create_app():
     with app.app_context():
         db.create_all()
         ensure_schema_compatibility()
+        loyalty_settings = db.session.query(LoyaltySettings).first()
+        if loyalty_settings:
+            if float(loyalty_settings.points_per_kes or 0) == 1.0:
+                loyalty_settings.points_per_kes = 0.01
+            if float(loyalty_settings.point_value_kes or 0) == 100.0:
+                loyalty_settings.point_value_kes = 10.0
+            db.session.commit()
         from app.routes.auth import cleanup_expired_tokens
         cleanup_expired_tokens()
 
@@ -602,6 +619,25 @@ def create_app():
             return jsonify({'status': 'ok', 'primary': 'healthy'})
         except Exception:
             return jsonify({'status': 'degraded', 'primary': 'offline'}), 503
+
+    @app.route('/api/health/app')
+    def health_app():
+        return jsonify({'status': 'ok', 'application': 'healthy'})
+
+    @app.route('/api/health/db')
+    def health_db():
+        try:
+            with db.engine.connect() as connection:
+                connection.execute(text('SELECT 1'))
+            inspector = inspect(db.engine)
+            required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders'}
+            tables = set(inspector.get_table_names())
+            missing = sorted(required_tables - tables)
+            if missing:
+                return jsonify({'status': 'degraded', 'database': 'connected', 'missing_tables': missing}), 503
+            return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present'})
+        except Exception:
+            return jsonify({'status': 'degraded', 'database': 'offline'}), 503
 
     return app
 

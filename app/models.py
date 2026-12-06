@@ -48,6 +48,8 @@ class Product(db.Model):
         db.Index('ix_product_category_featured', 'category', 'featured'),
     )
 
+    variations = db.relationship('ProductVariation', backref='product', lazy=True, cascade='all, delete-orphan')
+
     def to_dict(self):
         try:
             serving_sizes = json.loads(self.serving_sizes or '[]')
@@ -77,6 +79,42 @@ class Product(db.Model):
             'serving_sizes': serving_sizes,
             'demo_only': bool(self.sku and self.sku.startswith('DEMO-')),
             'image': get_cdn_url(self.image_url or ''),
+            'variations': [variation.to_dict() for variation in sorted(
+                (variation for variation in self.variations if variation.is_active),
+                key=lambda variation: (variation.display_order, variation.id),
+            )],
+        }
+
+
+class ProductVariation(db.Model):
+    __tablename__ = 'product_variations'
+
+    id = db.Column(db.Integer, primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False, index=True)
+    name = db.Column(db.String(100), nullable=False)
+    size_label = db.Column(db.String(100), nullable=False, default='')
+    selling_price = db.Column(db.Float, nullable=False, default=0.0)
+    stock_quantity = db.Column(db.Integer, nullable=False, default=0)
+    is_active = db.Column(db.Boolean, nullable=False, default=True, index=True)
+    display_order = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        db.Index('ix_product_variation_product_active', 'product_id', 'is_active'),
+    )
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'product_id': self.product_id,
+            'name': self.name,
+            'size_label': self.size_label or self.name,
+            'selling_price': float(self.selling_price),
+            'price': float(self.selling_price),
+            'stock_quantity': int(self.stock_quantity),
+            'is_active': bool(self.is_active),
+            'display_order': int(self.display_order),
         }
 
 
@@ -317,6 +355,8 @@ class OrderItem(db.Model):
     quantity = db.Column(db.Integer, nullable=False)
     unit_price = db.Column(db.Float, nullable=False)
     total_price = db.Column(db.Float, nullable=False)
+    variation_id = db.Column(db.Integer, db.ForeignKey('product_variations.id'), nullable=True)
+    variation_name = db.Column(db.String(100), nullable=True)
 
     def to_dict(self):
         return {
@@ -326,6 +366,8 @@ class OrderItem(db.Model):
             'quantity': self.quantity,
             'unit_price': float(self.unit_price),
             'total_price': float(self.total_price),
+            'variation_id': self.variation_id,
+            'variation_name': self.variation_name or '',
         }
 
 
@@ -499,6 +541,10 @@ class Deal(db.Model):
             associated_products = []
         if not isinstance(associated_products, list):
             associated_products = []
+        original_price = float(self.original_price or 0)
+        deal_price = float(self.deal_price or 0)
+        discount_amount = max(0.0, original_price - deal_price)
+        discount_percentage = round(discount_amount / original_price * 100, 2) if original_price > 0 else 0.0
         return {
             'id': self.id,
             'title': self.title,
@@ -508,6 +554,8 @@ class Deal(db.Model):
             'product_ids': associated_products,
             'original_price': float(self.original_price or 0),
             'deal_price': float(self.deal_price or 0),
+            'discount_amount': discount_amount,
+            'discount_percentage': discount_percentage,
             'discount_info': self.discount_info or '',
             'start_date': self.start_date.isoformat() if self.start_date else None,
             'end_date': self.end_date.isoformat() if self.end_date else None,
@@ -676,8 +724,8 @@ class LoyaltySettings(db.Model):
     __tablename__ = 'loyalty_settings'
 
     id = db.Column(db.Integer, primary_key=True)
-    points_per_kes = db.Column(db.Float, default=1.0)
-    point_value_kes = db.Column(db.Float, default=100.0)
+    points_per_kes = db.Column(db.Float, default=0.01)
+    point_value_kes = db.Column(db.Float, default=10.0)
     min_redemption_points = db.Column(db.Integer, default=1)
     max_redemption_percent = db.Column(db.Float, default=100.0)
     min_order_for_points = db.Column(db.Float, default=0.0)
@@ -688,8 +736,8 @@ class LoyaltySettings(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     DEFAULTS = {
-        'points_per_kes': 1.0,
-        'point_value_kes': 100.0,
+        'points_per_kes': 0.01,
+        'point_value_kes': 10.0,
         'min_redemption_points': 1,
         'max_redemption_percent': 100.0,
         'min_order_for_points': 0.0,

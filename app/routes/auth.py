@@ -130,7 +130,9 @@ def login_user():
         return jsonify({'message': 'Login successful.', 'token': token, 'user': user.to_dict()}), 200
     except Exception as e:
         db.session.rollback()
-        return jsonify({'error': 'Authentication service temporarily unavailable', 'details': str(e)}), 500
+        import logging
+        logging.exception('Administrator login failed')
+        return jsonify({'error': 'Authentication service temporarily unavailable'}), 500
 
 
 @auth_bp.post('/provision-admin')

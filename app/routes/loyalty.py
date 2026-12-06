@@ -114,6 +114,32 @@ def loyalty_customers():
     })
 
 
+@loyalty_bp.get('/admin/customers')
+def admin_customers():
+    if require_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    page = max(request.args.get('page', 1, type=int), 1)
+    per_page = min(max(request.args.get('per_page', 50, type=int), 1), 100)
+    search = request.args.get('search', '').strip()
+    query = Customer.query
+    if search:
+        pattern = f'%{search}%'
+        query = query.filter(db.or_(Customer.full_name.ilike(pattern), Customer.phone.ilike(pattern)))
+    pagination = query.order_by(Customer.created_at.desc()).paginate(page=page, per_page=per_page, error_out=False)
+    rows = []
+    for customer in pagination.items:
+        row = customer.to_dict()
+        loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+        row['loyalty_account'] = loyalty_account.to_dict() if loyalty_account else None
+        rows.append(row)
+    return jsonify({
+        'customers': rows,
+        'total': pagination.total,
+        'pages': pagination.pages,
+        'page': pagination.page,
+        'per_page': pagination.per_page,
+    })
+
 @loyalty_bp.get('/customers/<int:account_id>')
 def loyalty_customer_detail(account_id):
     if require_admin() is None:
@@ -162,6 +188,15 @@ def update_settings():
 
     db.session.commit()
     return jsonify({'settings': settings.to_dict()})
+
+
+@loyalty_bp.route('/admin/loyalty/settings', methods=['GET', 'PUT'])
+def admin_loyalty_settings_alias():
+    if require_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    if request.method == 'PUT':
+        return update_settings()
+    return get_settings()
 
 
 @loyalty_bp.get('/account')
@@ -229,6 +264,11 @@ def adjust_points():
         'account': account.to_dict(),
         'transaction': transaction.to_dict(),
     }), 200
+
+
+@loyalty_bp.post('/admin/loyalty/adjust')
+def adjust_points_alias():
+    return adjust_points()
 
 
 @loyalty_bp.post('/redeem')
