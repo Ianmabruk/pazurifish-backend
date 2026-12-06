@@ -1,4 +1,7 @@
 import os
+import sys
+from io import BytesIO
+from types import ModuleType
 
 from app import create_app
 from app import ensure_schema_compatibility
@@ -6,6 +9,27 @@ from app.extensions import db
 from app.models import AdminSession, AdminUser, Customer, LoyaltyAccount, LoyaltySettings, Order, Product
 from sqlalchemy import text
 from werkzeug.security import generate_password_hash
+
+
+def provision_test_admin(client, monkeypatch, email='route-test-admin@example.com'):
+    monkeypatch.setenv('ADMIN_PROVISION_TOKEN', 'route-test-provision-secret')
+    monkeypatch.setenv('ADMIN_ALLOWED_EMAILS', email)
+    provision = client.post(
+        '/api/auth/provision-admin',
+        headers={'X-Admin-Provision-Token': 'route-test-provision-secret'},
+        json={
+            'email': email,
+            'password': 'RouteTestPass123!',
+            'full_name': 'Route Test Admin',
+        },
+    )
+    assert provision.status_code == 201
+    login = client.post('/api/auth/login', json={
+        'email': email,
+        'password': 'RouteTestPass123!',
+    })
+    assert login.status_code == 200
+    return {'Authorization': f"Bearer {login.get_json()['token']}"}
 
 
 def test_production_cors_preflight():
@@ -212,6 +236,121 @@ def test_admin_login_requires_valid_credentials():
     assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {token}'}).status_code == 200
     assert client.post('/api/auth/logout', headers={'Authorization': f'Bearer {token}'}).status_code == 200
     assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {token}'}).status_code == 401
+
+
+def test_category_delete_deactivates_instead_of_removing_record(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = provision_test_admin(client, monkeypatch)
+
+    created = client.post('/api/admin/categories', headers=headers, json={
+        'name': 'Route Test Category',
+        'description': 'Category description',
+    })
+    assert created.status_code == 201
+    category_id = created.get_json()['category']['id']
+    assert created.get_json()['category']['description'] == 'Category description'
+
+    deleted = client.delete(f'/api/admin/categories/{category_id}', headers=headers)
+    assert deleted.status_code == 200
+    assert deleted.get_json()['deleted'] is True
+    admin_categories = client.get('/api/admin/categories', headers=headers).get_json()['categories']
+    assert next(item for item in admin_categories if item['id'] == category_id)['is_active'] is False
+    public_categories = client.get('/api/categories').get_json()['categories']
+    assert all(item['id'] != category_id for item in public_categories)
+
+
+def test_deal_prices_are_validated_and_discount_is_derived(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = provision_test_admin(client, monkeypatch)
+
+    invalid = client.post('/api/admin/deals', headers=headers, json={
+        'title': 'Invalid Route Test Deal',
+        'original_price': 100,
+        'deal_price': 120,
+    })
+    assert invalid.status_code == 400
+
+    created = client.post('/api/admin/deals', headers=headers, json={
+        'title': 'Route Test Deal',
+        'original_price': 100,
+        'deal_price': 75,
+    })
+    assert created.status_code == 201
+    deal = created.get_json()['deal']
+    assert deal['discount_info'] == 'Save KSh 25.00 (25% off)'
+
+    invalid_update = client.put(
+        f"/api/admin/deals/{deal['id']}",
+        headers=headers,
+        json={'deal_price': 101},
+    )
+    assert invalid_update.status_code == 400
+
+
+def test_upload_requires_matching_image_signature_and_keeps_local_fallback(
+    monkeypatch, tmp_path
+):
+    app = create_app()
+    app.instance_path = str(tmp_path)
+    client = app.test_client()
+    headers = provision_test_admin(client, monkeypatch)
+    monkeypatch.delenv('CLOUDINARY_CLOUD_NAME', raising=False)
+    monkeypatch.delenv('CLOUDINARY_API_KEY', raising=False)
+    monkeypatch.delenv('CLOUDINARY_API_SECRET', raising=False)
+
+    mismatch = client.post(
+        '/api/admin/uploads',
+        headers=headers,
+        data={'file': (BytesIO(b'not an image'), 'image.png')},
+        content_type='multipart/form-data',
+    )
+    assert mismatch.status_code == 400
+
+    uploaded = client.post(
+        '/api/admin/uploads',
+        headers=headers,
+        data={'file': (BytesIO(b'\x89PNG\r\n\x1a\n' + b'\x00' * 16), 'image.png')},
+        content_type='multipart/form-data',
+    )
+    assert uploaded.status_code == 201
+    image_url = uploaded.get_json()['image_url']
+    assert '/api/uploads/' in image_url
+    filename = image_url.rsplit('/', 1)[-1]
+    assert (tmp_path / 'uploads' / filename).is_file()
+
+
+def test_upload_uses_cloudinary_when_configured(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = provision_test_admin(client, monkeypatch)
+    monkeypatch.setenv('CLOUDINARY_CLOUD_NAME', 'test-cloud')
+    monkeypatch.setenv('CLOUDINARY_API_KEY', 'test-key')
+    monkeypatch.setenv('CLOUDINARY_API_SECRET', 'test-secret')
+
+    cloudinary = ModuleType('cloudinary')
+    cloudinary.__path__ = []
+    cloudinary.config = lambda **kwargs: None
+    uploader = ModuleType('cloudinary.uploader')
+    uploader.upload = lambda image, **kwargs: {
+        'secure_url': 'https://images.example.test/test.png',
+        'public_id': 'pazuri-website/test',
+    }
+    cloudinary.uploader = uploader
+    monkeypatch.setitem(sys.modules, 'cloudinary', cloudinary)
+    monkeypatch.setitem(sys.modules, 'cloudinary.uploader', uploader)
+
+    uploaded = client.post(
+        '/api/admin/uploads',
+        headers=headers,
+        data={'file': (BytesIO(b'\x89PNG\r\n\x1a\n' + b'\x00' * 16), 'image.png')},
+        content_type='multipart/form-data',
+    )
+
+    assert uploaded.status_code == 201
+    assert uploaded.get_json()['image_url'] == 'https://images.example.test/test.png'
+    assert uploaded.get_json()['public_id'] == 'pazuri-website/test'
 
 
 def test_admin_login_migrates_legacy_admin_sessions_table():

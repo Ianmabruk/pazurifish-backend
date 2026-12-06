@@ -41,6 +41,12 @@ def manage_deals():
         title = str(payload.get('title') or '').strip()
         if not title:
             return jsonify({'error': 'Deal title is required.'}), 400
+        original_price = float(payload.get('original_price') or 0)
+        deal_price = float(payload.get('deal_price') or 0)
+        if original_price < 0 or deal_price < 0 or deal_price > original_price:
+            return jsonify({'error': 'Discounted price must be between zero and the original price.'}), 400
+        discount_amount = max(0.0, original_price - deal_price)
+        discount_percentage = round(discount_amount / original_price * 100, 2) if original_price > 0 else 0.0
         product_ids = payload.get('product_ids') or []
         if not isinstance(product_ids, list):
             return jsonify({'error': 'product_ids must be a list.'}), 400
@@ -49,9 +55,9 @@ def manage_deals():
             description=str(payload.get('description') or ''),
             image_url=str(payload.get('image_url') or ''),
             deal_type=str(payload.get('deal_type') or 'bundle'),
-            original_price=float(payload.get('original_price') or 0),
-            deal_price=float(payload.get('deal_price') or 0),
-            discount_info=str(payload.get('discount_info') or ''),
+            original_price=original_price,
+            deal_price=deal_price,
+            discount_info=str(payload.get('discount_info') or f'Save KSh {discount_amount:,.2f} ({discount_percentage:g}% off)'),
             product_ids=json.dumps([int(product_id) for product_id in product_ids]),
             start_date=parse_datetime(payload.get('start_date')),
             end_date=parse_datetime(payload.get('end_date')),
@@ -86,6 +92,12 @@ def manage_deal(deal_id):
         deal.original_price = float(payload.get('original_price') or 0)
     if 'deal_price' in payload:
         deal.deal_price = float(payload.get('deal_price') or 0)
+    if deal.original_price < 0 or deal.deal_price < 0 or deal.deal_price > deal.original_price:
+        db.session.rollback()
+        return jsonify({'error': 'Discounted price must be between zero and the original price.'}), 400
+    discount_amount = max(0.0, float(deal.original_price or 0) - float(deal.deal_price or 0))
+    discount_percentage = round(discount_amount / float(deal.original_price) * 100, 2) if float(deal.original_price or 0) > 0 else 0.0
+    deal.discount_info = f'Save KSh {discount_amount:,.2f} ({discount_percentage:g}% off)'
     if 'product_ids' in payload:
         product_ids = payload.get('product_ids') or []
         if not isinstance(product_ids, list):

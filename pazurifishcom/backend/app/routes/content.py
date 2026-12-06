@@ -11,7 +11,7 @@ from app.routes.auth import get_authenticated_admin
 
 content_bp = Blueprint('content', __name__, url_prefix='/api')
 
-ALLOWED_IMAGE_TYPES = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
+ALLOWED_IMAGE_TYPES = {'png', 'jpg', 'jpeg', 'webp'}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
 
@@ -26,12 +26,56 @@ def upload_image():
     filename = secure_filename(image.filename or '')
     extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
     if extension not in ALLOWED_IMAGE_TYPES:
-        return jsonify({'error': 'Unsupported image type.'}), 400
+        return jsonify({'error': 'Use a JPG, PNG, or WebP image.'}), 400
+    header = image.stream.read(12)
+    image.stream.seek(0)
+    valid_signatures = {
+        'png': header.startswith(b'\x89PNG\r\n\x1a\n'),
+        'jpg': header.startswith(b'\xff\xd8\xff'),
+        'jpeg': header.startswith(b'\xff\xd8\xff'),
+        'webp': header.startswith(b'RIFF') and header[8:12] == b'WEBP',
+    }
+    if not valid_signatures[extension]:
+        return jsonify({'error': 'The file contents do not match a supported image format.'}), 400
     image.seek(0, os.SEEK_END)
     size = image.tell()
     image.seek(0)
     if size > MAX_UPLOAD_BYTES:
         return jsonify({'error': 'Image must be 5 MB or smaller.'}), 400
+
+    cloud_name = os.getenv('CLOUDINARY_CLOUD_NAME', '').strip()
+    api_key = os.getenv('CLOUDINARY_API_KEY', '').strip()
+    api_secret = os.getenv('CLOUDINARY_API_SECRET', '').strip()
+    cloudinary_credentials = (cloud_name, api_key, api_secret)
+    if any(cloudinary_credentials) and not all(cloudinary_credentials):
+        return jsonify({'error': 'Image upload is not configured correctly on the server'}), 503
+    if all([cloud_name, api_key, api_secret]):
+        try:
+            import cloudinary
+            import cloudinary.uploader
+            cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
+            result = cloudinary.uploader.upload(
+                image,
+                folder='pazuri-website',
+                resource_type='image',
+                overwrite=False,
+                unique_filename=True,
+                transformation=[
+                    {'width': 1600, 'height': 1600, 'crop': 'limit'},
+                    {'quality': 'auto:good', 'fetch_format': 'auto'},
+                ],
+            )
+            public_url = result.get('secure_url')
+            if not public_url:
+                raise RuntimeError('Cloudinary returned no URL')
+            return jsonify({
+                'image_url': public_url,
+                'url': public_url,
+                'public_id': result.get('public_id'),
+            }), 201
+        except Exception:
+            current_app.logger.exception('Cloudinary upload failed')
+            return jsonify({'error': 'Image upload failed. Please try again.'}), 502
 
     upload_folder = os.path.join(current_app.instance_path, 'uploads')
     os.makedirs(upload_folder, exist_ok=True)

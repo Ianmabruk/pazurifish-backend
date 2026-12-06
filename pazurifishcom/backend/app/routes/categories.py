@@ -58,6 +58,7 @@ def manage_categories():
         category = Category(
             name=name,
             slug=slug,
+            description=str(payload.get('description') or '').strip(),
             image_url=payload.get('image_url', ''),
             display_order=int(payload.get('display_order', 0) or 0),
             is_active=bool(payload.get('is_active', True)),
@@ -78,7 +79,8 @@ def manage_category(category_id):
 
     category = Category.query.get_or_404(category_id)
     if request.method == 'DELETE':
-        db.session.delete(category)
+        category.is_active = False
+        category.show_on_homepage = False
         db.session.commit()
         return jsonify({'deleted': True, 'id': category_id})
 
@@ -95,6 +97,8 @@ def manage_category(category_id):
         category.slug = ensure_unique_slug(base_slug, exclude_id=category_id)
     if 'image_url' in payload:
         category.image_url = payload['image_url']
+    if 'description' in payload:
+        category.description = str(payload['description'] or '').strip()
     if 'display_order' in payload:
         category.display_order = int(payload['display_order'] or 0)
     if 'is_active' in payload:
