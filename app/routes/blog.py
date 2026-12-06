@@ -1,6 +1,6 @@
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 
 from flask import Blueprint, jsonify, request
@@ -10,6 +10,13 @@ from app.models import BlogArticle
 from app.routes.auth import get_authenticated_admin
 
 blog_bp = Blueprint('blog', __name__, url_prefix='/api')
+
+
+def parse_scheduled_at(value):
+    scheduled_at = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if scheduled_at.tzinfo is not None:
+        scheduled_at = scheduled_at.astimezone(timezone.utc).replace(tzinfo=None)
+    return scheduled_at
 
 
 def publish_due_articles():
@@ -136,10 +143,13 @@ def create_article():
     status = str(payload.get('status') or 'draft').lower()
     if status not in {'draft', 'published', 'scheduled'}:
         return jsonify({'error': 'Invalid article status'}), 400
+    content = str(payload.get('content') or '')
+    if status != 'draft' and not content.strip():
+        return jsonify({'error': 'Article content is required before publishing or scheduling.'}), 400
     scheduled_at = None
     if status == 'scheduled':
         try:
-            scheduled_at = datetime.fromisoformat(str(payload.get('scheduled_at')).replace('Z', '+00:00'))
+            scheduled_at = parse_scheduled_at(payload.get('scheduled_at'))
         except (TypeError, ValueError):
             return jsonify({'error': 'A valid scheduled publication date is required'}), 400
     article = BlogArticle(
@@ -148,7 +158,7 @@ def create_article():
         short_description=str(payload.get('short_description') or '')[:500],
         featured_image=str(payload.get('featured_image') or ''),
         featured_image_alt=str(payload.get('featured_image_alt') or ''),
-        content=str(payload.get('content') or ''),
+        content=content,
         category=str(payload.get('category') or 'News and Updates'),
         status=status,
         meta_title=str(payload.get('meta_title') or '')[:200],
@@ -179,6 +189,15 @@ def manage_article(article_id):
         db.session.commit()
         return jsonify({'deleted': True, 'id': article_id})
     payload = request.get_json(silent=True) or {}
+    next_status = str(payload.get('status', article.status)).lower()
+    next_content = str(payload.get('content', article.content) or '')
+    if next_status not in {'draft', 'published', 'scheduled'}:
+        return jsonify({'error': 'Invalid article status'}), 400
+    if next_status != 'draft' and not next_content.strip():
+        return jsonify({'error': 'Article content is required before publishing or scheduling.'}), 400
+    next_scheduled_at = payload.get('scheduled_at', article.scheduled_at)
+    if next_status == 'scheduled' and not next_scheduled_at:
+        return jsonify({'error': 'A valid scheduled publication date is required'}), 400
     if 'title' in payload:
         article.title = str(payload['title']).strip() or article.title
     if 'slug' in payload:
@@ -187,17 +206,14 @@ def manage_article(article_id):
         if field in payload:
             setattr(article, field, str(payload[field] or ''))
     if 'status' in payload:
-        status = str(payload['status']).lower()
-        if status not in {'draft', 'published', 'scheduled'}:
-            return jsonify({'error': 'Invalid article status'}), 400
-        article.status = status
-        if status == 'published':
+        article.status = next_status
+        if next_status == 'published':
             article.published_at = article.published_at or datetime.utcnow()
-        elif status == 'draft':
+        elif next_status == 'draft':
             article.published_at = None
     if 'scheduled_at' in payload:
         try:
-            article.scheduled_at = datetime.fromisoformat(str(payload['scheduled_at']).replace('Z', '+00:00')) if payload['scheduled_at'] else None
+            article.scheduled_at = parse_scheduled_at(payload['scheduled_at']) if payload['scheduled_at'] else None
         except (TypeError, ValueError):
             return jsonify({'error': 'A valid scheduled publication date is required'}), 400
     if 'related_product_ids' in payload:

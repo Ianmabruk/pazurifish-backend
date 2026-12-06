@@ -98,7 +98,7 @@ def download_admin_business_reset_backup(run_id):
         for (chunk,) in chunks:
             yield bytes(chunk)
 
-    return Response(
+    response = Response(
         stream_with_context(iter_backup_chunks()),
         mimetype='application/gzip',
         headers={
@@ -107,6 +107,7 @@ def download_admin_business_reset_backup(run_id):
             'X-Content-Type-Options': 'nosniff',
         },
     )
+    return response
 
 
 @admin_bp.get('/orders')

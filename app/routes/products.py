@@ -1,12 +1,15 @@
 import json
+import math
+import uuid
 from datetime import datetime
 from sqlalchemy.exc import IntegrityError
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import func
 
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
 from app.extensions import db
-from app.models import Product, ProductVariation
+from app.models import Category, Product, ProductVariation
 from app.routes.auth import get_authenticated_admin
 
 products_bp = Blueprint('products', __name__, url_prefix='/api')
@@ -26,9 +29,12 @@ def sync_product_variations(product: Product, payload: dict):
         if not name:
             raise ValueError('Each variation requires a name.')
         price = float(variation_payload.get('selling_price') if variation_payload.get('selling_price') is not None else variation_payload.get('price') or 0)
-        stock = max(0, int(variation_payload.get('stock_quantity') or 0))
-        if price < 0:
-            raise ValueError('Variation prices cannot be negative.')
+        stock_value = variation_payload.get('stock_quantity') or 0
+        if isinstance(stock_value, bool) or (isinstance(stock_value, float) and not stock_value.is_integer()):
+            raise ValueError('Variation stock must be a whole number.')
+        stock = int(stock_value)
+        if not math.isfinite(price) or price < 0 or stock < 0:
+            raise ValueError('Variation prices and stock cannot be negative.')
         variation_id = variation_payload.get('id')
         variation = ProductVariation.query.filter_by(id=int(variation_id), product_id=product.id).first() if variation_id else None
         if variation is None:
@@ -45,6 +51,90 @@ def sync_product_variations(product: Product, payload: dict):
     for existing in ProductVariation.query.filter_by(product_id=product.id).all():
         if existing.id not in seen_ids:
             existing.is_active = False
+
+
+def generate_product_sku() -> str:
+    while True:
+        sku = f"PF-{uuid.uuid4().hex[:12].upper()}"
+        if not Product.query.filter_by(sku=sku).first():
+            return sku
+
+
+def category_id_for_name(name: str):
+    normalized = name.strip().lower()
+    exact_match = Category.query.filter(func.lower(Category.name) == normalized).order_by(Category.id.asc()).with_entities(Category.id).first()
+    if exact_match is not None:
+        exact_match = exact_match[0]
+    if exact_match is not None:
+        return exact_match
+    aliases = {
+        'others': ('others', 'other'),
+        'other': ('others', 'other'),
+        'fish and craft kitchen': ('fish and kitchen', 'kitchen'),
+    }
+    candidates = aliases.get(normalized, (normalized,))
+    match = Category.query.filter(func.lower(Category.name).in_(candidates)).order_by(Category.id.asc()).with_entities(Category.id).first()
+    return match[0] if match is not None else None
+
+
+def canonical_category_name(name: str) -> str:
+    normalized = str(name or '').strip().lower()
+    if normalized in {'fish butchery', 'raw fish', 'raw fish butchery'}:
+        return 'Raw Fish Butchery'
+    if normalized in {'fish and craft', 'fish & craft', 'fish and craft kitchen', 'fish and kitchen', 'fish and crustaceans', 'fish & crustaceans', 'kitchen'}:
+        return 'Fish and Craft Kitchen'
+    if normalized in {'combos'}:
+        return 'Combos'
+    if normalized in {'others', 'other', 'drinks', 'miscellaneous', 'accessories', 'merchandise'}:
+        return 'Others'
+    return str(name or '').strip()
+
+
+def make_product(payload: dict) -> Product:
+    name = str(payload.get('name') or '').strip()
+    category = canonical_category_name(payload.get('category') or '')
+    unit = str(payload.get('unit') or '').strip()
+    if not name or not category or not unit:
+        raise ValueError('Product name, category, and unit are required.')
+    try:
+        selling_price = float(payload.get('selling_price'))
+        stock_value = payload.get('stock_quantity') or 0
+        minimum_stock_value = payload.get('minimum_stock') or 0
+        if any(isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()) for value in (stock_value, minimum_stock_value)):
+            raise ValueError
+        stock_quantity = int(stock_value)
+        minimum_stock = int(minimum_stock_value)
+        cost_price = float(payload.get('cost_price') or 0)
+    except (TypeError, ValueError):
+        raise ValueError('Product price and stock values must be valid numbers.')
+    if not all(math.isfinite(value) for value in (selling_price, cost_price)) or selling_price < 0 or cost_price < 0 or stock_quantity < 0 or minimum_stock < 0:
+        raise ValueError('Product price and stock values cannot be negative.')
+    try:
+        discount_price = float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None
+    except (TypeError, ValueError):
+        raise ValueError('Discount price must be a valid number.')
+    if discount_price is not None and (not math.isfinite(discount_price) or discount_price < 0):
+        raise ValueError('Discount price cannot be negative.')
+    status = str(payload.get('status') or 'Active')
+    return Product(
+        sku=generate_product_sku(),
+        name=name,
+        description=str(payload.get('description') or ''),
+        specifications=str(payload.get('specifications') or ''),
+        category=category,
+        category_id=category_id_for_name(category),
+        selling_price=selling_price,
+        cost_price=cost_price,
+        unit=unit,
+        image_url=str(payload.get('image_url') or payload.get('image') or ''),
+        stock_quantity=stock_quantity,
+        minimum_stock=minimum_stock,
+        is_available=bool(payload.get('is_available', True)) and status.lower() != 'archived',
+        featured=bool(payload.get('featured', False)),
+        status=status,
+        discount_price=discount_price,
+        serving_sizes=json.dumps(payload.get('serving_sizes', []) if isinstance(payload.get('serving_sizes', []), list) else []),
+    )
 
 
 @products_bp.get('/products')
@@ -82,30 +172,16 @@ def create_product():
         return jsonify({'error': 'Unauthorized'}), 401
 
     payload = request.get_json(silent=True) or {}
-    required = {'name', 'description', 'category', 'selling_price', 'unit'}
+    required = {'name', 'category', 'selling_price', 'unit'}
     missing = sorted(required.difference(payload.keys()))
 
     if missing:
         return jsonify({'error': f'Missing required fields: {missing}'}), 400
 
-    product = Product(
-        sku=payload.get('sku') or f"PF-{Product.query.count() + 1:04d}",
-        name=payload['name'],
-        description=payload['description'],
-        specifications=payload.get('specifications', ''),
-        category=payload['category'],
-        selling_price=float(payload['selling_price']),
-        cost_price=float(payload.get('cost_price', 0) or 0),
-        unit=payload['unit'],
-        image_url=payload.get('image_url') or payload.get('image') or '',
-        stock_quantity=int(payload.get('stock_quantity', 0) or 0),
-        minimum_stock=int(payload.get('minimum_stock', 0) or 0),
-        is_available=bool(payload.get('is_available', True)),
-        featured=bool(payload.get('featured', False)),
-        status=str(payload.get('status', 'Active')),
-        discount_price=float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None,
-        serving_sizes=json.dumps(payload.get('serving_sizes', []) if isinstance(payload.get('serving_sizes', []), list) else []),
-    )
+    try:
+        product = make_product(payload)
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
     db.session.add(product)
     try:
         db.session.flush()
@@ -137,24 +213,49 @@ def manage_product(product_id):
     product.name = payload.get('name', product.name)
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
-    product.category = payload.get('category', product.category)
-    product.selling_price = float(payload.get('selling_price', product.selling_price) or product.selling_price)
-    product.cost_price = float(payload.get('cost_price', product.cost_price) or product.cost_price)
+    product.category = canonical_category_name(payload.get('category', product.category))
+    try:
+        if 'selling_price' in payload:
+            product.selling_price = float(payload['selling_price'])
+        if 'cost_price' in payload:
+            product.cost_price = float(payload['cost_price'])
+        if 'stock_quantity' in payload:
+            if isinstance(payload['stock_quantity'], bool) or (isinstance(payload['stock_quantity'], float) and not payload['stock_quantity'].is_integer()):
+                raise ValueError
+            product.stock_quantity = int(payload['stock_quantity'])
+        if 'minimum_stock' in payload:
+            if isinstance(payload['minimum_stock'], bool) or (isinstance(payload['minimum_stock'], float) and not payload['minimum_stock'].is_integer()):
+                raise ValueError
+            product.minimum_stock = int(payload['minimum_stock'])
+    except (TypeError, ValueError):
+        db.session.rollback()
+        return jsonify({'error': 'Product price and stock values must be valid numbers.'}), 400
+    if not all(math.isfinite(value) for value in (product.selling_price, product.cost_price or 0)) or min(product.selling_price, product.cost_price or 0, product.stock_quantity, product.minimum_stock) < 0:
+        db.session.rollback()
+        return jsonify({'error': 'Product price and stock values cannot be negative.'}), 400
     product.unit = payload.get('unit', product.unit)
     product.image_url = payload.get('image_url') or payload.get('image') or product.image_url
-    product.stock_quantity = int(payload.get('stock_quantity', product.stock_quantity) or product.stock_quantity)
-    product.minimum_stock = int(payload.get('minimum_stock', product.minimum_stock) or product.minimum_stock)
     product.is_available = bool(payload.get('is_available', product.is_available))
     if 'featured' in payload:
         product.featured = bool(payload['featured'])
     if 'status' in payload:
         product.status = str(payload['status'])
+    if product.status.lower() == 'archived':
+        product.is_available = False
     if 'discount_price' in payload:
-        product.discount_price = float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None
+        try:
+            product.discount_price = float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None
+        except (TypeError, ValueError):
+            db.session.rollback()
+            return jsonify({'error': 'Discount price must be a valid number.'}), 400
+        if product.discount_price is not None and (not math.isfinite(product.discount_price) or product.discount_price < 0):
+            db.session.rollback()
+            return jsonify({'error': 'Discount price cannot be negative.'}), 400
     if 'serving_sizes' in payload:
         sizes = payload['serving_sizes']
         product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
-    product.sku = payload.get('sku', product.sku)
+    if 'category' in payload:
+        product.category_id = category_id_for_name(product.category)
     try:
         sync_product_variations(product, payload)
         db.session.commit()
@@ -162,6 +263,47 @@ def manage_product(product_id):
         db.session.rollback()
         return jsonify({'error': str(error)}), 400
     return jsonify({'product': product.to_dict()})
+
+
+@products_bp.get('/admin/products')
+def admin_products():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    products = [product.to_dict() for product in Product.query.order_by(Product.name.asc()).all()]
+    return jsonify({'products': products})
+
+
+@products_bp.post('/admin/products')
+def admin_create_product():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    required = {'name', 'category', 'selling_price', 'unit'}
+    missing = sorted(required.difference(payload.keys()))
+    if missing:
+        return jsonify({'error': f'Missing required fields: {missing}'}), 400
+    try:
+        product = make_product(payload)
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
+    db.session.add(product)
+    try:
+        db.session.flush()
+        sync_product_variations(product, payload)
+        db.session.commit()
+    except (IntegrityError, ValueError) as error:
+        db.session.rollback()
+        if isinstance(error, ValueError):
+            return jsonify({'error': str(error)}), 400
+        return jsonify({'error': 'A product with this SKU already exists'}), 409
+    return jsonify({'product': product.to_dict()}), 201
+
+
+@products_bp.route('/admin/products/<int:product_id>', methods=['PUT', 'DELETE'])
+def admin_manage_product(product_id):
+    return manage_product(product_id)
 
 
 @products_bp.post('/admin/products/bulk-delete')
@@ -180,96 +322,3 @@ def retry_product_media_cleanup():
         return jsonify({'error': 'Unauthorized'}), 401
     result = process_media_cleanup_jobs(limit=20)
     return jsonify(result)
-
-
-@products_bp.get('/admin/products')
-def admin_products():
-    admin = get_authenticated_admin()
-    if admin is None:
-        return jsonify({'error': 'Unauthorized'}), 401
-    products = [product.to_dict() for product in Product.query.order_by(Product.name.asc()).all()]
-    return jsonify({'products': products})
-
-
-@products_bp.post('/admin/products')
-def admin_create_product():
-    admin = get_authenticated_admin()
-    if admin is None:
-        return jsonify({'error': 'Unauthorized'}), 401
-    payload = request.get_json(silent=True) or {}
-    required = {'name', 'description', 'category', 'selling_price', 'unit'}
-    missing = sorted(required.difference(payload.keys()))
-    if missing:
-        return jsonify({'error': f'Missing required fields: {missing}'}), 400
-    product = Product(
-        sku=payload.get('sku') or f"PF-{Product.query.count() + 1:04d}",
-        name=payload['name'],
-        description=payload['description'],
-        specifications=payload.get('specifications', ''),
-        category=payload['category'],
-        selling_price=float(payload['selling_price']),
-        cost_price=float(payload.get('cost_price', 0) or 0),
-        unit=payload['unit'],
-        image_url=payload.get('image_url') or payload.get('image') or '',
-        stock_quantity=int(payload.get('stock_quantity', 0) or 0),
-        minimum_stock=int(payload.get('minimum_stock', 0) or 0),
-        is_available=bool(payload.get('is_available', True)),
-        featured=bool(payload.get('featured', False)),
-        status=str(payload.get('status', 'Active')),
-        discount_price=float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None,
-        serving_sizes=json.dumps(payload.get('serving_sizes', []) if isinstance(payload.get('serving_sizes', []), list) else []),
-    )
-    db.session.add(product)
-    try:
-        db.session.flush()
-        sync_product_variations(product, payload)
-        db.session.commit()
-    except (IntegrityError, ValueError) as error:
-        db.session.rollback()
-        if isinstance(error, ValueError):
-            return jsonify({'error': str(error)}), 400
-        return jsonify({'error': 'A product with this SKU already exists'}), 409
-    return jsonify({'product': product.to_dict()}), 201
-
-
-@products_bp.route('/admin/products/<int:product_id>', methods=['PUT', 'DELETE'])
-def admin_manage_product(product_id):
-    admin = get_authenticated_admin()
-    if admin is None:
-        return jsonify({'error': 'Unauthorized'}), 401
-    product = Product.query.get_or_404(product_id)
-    if request.method == 'DELETE':
-        product.is_available = False
-        product.status = 'Deleted'
-        product.updated_at = datetime.utcnow()
-        db.session.commit()
-        return jsonify({'deleted': True, 'id': product_id})
-    payload = request.get_json(silent=True) or {}
-    product.name = payload.get('name', product.name)
-    product.description = payload.get('description', product.description)
-    product.specifications = payload.get('specifications', product.specifications)
-    product.category = payload.get('category', product.category)
-    product.selling_price = float(payload.get('selling_price', product.selling_price) or product.selling_price)
-    product.cost_price = float(payload.get('cost_price', product.cost_price) or product.cost_price)
-    product.unit = payload.get('unit', product.unit)
-    product.image_url = payload.get('image_url') or payload.get('image') or product.image_url
-    product.stock_quantity = int(payload.get('stock_quantity', product.stock_quantity) or product.stock_quantity)
-    product.minimum_stock = int(payload.get('minimum_stock', product.minimum_stock) or product.minimum_stock)
-    product.is_available = bool(payload.get('is_available', product.is_available))
-    if 'featured' in payload:
-        product.featured = bool(payload['featured'])
-    if 'status' in payload:
-        product.status = str(payload['status'])
-    if 'discount_price' in payload:
-        product.discount_price = float(payload['discount_price']) if payload.get('discount_price') not in (None, '') else None
-    if 'serving_sizes' in payload:
-        sizes = payload['serving_sizes']
-        product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
-    product.sku = payload.get('sku', product.sku)
-    try:
-        sync_product_variations(product, payload)
-        db.session.commit()
-    except ValueError as error:
-        db.session.rollback()
-        return jsonify({'error': str(error)}), 400
-    return jsonify({'product': product.to_dict()})

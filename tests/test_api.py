@@ -1,11 +1,43 @@
+import gzip
+import io
+import json
 import os
+import sys
+from datetime import datetime, timedelta
+from types import ModuleType
+from unittest.mock import Mock
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
 from app import create_app
 from app.extensions import db
-from app.models import Customer, LoyaltyAccount, LoyaltySettings, Order, Product, ProductVariation
+from app.models import (
+    AdminSetting,
+    BlogArticle,
+    BusinessResetBackupChunk,
+    BusinessResetRun,
+    Customer,
+    Deal,
+    LoyaltyAccount,
+    LoyaltyRedemption,
+    LoyaltySettings,
+    LoyaltyTransaction,
+    Offer,
+    Order,
+    OrderItem,
+    OrderStatusUpdate,
+    Product,
+    ProductVariation,
+    ProductMediaCleanupJob,
+    RechargeRequest,
+    Sale,
+    SaleItem,
+    StockMovement,
+    WalletAccount,
+    WalletTransaction,
+    WhatsAppMessage,
+)
 
 
 def test_health_check():
@@ -258,6 +290,111 @@ def test_admin_can_assign_kitchen_serving_sizes():
     product = response.get_json()['product']
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
     assert product['featured'] is True
+    assert product['category'] == 'Fish and Craft Kitchen'
+
+
+def test_admin_product_creation_persists_without_description_and_generates_unique_sku():
+    app = create_app()
+    client = app.test_client()
+
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'test-provision-secret'
+    client.post('/api/auth/provision-admin', headers={'X-Admin-Provision-Token': 'test-provision-secret'}, json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+    product_data = {
+        'sku': 'CLIENT-SUPPLIED-SKU',
+        'name': 'Persistence Test Product',
+        'category': 'Others',
+        'selling_price': 125,
+        'cost_price': 0,
+        'unit': 'per pack',
+        'stock_quantity': 2,
+    }
+
+    created = client.post('/api/products', headers=headers, json=product_data)
+    assert created.status_code == 201
+    product = created.get_json()['product']
+    assert product['description'] == ''
+    assert product['sku'].startswith('PF-')
+    assert product['sku'] != product_data['sku']
+    admin_list = client.get('/api/admin/products', headers=headers).get_json()['products']
+    assert any(item['id'] == product['id'] and item['sku'] == product['sku'] for item in admin_list)
+    assert client.get(f"/api/products/{product['id']}").get_json()['product']['sku'] == product['sku']
+
+    second_created = client.post('/api/products', headers=headers, json=product_data)
+    assert second_created.status_code == 201
+    second_product = second_created.get_json()['product']
+    assert second_product['sku'] != product['sku']
+
+    updated = client.put(f"/api/products/{product['id']}", headers=headers, json={
+        'sku': 'EDITED-SKU',
+        'selling_price': 0,
+        'cost_price': 0,
+        'stock_quantity': 0,
+        'status': 'Archived',
+    })
+    assert updated.status_code == 200
+    updated_product = updated.get_json()['product']
+    assert updated_product['sku'] == product['sku']
+    assert updated_product['selling_price'] == 0
+    assert updated_product['cost_price'] == 0
+    assert updated_product['stock_quantity'] == 0
+    assert updated_product['is_available'] is False
+
+    invalid = client.post('/api/products', headers=headers, json={
+        **product_data,
+        'name': 'Invalid Price Product',
+        'selling_price': 'not-a-number',
+    })
+    assert invalid.status_code == 400
+    with app.app_context():
+        assert Product.query.filter_by(name='Invalid Price Product').first() is None
+
+    invalid_image = client.post(
+        '/api/admin/uploads',
+        headers=headers,
+        data={'file': (io.BytesIO(b'not an image'), 'fake.png')},
+        content_type='multipart/form-data',
+    )
+    assert invalid_image.status_code == 400
+
+
+def test_admin_blog_draft_publish_edit_and_unpublish_workflow():
+    app = create_app()
+    client = app.test_client()
+
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'test-provision-secret'
+    client.post('/api/auth/provision-admin', headers={'X-Admin-Provision-Token': 'test-provision-secret'}, json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+    draft = client.post('/api/admin/blog', headers=headers, json={'title': 'Workflow Journal'})
+    assert draft.status_code == 201
+    article = draft.get_json()['article']
+    article_url = f"/api/admin/blog/{article['id']}"
+
+    rejected_publish = client.put(article_url, headers=headers, json={'status': 'published'})
+    assert rejected_publish.status_code == 400
+    published = client.put(article_url, headers=headers, json={'content': 'A complete journal entry.', 'status': 'published'})
+    assert published.status_code == 200
+    slug = published.get_json()['article']['slug']
+    assert client.get(f'/api/blog/{slug}').status_code == 200
+
+    unpublished = client.put(article_url, headers=headers, json={'status': 'draft'})
+    assert unpublished.status_code == 200
+    assert client.get(f'/api/blog/{slug}').status_code == 404
 
 
 def test_order_tracking_returns_sanitized_order_and_generated_tracking_number():
@@ -418,3 +555,442 @@ def test_product_variation_is_saved_in_order_items():
     order = response.get_json()['order']
     assert order['items'][0]['variation_id'] == variation_id
     assert order['items'][0]['variation_name'] == '1 kg'
+
+
+def _authorized_admin_headers(client, monkeypatch):
+    monkeypatch.setenv('ADMIN_PROVISION_TOKEN', 'business-reset-test-provision')
+    provision = client.post(
+        '/api/auth/provision-admin',
+        headers={'X-Admin-Provision-Token': 'business-reset-test-provision'},
+        json={
+            'email': 'ian@gmail.com',
+            'password': 'ChangeMe123!',
+            'full_name': 'Test Administrator',
+        },
+    )
+    assert provision.status_code == 201
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    assert login.status_code == 200
+    return {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+
+def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    for key in ('CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'):
+        monkeypatch.delenv(key, raising=False)
+
+    with app.app_context():
+        unique_product = Product(
+            name='Bulk Delete Unique Image',
+            description='Product used in the deletion test.',
+            category='Raw Fish Butchery',
+            selling_price=600,
+            stock_quantity=8,
+            image_url='https://res.cloudinary.com/test/image/upload/v123/pazuri-products/unique.jpg',
+        )
+        shared_product = Product(
+            name='Bulk Delete Shared Image',
+            description='Product sharing its image.',
+            category='Raw Fish Butchery',
+            selling_price=400,
+            stock_quantity=5,
+            image_url='https://res.cloudinary.com/test/image/upload/v123/pazuri-products/shared.jpg',
+        )
+        remaining_product = Product(
+            name='Bulk Delete Remaining Image Owner',
+            description='Keeps the shared image in use.',
+            category='Raw Fish Butchery',
+            selling_price=300,
+            stock_quantity=3,
+            image_url='https://res.cloudinary.com/test/image/upload/v123/pazuri-products/shared.jpg',
+        )
+        db.session.add_all([unique_product, shared_product, remaining_product])
+        db.session.flush()
+        variation = ProductVariation(
+            product_id=unique_product.id,
+            name='Half kg',
+            size_label='Half kg',
+            selling_price=300,
+            stock_quantity=2,
+        )
+        order = Order(order_number='BULK-DELETE-TEST-ORDER')
+        sale = Sale(receipt_number='BULK-DELETE-TEST-SALE')
+        db.session.add_all([variation, order, sale])
+        db.session.flush()
+        order_item = OrderItem(
+            order_id=order.id,
+            product_id=unique_product.id,
+            product_name=unique_product.name,
+            quantity=1,
+            unit_price=600,
+            total_price=600,
+            variation_id=variation.id,
+        )
+        sale_item = SaleItem(
+            sale_id=sale.id,
+            product_id=unique_product.id,
+            product_name=unique_product.name,
+            quantity=1,
+            unit_price=600,
+            total_price=600,
+        )
+        db.session.add_all([
+            order_item,
+            sale_item,
+            StockMovement(
+                product_id=unique_product.id,
+                movement_type='adjustment',
+                quantity_before=9,
+                quantity_changed=-1,
+                quantity_after=8,
+            ),
+            Offer(product_id=unique_product.id, title='Test offer', description='Test offer link'),
+            Deal(title='Test deal', product_ids=json.dumps([unique_product.id, remaining_product.id])),
+            BlogArticle(
+                title='Test article',
+                slug='bulk-delete-test-article',
+                related_product_ids=json.dumps([unique_product.id, remaining_product.id]),
+            ),
+        ])
+        db.session.flush()
+        product_ids = [unique_product.id, shared_product.id]
+        remaining_product_id = remaining_product.id
+        order_item_id = order_item.id
+        sale_item_id = sale_item.id
+        db.session.commit()
+
+    assert client.post('/api/admin/products/bulk-delete', json={
+        'product_ids': product_ids,
+        'confirmation': 'DELETE PRODUCTS PERMANENTLY',
+    }).status_code == 401
+    wrong_confirmation = client.post('/api/admin/products/bulk-delete', headers=headers, json={
+        'product_ids': product_ids,
+        'confirmation': 'delete',
+    })
+    assert wrong_confirmation.status_code == 400
+    rejected_ids = client.post('/api/admin/products/bulk-delete', headers=headers, json={
+        'product_ids': [product_ids[0], product_ids[0]],
+        'confirmation': 'DELETE PRODUCTS PERMANENTLY',
+    })
+    assert rejected_ids.status_code == 400
+
+    response = client.post('/api/admin/products/bulk-delete', headers=headers, json={
+        'product_ids': product_ids,
+        'confirmation': 'DELETE PRODUCTS PERMANENTLY',
+    })
+    assert response.status_code == 200
+    assert response.get_json()['deleted_count'] == 2
+    assert response.get_json()['media_cleanup'] == {'queued': 1, 'completed': 0, 'pending': 1}
+
+    with app.app_context():
+        assert Product.query.filter(Product.id.in_(product_ids)).count() == 0
+        assert Product.query.get(remaining_product_id) is not None
+        saved_order_item = db.session.get(OrderItem, order_item_id)
+        assert saved_order_item.product_id is None
+        assert saved_order_item.variation_id is None
+        assert db.session.get(SaleItem, sale_item_id).product_id is None
+        assert StockMovement.query.filter(StockMovement.product_id.in_(product_ids)).count() == 0
+        assert Offer.query.filter_by(title='Test offer').first().product_id is None
+        deal = Deal.query.filter_by(title='Test deal').first()
+        assert json.loads(deal.product_ids) == [remaining_product_id]
+        article = BlogArticle.query.filter_by(slug='bulk-delete-test-article').first()
+        assert json.loads(article.related_product_ids) == [remaining_product_id]
+        jobs = ProductMediaCleanupJob.query.all()
+        assert len(jobs) == 1
+        assert jobs[0].public_id == 'pazuri-products/unique'
+        assert jobs[0].status == 'pending'
+
+
+def test_admin_business_reset_requires_verified_backup_and_preserves_customer_ledgers(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(full_name='Reset Test Customer', phone='254700000019')
+        db.session.add(customer)
+        db.session.flush()
+        loyalty_account = LoyaltyAccount(
+            customer_id=customer.id,
+            customer_name=customer.full_name,
+            phone=customer.phone,
+            available_points=23,
+            total_earned=30,
+            total_redeemed=7,
+        )
+        wallet_account = WalletAccount(
+            customer_id=customer.id,
+            balance=47.5,
+            total_deposited=50,
+            total_spent=2.5,
+        )
+        product = Product(
+            name='Reset Inventory Test Product',
+            description='Stock should be reset.',
+            category='Combos',
+            selling_price=900,
+            stock_quantity=11,
+        )
+        db.session.add_all([loyalty_account, wallet_account, product])
+        db.session.flush()
+        loyalty_transaction = LoyaltyTransaction(
+            account_id=loyalty_account.id,
+            transaction_type='earned',
+            points=30,
+            balance_after=23,
+            description='Preserved test ledger row',
+        )
+        wallet_transaction = WalletTransaction(
+            account_id=wallet_account.id,
+            transaction_type='deposit',
+            amount=50,
+            balance_after=47.5,
+            description='Preserved test ledger row',
+        )
+        variation = ProductVariation(
+            product_id=product.id,
+            name='Large',
+            size_label='Large',
+            selling_price=900,
+            stock_quantity=4,
+        )
+        order = Order(order_number='BUSINESS-RESET-TEST-ORDER')
+        sale = Sale(receipt_number='BUSINESS-RESET-TEST-SALE')
+        db.session.add_all([loyalty_transaction, wallet_transaction, variation, order, sale])
+        db.session.flush()
+        db.session.add_all([
+            OrderItem(
+                order_id=order.id,
+                product_id=product.id,
+                product_name=product.name,
+                quantity=1,
+                unit_price=900,
+                total_price=900,
+            ),
+            OrderStatusUpdate(order_id=order.id, status='PENDING', note='Test status'),
+            SaleItem(
+                sale_id=sale.id,
+                product_id=product.id,
+                product_name=product.name,
+                quantity=1,
+                unit_price=900,
+                total_price=900,
+            ),
+            StockMovement(
+                product_id=product.id,
+                movement_type='adjustment',
+                quantity_before=10,
+                quantity_changed=1,
+                quantity_after=11,
+            ),
+            WhatsAppMessage(order_id=order.id, message_id='reset-linked-message'),
+            WhatsAppMessage(order_id=None, message_id='reset-unlinked-message'),
+            LoyaltyRedemption(
+                account_id=loyalty_account.id,
+                order_id=order.id,
+                points_reserved=2,
+                monetary_value=20,
+                status='confirmed',
+                expires_at=datetime.utcnow() + timedelta(days=1),
+            ),
+            RechargeRequest(customer_id=customer.id, amount=50, payment_reference='RESET-TEST-PAYMENT'),
+        ])
+        db.session.commit()
+        product_id = product.id
+        customer_id = customer.id
+        loyalty_account_id = loyalty_account.id
+        wallet_account_id = wallet_account.id
+
+    prepared = client.post('/api/admin/business-reset/prepare', headers=headers, json={
+        'request_id': 'business-reset-test-1',
+        'inventory_reset': True,
+    })
+    assert prepared.status_code == 201
+    run = prepared.get_json()['run']
+    assert run['status'] == 'prepared'
+    assert run['backup_sha256']
+    assert run['confirmation_phrase'] == 'RESET BUSINESS DATA'
+    assert run['row_counts']['wallet_transactions'] == 1
+
+    download = client.get(f"/api/admin/business-reset/{run['id']}/backup", headers=headers)
+    assert download.status_code == 200
+    snapshot_rows = [
+        json.loads(line)
+        for line in gzip.decompress(download.data).decode('utf-8').splitlines()
+    ]
+    assert any(row.get('table') == 'orders' for row in snapshot_rows)
+    assert any(row.get('table') == 'wallet_transactions' for row in snapshot_rows)
+
+    rejected = client.post(f"/api/admin/business-reset/{run['id']}/execute", headers=headers, json={
+        'confirmation': 'RESET',
+    })
+    assert rejected.status_code == 400
+    with app.app_context():
+        assert Order.query.filter_by(order_number='BUSINESS-RESET-TEST-ORDER').count() == 1
+
+    executed = client.post(f"/api/admin/business-reset/{run['id']}/execute", headers=headers, json={
+        'confirmation': 'RESET BUSINESS DATA',
+    })
+    assert executed.status_code == 200
+    assert executed.get_json()['run']['status'] == 'completed'
+    repeated = client.post(f"/api/admin/business-reset/{run['id']}/execute", headers=headers, json={
+        'confirmation': 'RESET BUSINESS DATA',
+    })
+    assert repeated.status_code == 200
+    assert repeated.get_json()['already_completed'] is True
+
+    with app.app_context():
+        assert Order.query.count() == 0
+        assert OrderItem.query.count() == 0
+        assert OrderStatusUpdate.query.count() == 0
+        assert Sale.query.count() == 0
+        assert SaleItem.query.count() == 0
+        assert StockMovement.query.count() == 0
+        assert WhatsAppMessage.query.filter_by(message_id='reset-linked-message').count() == 0
+        assert WhatsAppMessage.query.filter_by(message_id='reset-unlinked-message').count() == 1
+        redemption = LoyaltyRedemption.query.one()
+        assert redemption.order_id is None
+        assert LoyaltyAccount.query.get(loyalty_account_id).available_points == 23
+        assert LoyaltyTransaction.query.count() == 1
+        assert WalletAccount.query.get(wallet_account_id).balance == 47.5
+        assert WalletTransaction.query.count() == 1
+        assert RechargeRequest.query.count() == 1
+        assert Customer.query.get(customer_id) is not None
+        assert Product.query.get(product_id).stock_quantity == 0
+        assert ProductVariation.query.filter_by(product_id=product_id).one().stock_quantity == 0
+        assert BusinessResetRun.query.get(run['id']).status == 'completed'
+
+
+def test_business_reset_rejects_stale_or_corrupt_backup_without_deleting_orders(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        db.session.add(Order(order_number='BUSINESS-RESET-STALE-BASELINE'))
+        db.session.commit()
+
+    prepared = client.post('/api/admin/business-reset/prepare', headers=headers, json={
+        'request_id': 'business-reset-stale-test',
+        'inventory_reset': False,
+    })
+    assert prepared.status_code == 201
+    run_id = prepared.get_json()['run']['id']
+    with app.app_context():
+        db.session.add(Order(order_number='BUSINESS-RESET-STALE-NEW'))
+        db.session.commit()
+    stale = client.post(f'/api/admin/business-reset/{run_id}/execute', headers=headers, json={
+        'confirmation': 'RESET BUSINESS DATA',
+    })
+    assert stale.status_code == 409
+    with app.app_context():
+        assert Order.query.count() == 2
+        assert BusinessResetRun.query.get(run_id).status == 'stale'
+
+    corrupted = client.post('/api/admin/business-reset/prepare', headers=headers, json={
+        'request_id': 'business-reset-corrupt-test',
+        'inventory_reset': False,
+    })
+    assert corrupted.status_code == 201
+    corrupt_run_id = corrupted.get_json()['run']['id']
+    with app.app_context():
+        chunk = BusinessResetBackupChunk.query.filter_by(run_id=corrupt_run_id).first()
+        chunk.data = b'not a gzip backup'
+        db.session.commit()
+    rejected = client.post(
+        f'/api/admin/business-reset/{corrupt_run_id}/execute',
+        headers=headers,
+        json={'confirmation': 'RESET BUSINESS DATA'},
+    )
+    assert rejected.status_code == 500
+    with app.app_context():
+        assert Order.query.count() == 2
+        assert BusinessResetRun.query.get(corrupt_run_id).status == 'backup_failed'
+
+
+def test_business_reset_preserves_inventory_when_option_is_off(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        product = Product(
+            name='Preserved Inventory Test Product',
+            description='Stock remains unchanged when inventory reset is off.',
+            category='Others',
+            selling_price=250,
+            stock_quantity=7,
+        )
+        db.session.add(product)
+        db.session.flush()
+        variation = ProductVariation(
+            product_id=product.id,
+            name='Pack',
+            size_label='Pack',
+            selling_price=250,
+            stock_quantity=4,
+        )
+        db.session.add(variation)
+        db.session.commit()
+        product_id = product.id
+
+    prepared = client.post('/api/admin/business-reset/prepare', headers=headers, json={
+        'request_id': 'business-reset-inventory-preserved',
+        'inventory_reset': False,
+    })
+    assert prepared.status_code == 201
+    run_id = prepared.get_json()['run']['id']
+    executed = client.post(f'/api/admin/business-reset/{run_id}/execute', headers=headers, json={
+        'confirmation': 'RESET BUSINESS DATA',
+    })
+    assert executed.status_code == 200
+    with app.app_context():
+        assert Product.query.get(product_id).stock_quantity == 7
+        assert ProductVariation.query.filter_by(product_id=product_id).one().stock_quantity == 4
+
+
+def test_media_cleanup_rechecks_content_references_before_cloudinary_delete(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    monkeypatch.setenv('CLOUDINARY_CLOUD_NAME', 'test-cloud')
+    monkeypatch.setenv('CLOUDINARY_API_KEY', 'test-key')
+    monkeypatch.setenv('CLOUDINARY_API_SECRET', 'test-secret')
+    cloudinary = ModuleType('cloudinary')
+    cloudinary.__path__ = []
+    cloudinary.config = Mock()
+    uploader = ModuleType('cloudinary.uploader')
+    uploader.destroy = Mock(return_value={'result': 'ok'})
+    cloudinary.uploader = uploader
+    monkeypatch.setitem(sys.modules, 'cloudinary', cloudinary)
+    monkeypatch.setitem(sys.modules, 'cloudinary.uploader', uploader)
+
+    with app.app_context():
+        referenced_job = ProductMediaCleanupJob(public_id='pazuri-products/still-used')
+        unreferenced_job = ProductMediaCleanupJob(public_id='pazuri-products/now-unused')
+        db.session.add_all([
+            referenced_job,
+            unreferenced_job,
+            AdminSetting(
+                key='media-cleanup-test-reference',
+                value='https://res.cloudinary.com/test/image/upload/v123/pazuri-products/still-used.jpg',
+            ),
+        ])
+        db.session.commit()
+        referenced_job_id = referenced_job.id
+        unreferenced_job_id = unreferenced_job.id
+
+    response = client.post('/api/admin/products/media-cleanup/retry', headers=headers, json={})
+    assert response.status_code == 200
+    assert response.get_json() == {'completed': 1, 'pending': 1}
+    uploader.destroy.assert_called_once_with(
+        'pazuri-products/now-unused',
+        invalidate=True,
+        resource_type='image',
+    )
+    with app.app_context():
+        assert db.session.get(ProductMediaCleanupJob, referenced_job_id).status == 'pending'
+        assert db.session.get(ProductMediaCleanupJob, referenced_job_id).last_error == 'Image is still referenced by product or site content.'
+        assert db.session.get(ProductMediaCleanupJob, unreferenced_job_id).status == 'completed'

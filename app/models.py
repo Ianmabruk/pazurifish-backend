@@ -1,4 +1,5 @@
 import json
+import uuid
 from datetime import datetime
 
 from app.extensions import db
@@ -21,7 +22,7 @@ class Product(db.Model):
     __tablename__ = 'products'
 
     id = db.Column(db.Integer, primary_key=True)
-    sku = db.Column(db.String(100), unique=True, nullable=False, default='PF-0001', index=True)
+    sku = db.Column(db.String(100), unique=True, nullable=False, default=lambda: f"PF-{uuid.uuid4().hex[:12].upper()}", index=True)
     name = db.Column(db.String(200), nullable=False, index=True)
     description = db.Column(db.Text, nullable=False)
     specifications = db.Column(db.Text, default='')

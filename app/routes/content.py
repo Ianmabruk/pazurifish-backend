@@ -11,7 +11,7 @@ from app.routes.auth import get_authenticated_admin
 
 content_bp = Blueprint('content', __name__, url_prefix='/api')
 
-ALLOWED_IMAGE_TYPES = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
+ALLOWED_IMAGE_TYPES = {'png', 'jpg', 'jpeg', 'webp'}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
 
@@ -26,7 +26,17 @@ def upload_image():
     filename = secure_filename(image.filename or '')
     extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
     if extension not in ALLOWED_IMAGE_TYPES:
-        return jsonify({'error': 'Unsupported image type.'}), 400
+        return jsonify({'error': 'Use a JPG, PNG, or WebP image.'}), 400
+    header = image.stream.read(12)
+    image.stream.seek(0)
+    valid_signatures = {
+        'png': header.startswith(b'\x89PNG\r\n\x1a\n'),
+        'jpg': header.startswith(b'\xff\xd8\xff'),
+        'jpeg': header.startswith(b'\xff\xd8\xff'),
+        'webp': header.startswith(b'RIFF') and header[8:12] == b'WEBP',
+    }
+    if not valid_signatures[extension]:
+        return jsonify({'error': 'The file contents do not match a supported image format.'}), 400
     image.seek(0, os.SEEK_END)
     size = image.tell()
     image.seek(0)
