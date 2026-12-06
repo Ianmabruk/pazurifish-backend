@@ -854,3 +854,50 @@ class RechargeRequest(db.Model):
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }
+
+
+class BusinessResetRun(db.Model):
+    __tablename__ = 'business_reset_runs'
+
+    id = db.Column(db.String(36), primary_key=True)
+    request_id = db.Column(db.String(100), nullable=False, unique=True)
+    admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'), nullable=False)
+    status = db.Column(db.String(32), nullable=False, default='preparing', index=True)
+    inventory_reset = db.Column(db.Boolean, nullable=False, default=False)
+    backup_sha256 = db.Column(db.String(64))
+    data_fingerprint = db.Column(db.String(64))
+    row_counts = db.Column(db.Text, nullable=False, default='{}')
+    deleted_counts = db.Column(db.Text, nullable=False, default='{}')
+    failure_message = db.Column(db.Text, nullable=False, default='')
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    prepared_at = db.Column(db.DateTime)
+    completed_at = db.Column(db.DateTime)
+
+
+class BusinessResetBackupChunk(db.Model):
+    __tablename__ = 'business_reset_backup_chunks'
+    __table_args__ = (
+        db.UniqueConstraint('run_id', 'chunk_index', name='uq_business_reset_backup_chunk'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    run_id = db.Column(
+        db.String(36),
+        db.ForeignKey('business_reset_runs.id', ondelete='CASCADE'),
+        nullable=False,
+        index=True,
+    )
+    chunk_index = db.Column(db.Integer, nullable=False)
+    data = db.Column(db.LargeBinary, nullable=False)
+
+
+class ProductMediaCleanupJob(db.Model):
+    __tablename__ = 'product_media_cleanup_jobs'
+
+    id = db.Column(db.Integer, primary_key=True)
+    public_id = db.Column(db.String(512), nullable=False, unique=True)
+    status = db.Column(db.String(20), nullable=False, default='pending', index=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    last_error = db.Column(db.String(500), nullable=False, default='')
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)

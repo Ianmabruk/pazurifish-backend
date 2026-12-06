@@ -4,6 +4,7 @@ from sqlalchemy.exc import IntegrityError
 
 from flask import Blueprint, jsonify, request
 
+from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
 from app.extensions import db
 from app.models import Product, ProductVariation
 from app.routes.auth import get_authenticated_admin
@@ -161,6 +162,24 @@ def manage_product(product_id):
         db.session.rollback()
         return jsonify({'error': str(error)}), 400
     return jsonify({'product': product.to_dict()})
+
+
+@products_bp.post('/admin/products/bulk-delete')
+def admin_bulk_delete_products():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    result, status = bulk_delete_products(payload.get('product_ids'), payload.get('confirmation'))
+    return jsonify(result), status
+
+
+@products_bp.post('/admin/products/media-cleanup/retry')
+def retry_product_media_cleanup():
+    if get_authenticated_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    result = process_media_cleanup_jobs(limit=20)
+    return jsonify(result)
 
 
 @products_bp.get('/admin/products')

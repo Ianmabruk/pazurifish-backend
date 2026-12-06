@@ -1,9 +1,25 @@
 from datetime import datetime, timedelta
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
+from app.business_reset import (
+    _verify_backup,
+    business_reset_run_payload,
+    execute_business_reset,
+    prepare_business_reset,
+)
 from app.extensions import db
-from app.models import Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement
+from app.models import (
+    BusinessResetBackupChunk,
+    BusinessResetRun,
+    Order,
+    OrderItem,
+    OrderStatusUpdate,
+    Product,
+    Sale,
+    SaleItem,
+    StockMovement,
+)
 from app.routes.auth import get_authenticated_admin
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
@@ -23,6 +39,74 @@ def guard_admin():
     if request.path.startswith('/api/admin/') and request.path not in {'/api/admin/content/hero'}:
         if not require_admin():
             return jsonify({'error': 'Unauthorized'}), 401
+
+
+@admin_bp.post('/business-reset/prepare')
+def prepare_admin_business_reset():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    result, status = prepare_business_reset(
+        admin,
+        payload.get('request_id'),
+        payload.get('inventory_reset', False),
+    )
+    return jsonify(result), status
+
+
+@admin_bp.get('/business-reset/<run_id>')
+def get_admin_business_reset(run_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    run = BusinessResetRun.query.filter_by(id=run_id, admin_id=admin.id).first()
+    if run is None:
+        return jsonify({'error': 'Reset preparation not found.'}), 404
+    return jsonify({'run': business_reset_run_payload(run)})
+
+
+@admin_bp.post('/business-reset/<run_id>/execute')
+def execute_admin_business_reset(run_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    result, status = execute_business_reset(admin, run_id, payload.get('confirmation'))
+    return jsonify(result), status
+
+
+@admin_bp.get('/business-reset/<run_id>/backup')
+def download_admin_business_reset_backup(run_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    run = BusinessResetRun.query.filter_by(id=run_id, admin_id=admin.id).first()
+    if run is None or not run.backup_sha256:
+        return jsonify({'error': 'Verified reset backup not found.'}), 404
+    try:
+        if not _verify_backup(run.id, run.backup_sha256):
+            return jsonify({'error': 'Stored backup verification failed.'}), 500
+    except Exception:
+        current_app.logger.exception('Could not verify requested business reset backup')
+        return jsonify({'error': 'Stored backup verification failed.'}), 500
+
+    def iter_backup_chunks():
+        chunks = db.session.query(BusinessResetBackupChunk.data).filter_by(
+            run_id=run.id
+        ).order_by(BusinessResetBackupChunk.chunk_index).yield_per(10)
+        for (chunk,) in chunks:
+            yield bytes(chunk)
+
+    return Response(
+        stream_with_context(iter_backup_chunks()),
+        mimetype='application/gzip',
+        headers={
+            'Content-Disposition': f'attachment; filename="pazuri-business-reset-{run.id}.jsonl.gz"',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
 
 
 @admin_bp.get('/orders')
