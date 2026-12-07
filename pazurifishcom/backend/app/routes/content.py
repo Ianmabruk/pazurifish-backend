@@ -3,6 +3,7 @@ import os
 import uuid
 
 from flask import Blueprint, current_app, jsonify, request, send_from_directory
+from sqlalchemy import inspect, text
 from werkzeug.utils import secure_filename
 
 from app.extensions import db
@@ -35,7 +36,7 @@ def upload_image():
         'jpeg': header.startswith(b'\xff\xd8\xff'),
         'webp': header.startswith(b'RIFF') and header[8:12] == b'WEBP',
     }
-    if not valid_signatures[extension]:
+    if not valid_signatures.get(extension):
         return jsonify({'error': 'The file contents do not match a supported image format.'}), 400
     image.seek(0, os.SEEK_END)
     size = image.tell()
@@ -49,40 +50,38 @@ def upload_image():
     cloudinary_credentials = (cloud_name, api_key, api_secret)
     if any(cloudinary_credentials) and not all(cloudinary_credentials):
         return jsonify({'error': 'Image upload is not configured correctly on the server'}), 503
-    if all([cloud_name, api_key, api_secret]):
-        try:
-            import cloudinary
-            import cloudinary.uploader
-            cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
-            result = cloudinary.uploader.upload(
-                image,
-                folder='pazuri-website',
-                resource_type='image',
-                overwrite=False,
-                unique_filename=True,
-                transformation=[
-                    {'width': 1600, 'height': 1600, 'crop': 'limit'},
-                    {'quality': 'auto:good', 'fetch_format': 'auto'},
-                ],
-            )
-            public_url = result.get('secure_url')
-            if not public_url:
-                raise RuntimeError('Cloudinary returned no URL')
-            return jsonify({
-                'image_url': public_url,
-                'url': public_url,
-                'public_id': result.get('public_id'),
-            }), 201
-        except Exception:
-            current_app.logger.exception('Cloudinary upload failed')
-            return jsonify({'error': 'Image upload failed. Please try again.'}), 502
+    if not all([cloud_name, api_key, api_secret]):
+        return jsonify({'error': 'Image upload is not configured on the server'}), 503
 
-    upload_folder = os.path.join(current_app.instance_path, 'uploads')
-    os.makedirs(upload_folder, exist_ok=True)
-    stored_name = f"{uuid.uuid4().hex}.{extension}"
-    image.save(os.path.join(upload_folder, stored_name))
-    public_url = f"{request.host_url.rstrip('/')}/api/uploads/{stored_name}"
-    return jsonify({'image_url': public_url, 'url': public_url}), 201
+    try:
+        import cloudinary
+        import cloudinary.uploader
+        cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
+        result = cloudinary.uploader.upload(
+            image,
+            folder='pazuri-website',
+            resource_type='image',
+            overwrite=False,
+            unique_filename=True,
+            transformation=[
+                {'width': 1600, 'height': 1600, 'crop': 'limit'},
+                {'quality': 'auto:good', 'fetch_format': 'auto'},
+            ],
+        )
+        public_url = result.get('secure_url')
+        if not public_url:
+            raise RuntimeError('Cloudinary returned no URL')
+        return jsonify({
+            'image_url': public_url,
+            'url': public_url,
+            'public_id': result.get('public_id'),
+        }), 201
+    except Exception as exc:
+        current_app.logger.exception('Cloudinary upload failed: %s', type(exc).__name__)
+        return jsonify({
+            'error': 'Image upload failed. Please try again.',
+            'detail': type(exc).__name__,
+        }), 502
 
 
 @content_bp.get('/uploads/<path:filename>')
@@ -183,18 +182,116 @@ def upload_hero_image():
     if admin is None:
         return jsonify({'error': 'Unauthorized'}), 401
 
-    payload = request.get_json(silent=True) or {}
-    image_url = payload.get('image_url') or payload.get('url')
-    if not image_url:
-        return jsonify({'error': 'image_url is required'}), 400
+    image = request.files.get('file') or request.files.get('image')
+    if image is None:
+        return jsonify({'error': 'An image file is required.'}), 400
+    filename = secure_filename(image.filename or '')
+    extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+    if extension not in ALLOWED_IMAGE_TYPES:
+        return jsonify({'error': 'Use a JPG, PNG, or WebP image.'}), 400
+    header = image.stream.read(12)
+    image.stream.seek(0)
+    valid_signatures = {
+        'png': header.startswith(b'\x89PNG\r\n\x1a\n'),
+        'jpg': header.startswith(b'\xff\xd8\xff'),
+        'jpeg': header.startswith(b'\xff\xd8\xff'),
+        'webp': header.startswith(b'RIFF') and header[8:12] == b'WEBP',
+    }
+    if not valid_signatures.get(extension):
+        return jsonify({'error': 'The file contents do not match a supported image format.'}), 400
+    image.seek(0, os.SEEK_END)
+    size = image.tell()
+    image.seek(0)
+    if size > MAX_UPLOAD_BYTES:
+        return jsonify({'error': 'Image must be 5 MB or smaller.'}), 400
 
-    slide = HeroContent(
-        title=payload.get('title', 'FRESH CATCH, DELIVERED EVERY DAY.'),
-        subtitle=payload.get('subtitle', 'FRESH FROM LAKE VICTORIA'),
-        image_url=image_url,
-        sort_order=int(payload.get('sort_order', 0) or 0),
-        is_published=bool(payload.get('is_published', True)),
-    )
-    db.session.add(slide)
-    db.session.commit()
-    return jsonify({'slide': slide.to_dict()}), 201
+    cloud_name = os.getenv('CLOUDINARY_CLOUD_NAME', '').strip()
+    api_key = os.getenv('CLOUDINARY_API_KEY', '').strip()
+    api_secret = os.getenv('CLOUDINARY_API_SECRET', '').strip()
+    if not all([cloud_name, api_key, api_secret]):
+        return jsonify({'error': 'Image upload is not configured on the server'}), 503
+
+    try:
+        import cloudinary
+        import cloudinary.uploader
+        cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
+        result = cloudinary.uploader.upload(
+            image,
+            folder='pazuri-website/hero',
+            resource_type='image',
+            overwrite=False,
+            unique_filename=True,
+            transformation=[
+                {'width': 1600, 'height': 1600, 'crop': 'limit'},
+                {'quality': 'auto:good', 'fetch_format': 'auto'},
+            ],
+        )
+        public_url = result.get('secure_url')
+        if not public_url:
+            raise RuntimeError('Cloudinary returned no URL')
+        slide = HeroContent(
+            title=payload_title(request) or 'FRESH CATCH, DELIVERED EVERY DAY.',
+            subtitle='FRESH FROM LAKE VICTORIA',
+            image_url=public_url,
+            sort_order=int(request.form.get('sort_order', 0) or 0),
+            is_published=True,
+        )
+        db.session.add(slide)
+        db.session.commit()
+        return jsonify({
+            'slide': slide.to_dict(),
+            'image_url': public_url,
+            'url': public_url,
+            'public_id': result.get('public_id'),
+        }), 201
+    except Exception as exc:
+        current_app.logger.exception('Cloudinary hero upload failed: %s', type(exc).__name__)
+        return jsonify({
+            'error': 'Image upload failed. Please try again.',
+            'detail': type(exc).__name__,
+        }), 502
+
+
+def payload_title(request):
+    """Read an optional title from form or JSON body without breaking multipart uploads."""
+    try:
+        if request.form.get('title'):
+            return request.form.get('title')
+    except Exception:
+        pass
+    return None
+
+
+@content_bp.get('/admin/diagnostics')
+def admin_diagnostics():
+    """Protected diagnostic: reports service health without revealing secrets."""
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    cloud_name = bool(os.getenv('CLOUDINARY_CLOUD_NAME', '').strip())
+    api_key = bool(os.getenv('CLOUDINARY_API_KEY', '').strip())
+    api_secret = bool(os.getenv('CLOUDINARY_API_SECRET', '').strip())
+
+    db_status = 'offline'
+    tables = []
+    missing = []
+    try:
+        with db.engine.connect() as connection:
+            connection.execute(text('SELECT 1'))
+        db_status = 'connected'
+        inspector = inspect(db.engine)
+        tables = inspector.get_table_names()
+        required = {'admin_users', 'admin_tokens', 'customers', 'products', 'orders', 'hero_content'}
+        missing = sorted(required - set(tables))
+    except Exception:
+        pass
+
+    return jsonify({
+        'status': 'ok',
+        'application': 'healthy',
+        'database': db_status,
+        'cloudinary_configured': all([cloud_name, api_key, api_secret]),
+        'required_tables_present': not missing,
+        'missing_tables': missing,
+    }), 200

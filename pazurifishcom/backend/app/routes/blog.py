@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 import os
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 
 from app.extensions import db
 from app.models import BlogArticle
@@ -71,8 +71,12 @@ def upload_blog_image():
             'height': result.get('height'),
             'format': result.get('format'),
         }), 201
-    except Exception:
-        return jsonify({'error': 'Image upload failed'}), 502
+    except Exception as exc:
+        current_app.logger.exception('Cloudinary blog upload failed: %s', type(exc).__name__)
+        return jsonify({
+            'error': 'Image upload failed',
+            'detail': type(exc).__name__,
+        }), 502
 
 
 def make_slug(value):
