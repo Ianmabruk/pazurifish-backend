@@ -8,6 +8,7 @@ from flask import Blueprint, jsonify, request
 from sqlalchemy import func
 
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
+from app.category_names import FISH_KRAFT_KITCHEN, canonical_category_name
 from app.extensions import db
 from app.models import Category, Product, ProductVariation
 from app.routes.auth import get_authenticated_admin
@@ -70,24 +71,12 @@ def category_id_for_name(name: str):
     aliases = {
         'others': ('others', 'other'),
         'other': ('others', 'other'),
+        FISH_KRAFT_KITCHEN.lower(): ('fish and craft kitchen', 'fish and kitchen', 'kitchen'),
         'fish and craft kitchen': ('fish and kitchen', 'kitchen'),
     }
     candidates = aliases.get(normalized, (normalized,))
     match = Category.query.filter(func.lower(Category.name).in_(candidates)).order_by(Category.id.asc()).with_entities(Category.id).first()
     return match[0] if match is not None else None
-
-
-def canonical_category_name(name: str) -> str:
-    normalized = str(name or '').strip().lower()
-    if normalized in {'fish butchery', 'raw fish', 'raw fish butchery'}:
-        return 'Raw Fish Butchery'
-    if normalized in {'fish and craft', 'fish & craft', 'fish and craft kitchen', 'fish and kitchen', 'fish and crustaceans', 'fish & crustaceans', 'kitchen'}:
-        return 'Fish and Craft Kitchen'
-    if normalized in {'combos'}:
-        return 'Combos'
-    if normalized in {'others', 'other', 'drinks', 'miscellaneous', 'accessories', 'merchandise'}:
-        return 'Others'
-    return str(name or '').strip()
 
 
 def make_product(payload: dict) -> Product:

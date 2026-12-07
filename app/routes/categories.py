@@ -2,8 +2,9 @@ from flask import Blueprint, jsonify, request
 from sqlalchemy import func
 import re
 
+from app.category_names import canonical_category_record_name
 from app.extensions import db
-from app.models import Category
+from app.models import Category, Product
 from app.routes.auth import get_authenticated_admin
 
 categories_bp = Blueprint('categories', __name__, url_prefix='/api')
@@ -48,7 +49,7 @@ def manage_categories():
 
     if request.method == 'POST':
         payload = request.get_json(silent=True) or {}
-        name = str(payload.get('name', '')).strip()
+        name = canonical_category_record_name(payload.get('name', ''))
         if not name:
             return jsonify({'error': 'Category name is required.'}), 400
         if Category.query.filter(func.lower(Category.name) == name.lower()).first():
@@ -86,7 +87,7 @@ def manage_category(category_id):
 
     payload = request.get_json(silent=True) or {}
     if 'name' in payload:
-        name = str(payload['name']).strip()
+        name = canonical_category_record_name(payload['name'])
         if not name:
             return jsonify({'error': 'Category name is required.'}), 400
         duplicate = Category.query.filter(func.lower(Category.name) == name.lower(), Category.id != category_id).first()
@@ -95,6 +96,10 @@ def manage_category(category_id):
         category.name = name
         base_slug = generate_slug(name)
         category.slug = ensure_unique_slug(base_slug, exclude_id=category_id)
+        Product.query.filter_by(category_id=category_id).update(
+            {Product.category: name},
+            synchronize_session=False,
+        )
     if 'image_url' in payload:
         category.image_url = payload['image_url']
     if 'description' in payload:

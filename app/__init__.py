@@ -16,6 +16,7 @@ from app.models import (
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation
 )
+from app.category_names import FISH_KRAFT_KITCHEN, LEGACY_FISH_CRAFT_KITCHEN
 
 from app.routes.admin import admin_bp
 from app.routes.auth import auth_bp
@@ -251,6 +252,57 @@ def ensure_schema_compatibility():
     # Only ALTER TABLE statements for existing tables are handled here.
 
 
+def migrate_fish_kraft_category_name():
+    legacy_category = Category.query.filter(
+        db.func.lower(Category.name) == LEGACY_FISH_CRAFT_KITCHEN.lower()
+    ).first()
+    canonical_category = Category.query.filter(
+        db.func.lower(Category.name) == FISH_KRAFT_KITCHEN.lower()
+    ).first()
+
+    category = legacy_category or canonical_category
+    if legacy_category and canonical_category and legacy_category.id != canonical_category.id:
+        Product.query.filter_by(category_id=canonical_category.id).update(
+            {Product.category_id: legacy_category.id},
+            synchronize_session=False,
+        )
+        db.session.delete(canonical_category)
+        db.session.flush()
+        category = legacy_category
+
+    if category:
+        category.name = FISH_KRAFT_KITCHEN
+        Product.query.filter(
+            Product.category_id.is_(None),
+            db.func.lower(Product.category).in_({
+                LEGACY_FISH_CRAFT_KITCHEN.lower(),
+                FISH_KRAFT_KITCHEN.lower(),
+            }),
+        ).update(
+            {Product.category_id: category.id},
+            synchronize_session=False,
+        )
+        Product.query.filter(
+            (Product.category_id == category.id)
+            | db.func.lower(Product.category).in_({
+                LEGACY_FISH_CRAFT_KITCHEN.lower(),
+                FISH_KRAFT_KITCHEN.lower(),
+            })
+        ).update(
+            {Product.category: FISH_KRAFT_KITCHEN},
+            synchronize_session=False,
+        )
+    else:
+        Product.query.filter(
+            db.func.lower(Product.category) == LEGACY_FISH_CRAFT_KITCHEN.lower()
+        ).update(
+            {Product.category: FISH_KRAFT_KITCHEN},
+            synchronize_session=False,
+        )
+
+    db.session.commit()
+
+
 def create_app():
     load_dotenv()
     app = Flask(__name__)
@@ -392,7 +444,7 @@ def create_app():
                     name='Grilled Tilapia',
                     description='A freshly prepared kitchen favourite.',
                     specifications='Perfectly grilled and served ready for immediate dining.',
-                    category='Kitchen',
+                    category=FISH_KRAFT_KITCHEN,
                     selling_price=1200,
                     cost_price=870,
                     unit='per serving',
@@ -407,7 +459,7 @@ def create_app():
                     name='Fish and Chips',
                     description='A satisfying classic meal.',
                     specifications='Crisp golden chips paired with fresh fish for a favourite comfort meal.',
-                    category='Kitchen',
+                    category=FISH_KRAFT_KITCHEN,
                     selling_price=950,
                     cost_price=680,
                     unit='per serving',
@@ -612,7 +664,7 @@ def create_app():
         if Category.query.count() == 0:
             default_categories = [
                 Category(name='Fish Butchery', image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
-                Category(name='Fish and Kitchen', image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
+                Category(name=FISH_KRAFT_KITCHEN, image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
                 Category(name='Kitchen', image_url='https://images.unsplash.com/photo-1515516969-d4008cc6241a?auto=format&fit=crop&w=900&q=80', display_order=2, is_active=True, show_on_homepage=True),
                 Category(name='Combos', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=3, is_active=True, show_on_homepage=True),
                 Category(name='Others', image_url='/images/products/fresh-fish.jpg', display_order=4, is_active=True, show_on_homepage=True),
@@ -628,6 +680,7 @@ def create_app():
                 show_on_homepage=True,
             ))
 
+        migrate_fish_kraft_category_name()
         db.session.commit()
 
     # Bootstrap initial admin user from environment variables

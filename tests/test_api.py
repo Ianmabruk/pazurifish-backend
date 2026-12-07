@@ -13,13 +13,14 @@ os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
-from app import create_app, ensure_schema_compatibility
+from app import create_app, ensure_schema_compatibility, migrate_fish_kraft_category_name
 from app.extensions import db
 from app.models import (
     AdminSetting,
     BlogArticle,
     BusinessResetBackupChunk,
     BusinessResetRun,
+    Category,
     Customer,
     Deal,
     LoyaltyAccount,
@@ -50,6 +51,60 @@ def test_health_check():
     response = client.get('/api/health')
     assert response.status_code == 200
     assert response.get_json()['status'] == 'ok'
+
+
+def test_fish_kraft_category_migration_preserves_category_id_and_product_references():
+    app = create_app()
+    with app.app_context():
+        canonical_category = Category.query.filter_by(name='Fish and Kraft Kitchen').one()
+        legacy_category = Category(
+            name='Fish and Craft Kitchen',
+            slug='fish-and-craft-kitchen',
+            description='Existing category settings',
+            display_order=7,
+            is_active=True,
+            show_on_homepage=False,
+        )
+        db.session.add(legacy_category)
+        db.session.flush()
+        legacy_product = Product(
+            name='Legacy category product',
+            description='',
+            category='Fish and Craft Kitchen',
+            category_id=legacy_category.id,
+            selling_price=100,
+        )
+        duplicate_category_product = Product(
+            name='Duplicate category product',
+            description='',
+            category='Fish and Craft Kitchen',
+            category_id=canonical_category.id,
+            selling_price=100,
+        )
+        unlinked_legacy_product = Product(
+            name='Unlinked legacy category product',
+            description='',
+            category='Fish and Craft Kitchen',
+            selling_price=100,
+        )
+        db.session.add_all([legacy_product, duplicate_category_product, unlinked_legacy_product])
+        db.session.commit()
+        legacy_category_id = legacy_category.id
+        duplicate_category_id = canonical_category.id
+        product_ids = [legacy_product.id, duplicate_category_product.id, unlinked_legacy_product.id]
+
+        migrate_fish_kraft_category_name()
+
+        saved_category = db.session.get(Category, legacy_category_id)
+        assert saved_category is not None
+        assert saved_category.name == 'Fish and Kraft Kitchen'
+        assert saved_category.description == 'Existing category settings'
+        assert saved_category.display_order == 7
+        assert saved_category.show_on_homepage is False
+        assert db.session.get(Category, duplicate_category_id) is None
+        saved_products = [db.session.get(Product, product_id) for product_id in product_ids]
+        assert all(product.category == 'Fish and Kraft Kitchen' for product in saved_products)
+        assert all(product.category_id == legacy_category_id for product in saved_products)
 
 
 def test_product_deletion_preflights_are_public_but_mutations_require_auth():
@@ -373,7 +428,7 @@ def test_admin_can_assign_kitchen_serving_sizes():
     product = response.get_json()['product']
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
     assert product['featured'] is True
-    assert product['category'] == 'Fish and Craft Kitchen'
+    assert product['category'] == 'Fish and Kraft Kitchen'
 
 
 def test_admin_product_creation_persists_without_description_and_generates_unique_sku():
