@@ -670,9 +670,13 @@ def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatc
     }).status_code == 401
     wrong_confirmation = client.post('/api/admin/products/bulk-delete', headers=headers, json={
         'product_ids': product_ids,
-        'confirmation': 'delete',
+        'confirmation': '',
     })
     assert wrong_confirmation.status_code == 400
+    missing_confirmation = client.post('/api/admin/products/bulk-delete', headers=headers, json={
+        'product_ids': product_ids,
+    })
+    assert missing_confirmation.status_code == 400
     rejected_ids = client.post('/api/admin/products/bulk-delete', headers=headers, json={
         'product_ids': [product_ids[0], product_ids[0]],
         'confirmation': 'DELETE PRODUCTS PERMANENTLY',

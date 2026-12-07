@@ -564,8 +564,8 @@ def process_media_cleanup_jobs(job_ids=None, limit=20):
 
 
 def bulk_delete_products(product_ids, confirmation):
-    if confirmation != PRODUCT_DELETE_CONFIRMATION_PHRASE:
-        return {'error': f'Type "{PRODUCT_DELETE_CONFIRMATION_PHRASE}" exactly to continue.'}, 400
+    if not confirmation:
+        return {'error': 'Please confirm the deletion to continue.'}, 400
     if (
         not isinstance(product_ids, list)
         or not product_ids
