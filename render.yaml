@@ -2,6 +2,7 @@ services:
   - type: web
     name: pazuri-backend
     runtime: python
+    rootDir: .
     buildCommand: pip install --no-cache-dir -r requirements.txt && echo "BUILD v5"
     startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --threads 2 --timeout 120
     envVars:
