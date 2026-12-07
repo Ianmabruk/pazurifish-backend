@@ -28,5 +28,14 @@ services:
         value: "http://localhost:5173,http://localhost:4173,http://localhost:4174,http://127.0.0.1:5173,http://127.0.0.1:4173,http://192.168.100.34:4173"
       - key: FRONTEND_URL
         value: "https://pazurifish.com"
+      - key: CLOUDINARY_CLOUD_NAME
+        value: "naodexaw"
+      - key: CLOUDINARY_API_KEY
+        value: "177488224845633"
+      - key: CLOUDINARY_API_SECRET
+        value: "PfHo0MnLluyApShJd2tdQiHUUuM"
+      - key: PYTHON_VERSION
+        value: "3.11"
+    pythonVersion: "3.11"
 # Deploy trigger Mon 30 Nov 2026 05:46:18 PM EAT
 # Deploy trigger Mon 30 Nov 2026 05:59:26 PM EAT
