@@ -28,6 +28,10 @@ admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 def require_admin():
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Bearer '):
+        current_app.logger.warning(
+            'admin_authentication_failed path=%s reason=missing_bearer_token',
+            request.path,
+        )
         return False
     return get_authenticated_admin() is not None
 
@@ -161,6 +165,8 @@ def adjust_inventory():
     product.updated_at = datetime.utcnow()
     movement = StockMovement(
         product_id=product.id,
+        product_sku=product.sku,
+        product_name=product.name,
         movement_type='adjustment' if quantity_change >= 0 else 'removal',
         quantity_before=before,
         quantity_changed=quantity_change,
@@ -186,6 +192,8 @@ def inventory_movements():
         movements.append({
             'id': movement.id,
             'product_id': movement.product_id,
+            'product_sku': movement.product_sku,
+            'product_name': movement.product_name,
             'movement_type': movement.movement_type,
             'quantity_before': movement.quantity_before,
             'quantity_changed': movement.quantity_changed,

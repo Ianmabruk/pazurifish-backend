@@ -7,11 +7,13 @@ from datetime import datetime, timedelta
 from types import ModuleType
 from unittest.mock import Mock
 
+from sqlalchemy import inspect, text
+
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
-from app import create_app
+from app import create_app, ensure_schema_compatibility
 from app.extensions import db
 from app.models import (
     AdminSetting,
@@ -48,6 +50,86 @@ def test_health_check():
     response = client.get('/api/health')
     assert response.status_code == 200
     assert response.get_json()['status'] == 'ok'
+
+
+def test_product_deletion_preflights_are_public_but_mutations_require_auth():
+    app = create_app()
+    client = app.test_client()
+    origin = 'https://pazurifish.com'
+    requested_headers = 'authorization,content-type'
+
+    for path, method in (
+        ('/api/admin/products/bulk-delete', 'POST'),
+        ('/api/products/7', 'DELETE'),
+    ):
+        response = client.options(path, headers={
+            'Origin': origin,
+            'Access-Control-Request-Method': method,
+            'Access-Control-Request-Headers': requested_headers,
+        })
+        assert response.status_code in (200, 204)
+        assert response.headers['Access-Control-Allow-Origin'] == origin
+        allowed_methods = response.headers['Access-Control-Allow-Methods']
+        assert method in allowed_methods
+        assert 'OPTIONS' in allowed_methods
+        allowed_headers = response.headers['Access-Control-Allow-Headers'].lower()
+        assert 'authorization' in allowed_headers
+        assert 'content-type' in allowed_headers
+
+    unauthorized_bulk = client.post(
+        '/api/admin/products/bulk-delete',
+        headers={'Origin': origin},
+        json={'product_ids': [7], 'confirmation': 'DELETE PRODUCTS PERMANENTLY'},
+    )
+    unauthorized_single = client.delete('/api/products/7', headers={'Origin': origin})
+    for response in (unauthorized_bulk, unauthorized_single):
+        assert response.status_code == 401
+        assert response.headers['Access-Control-Allow-Origin'] == origin
+
+
+def test_sqlite_stock_movement_migration_preserves_existing_audit_rows():
+    app = create_app()
+    with app.app_context():
+        product = Product.query.first()
+        db.session.execute(text('DROP TABLE stock_movements'))
+        db.session.execute(text('''
+            CREATE TABLE stock_movements (
+                id INTEGER NOT NULL PRIMARY KEY,
+                product_id INTEGER NOT NULL REFERENCES products (id),
+                movement_type VARCHAR(80) NOT NULL,
+                quantity_before INTEGER,
+                quantity_changed INTEGER,
+                quantity_after INTEGER,
+                reason VARCHAR(200),
+                reference_type VARCHAR(80),
+                reference_id VARCHAR(120),
+                user_id VARCHAR(120),
+                created_at DATETIME
+            )
+        '''))
+        db.session.execute(text('''
+            INSERT INTO stock_movements (
+                id, product_id, movement_type, quantity_before,
+                quantity_changed, quantity_after
+            ) VALUES (1, :product_id, 'adjustment', 4, 1, 5)
+        '''), {'product_id': product.id})
+        db.session.commit()
+
+        ensure_schema_compatibility()
+
+        columns = {
+            column['name']: column
+            for column in inspect(db.engine).get_columns('stock_movements')
+        }
+        saved = db.session.execute(text(
+            'SELECT product_id, product_sku, product_name, quantity_after '
+            'FROM stock_movements WHERE id = 1'
+        )).one()
+        assert columns['product_id']['nullable'] is True
+        assert saved.product_id == product.id
+        assert saved.product_sku is None
+        assert saved.product_name is None
+        assert saved.quantity_after == 5
 
 
 def test_product_list_endpoint():
@@ -591,10 +673,22 @@ def test_individual_product_delete_requires_auth_and_returns_json(monkeypatch):
             stock_quantity=4,
         )
         db.session.add(product)
+        db.session.flush()
+        movement = StockMovement(
+            product_id=product.id,
+            product_sku=product.sku,
+            product_name=product.name,
+            movement_type='adjustment',
+            quantity_before=3,
+            quantity_changed=1,
+            quantity_after=4,
+        )
+        db.session.add(movement)
         db.session.commit()
         product_id = product.id
+        movement_id = movement.id
 
-    unauthorized = client.delete(f'/api/admin/products/{product_id}')
+    unauthorized = client.delete(f'/api/products/{product_id}')
     assert unauthorized.status_code == 401
     assert unauthorized.get_json()['error'] == 'Unauthorized'
 
@@ -603,13 +697,18 @@ def test_individual_product_delete_requires_auth_and_returns_json(monkeypatch):
     assert nonexistent.status_code == 404
     assert nonexistent.get_json()['error'] == 'Product not found.'
 
-    deleted = client.delete(f'/api/admin/products/{product_id}', headers=headers)
+    deleted = client.delete(f'/api/products/{product_id}', headers=headers)
     assert deleted.status_code == 200
     assert deleted.get_json()['deleted'] is True
     assert deleted.get_json()['id'] == product_id
 
     with app.app_context():
         assert db.session.get(Product, product_id) is None
+        saved_movement = db.session.get(StockMovement, movement_id)
+        assert saved_movement is not None
+        assert saved_movement.product_id is None
+        assert saved_movement.product_sku.startswith('PF-')
+        assert saved_movement.product_name == 'Disposable Individual Delete Product'
 
     deleted_again = client.delete(f'/api/admin/products/{product_id}', headers=headers)
     assert deleted_again.status_code == 404
@@ -678,16 +777,17 @@ def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatc
             unit_price=600,
             total_price=600,
         )
+        movement = StockMovement(
+            product_id=unique_product.id,
+            movement_type='adjustment',
+            quantity_before=9,
+            quantity_changed=-1,
+            quantity_after=8,
+        )
         db.session.add_all([
             order_item,
             sale_item,
-            StockMovement(
-                product_id=unique_product.id,
-                movement_type='adjustment',
-                quantity_before=9,
-                quantity_changed=-1,
-                quantity_after=8,
-            ),
+            movement,
             Offer(product_id=unique_product.id, title='Test offer', description='Test offer link'),
             Deal(title='Test deal', product_ids=json.dumps([unique_product.id, remaining_product.id])),
             BlogArticle(
@@ -698,9 +798,12 @@ def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatc
         ])
         db.session.flush()
         product_ids = [unique_product.id, shared_product.id]
+        unique_sku = unique_product.sku
+        unique_name = unique_product.name
         remaining_product_id = remaining_product.id
         order_item_id = order_item.id
         sale_item_id = sale_item.id
+        movement_id = movement.id
         db.session.commit()
 
     assert client.post('/api/admin/products/bulk-delete', json={
@@ -717,13 +820,14 @@ def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatc
     })
     assert missing_confirmation.status_code == 400
     rejected_ids = client.post('/api/admin/products/bulk-delete', headers=headers, json={
-        'product_ids': [product_ids[0], product_ids[0]],
+        'product_ids': [product_ids[0], 0],
         'confirmation': 'DELETE PRODUCTS PERMANENTLY',
     })
     assert rejected_ids.status_code == 400
 
+    duplicate_ids = [product_ids[0], product_ids[0], product_ids[1]]
     response = client.post('/api/admin/products/bulk-delete', headers=headers, json={
-        'product_ids': product_ids,
+        'product_ids': duplicate_ids,
         'confirmation': 'DELETE PRODUCTS PERMANENTLY',
     })
     assert response.status_code == 200
@@ -736,8 +840,13 @@ def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatc
         saved_order_item = db.session.get(OrderItem, order_item_id)
         assert saved_order_item.product_id is None
         assert saved_order_item.variation_id is None
+        assert saved_order_item.variation_name == 'Half kg'
         assert db.session.get(SaleItem, sale_item_id).product_id is None
-        assert StockMovement.query.filter(StockMovement.product_id.in_(product_ids)).count() == 0
+        saved_movement = db.session.get(StockMovement, movement_id)
+        assert saved_movement is not None
+        assert saved_movement.product_id is None
+        assert saved_movement.product_sku == unique_sku
+        assert saved_movement.product_name == unique_name
         assert Offer.query.filter_by(title='Test offer').first().product_id is None
         deal = Deal.query.filter_by(title='Test deal').first()
         assert json.loads(deal.product_ids) == [remaining_product_id]

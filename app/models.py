@@ -451,7 +451,9 @@ class StockMovement(db.Model):
     __tablename__ = 'stock_movements'
 
     id = db.Column(db.Integer, primary_key=True)
-    product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False)
+    product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=True)
+    product_sku = db.Column(db.String(100))
+    product_name = db.Column(db.String(200))
     movement_type = db.Column(db.String(80), nullable=False)
     quantity_before = db.Column(db.Integer, default=0)
     quantity_changed = db.Column(db.Integer, default=0)

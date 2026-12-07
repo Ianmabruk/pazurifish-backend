@@ -9,8 +9,8 @@ from collections import Counter
 from datetime import date, datetime
 from urllib.parse import urlsplit
 
-from sqlalchemy import delete, insert, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import case, delete, insert, text, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.extensions import db
 from app.models import (
@@ -572,15 +572,21 @@ def bulk_delete_products(product_ids, confirmation):
         or not product_ids
         or len(product_ids) > 1000
         or any(type(product_id) is not int or product_id <= 0 for product_id in product_ids)
-        or len(set(product_ids)) != len(product_ids)
     ):
         return {'error': 'product_ids must be a non-empty list of positive integers (maximum 1000).'}, 400
 
     unique_ids = list(dict.fromkeys(product_ids))
+    logger.info('product_delete_requested ids=%s', unique_ids)
     products = Product.query.filter(Product.id.in_(unique_ids)).order_by(Product.id).with_for_update().all()
     found_ids = {product.id for product in products}
     selected_ids = found_ids
     skipped_ids = [product_id for product_id in unique_ids if product_id not in found_ids]
+    logger.info(
+        'product_delete_records_found requested_count=%s found_count=%s skipped_ids=%s',
+        len(unique_ids),
+        len(products),
+        skipped_ids,
+    )
     if not products:
         return {
             'deleted_count': 0,
@@ -633,12 +639,11 @@ def bulk_delete_products(product_ids, confirmation):
 
     try:
         media_job_ids = _create_media_cleanup_jobs(products)
-        variation_ids = [
-            variation_id
-            for (variation_id,) in db.session.query(ProductVariation.id).filter(
-                ProductVariation.product_id.in_(deletable_ids)
-            ).all()
-        ]
+        variations = db.session.query(ProductVariation.id, ProductVariation.name).filter(
+            ProductVariation.product_id.in_(deletable_ids)
+        ).all()
+        variation_names = {variation_id: name for variation_id, name in variations}
+        variation_ids = list(variation_names)
         db.session.execute(
             update(OrderItem)
             .where(OrderItem.product_id.in_(deletable_ids))
@@ -648,12 +653,42 @@ def bulk_delete_products(product_ids, confirmation):
             db.session.execute(
                 update(OrderItem)
                 .where(OrderItem.variation_id.in_(variation_ids))
-                .values(variation_id=None)
+                .values(
+                    variation_id=None,
+                    variation_name=case(
+                        (
+                            OrderItem.variation_name.is_(None),
+                            case(
+                                variation_names,
+                                value=OrderItem.variation_id,
+                                else_=None,
+                            ),
+                        ),
+                        else_=OrderItem.variation_name,
+                    ),
+                )
             )
         db.session.execute(
             update(SaleItem)
             .where(SaleItem.product_id.in_(deletable_ids))
             .values(product_id=None)
+        )
+        db.session.execute(
+            update(StockMovement)
+            .where(StockMovement.product_id.in_(deletable_ids))
+            .values(
+                product_id=None,
+                product_sku=case(
+                    {product.id: product.sku for product in products},
+                    value=StockMovement.product_id,
+                    else_=StockMovement.product_sku,
+                ),
+                product_name=case(
+                    {product.id: product.name for product in products},
+                    value=StockMovement.product_id,
+                    else_=StockMovement.product_name,
+                ),
+            )
         )
         db.session.execute(
             update(Offer)
@@ -664,9 +699,6 @@ def bulk_delete_products(product_ids, confirmation):
             deal.product_ids = product_ids_json
         for article, product_ids_json in article_updates:
             article.related_product_ids = product_ids_json
-        db.session.execute(
-            delete(StockMovement).where(StockMovement.product_id.in_(deletable_ids))
-        )
         if variation_ids:
             db.session.execute(
                 delete(ProductVariation).where(ProductVariation.id.in_(variation_ids))
@@ -676,9 +708,18 @@ def bulk_delete_products(product_ids, confirmation):
         if deleted_count != len(deletable_ids):
             raise RuntimeError('The selected product set changed during deletion.')
         db.session.commit()
+        logger.info(
+            'product_delete_transaction_committed requested_count=%s deleted_count=%s deleted_ids=%s',
+            len(unique_ids),
+            deleted_count,
+            deletable_ids,
+        )
     except IntegrityError:
         db.session.rollback()
-        logger.exception('Database integrity error during permanent bulk product deletion')
+        logger.exception(
+            'product_delete_foreign_key_failure ids=%s; transaction rolled back',
+            deletable_ids,
+        )
         return {
             'error': 'Some selected products are protected by database references and could not be deleted.',
             'deleted_count': 0,
@@ -690,9 +731,19 @@ def bulk_delete_products(product_ids, confirmation):
             ],
             'media_cleanup': {'queued': 0, 'completed': 0, 'pending': 0},
         }, 409
+    except SQLAlchemyError:
+        db.session.rollback()
+        logger.exception(
+            'product_delete_sqlalchemy_failure ids=%s; transaction rolled back',
+            deletable_ids,
+        )
+        return {'error': 'Product deletion failed; the database transaction was rolled back.'}, 500
     except Exception:
         db.session.rollback()
-        logger.exception('Permanent bulk product deletion failed')
+        logger.exception(
+            'product_delete_failure ids=%s; transaction rolled back',
+            deletable_ids,
+        )
         return {'error': 'Product deletion failed; the database transaction was rolled back.'}, 500
 
     media_result = process_media_cleanup_jobs(media_job_ids) if media_job_ids else {'completed': 0, 'pending': 0}

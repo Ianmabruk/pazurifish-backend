@@ -126,6 +126,8 @@ def create_order():
             item['variation'].stock_quantity = max(0, item['variation'].stock_quantity - item['quantity'])
         db.session.add(StockMovement(
             product_id=product.id,
+            product_sku=product.sku,
+            product_name=product.name,
             movement_type='sale',
             quantity_before=before_stock,
             quantity_changed=-item['quantity'],
@@ -192,6 +194,8 @@ def create_pos_sale():
         product.stock_quantity = max(0, before_stock - item['quantity'])
         db.session.add(StockMovement(
             product_id=product.id,
+            product_sku=product.sku,
+            product_name=product.name,
             movement_type='sale',
             quantity_before=before_stock,
             quantity_changed=-item['quantity'],

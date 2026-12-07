@@ -3,7 +3,7 @@ from dotenv import load_dotenv
 import json
 from datetime import datetime, timedelta
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
@@ -36,6 +36,77 @@ from app.routes.wallet import wallet_bp
 def ensure_schema_compatibility():
     inspector = inspect(db.engine)
     tables = set(inspector.get_table_names())
+
+    if 'stock_movements' in tables:
+        stock_columns = {
+            column['name']: column
+            for column in inspector.get_columns('stock_movements')
+        }
+        dialect = db.engine.dialect.name
+        with db.engine.begin() as conn:
+            if 'product_sku' not in stock_columns:
+                add_column = (
+                    'ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS product_sku VARCHAR(100)'
+                    if dialect == 'postgresql'
+                    else 'ALTER TABLE stock_movements ADD COLUMN product_sku VARCHAR(100)'
+                )
+                conn.execute(text(add_column))
+            if 'product_name' not in stock_columns:
+                add_column = (
+                    'ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS product_name VARCHAR(200)'
+                    if dialect == 'postgresql'
+                    else 'ALTER TABLE stock_movements ADD COLUMN product_name VARCHAR(200)'
+                )
+                conn.execute(text(add_column))
+
+        if not stock_columns['product_id']['nullable']:
+            if dialect == 'postgresql':
+                with db.engine.begin() as conn:
+                    conn.execute(text(
+                        'ALTER TABLE stock_movements ALTER COLUMN product_id DROP NOT NULL'
+                    ))
+            elif dialect == 'sqlite':
+                with db.engine.begin() as conn:
+                    conn.exec_driver_sql('''
+                        CREATE TABLE stock_movements_nullable (
+                            id INTEGER NOT NULL PRIMARY KEY,
+                            product_id INTEGER,
+                            product_sku VARCHAR(100),
+                            product_name VARCHAR(200),
+                            movement_type VARCHAR(80) NOT NULL,
+                            quantity_before INTEGER,
+                            quantity_changed INTEGER,
+                            quantity_after INTEGER,
+                            reason VARCHAR(200),
+                            reference_type VARCHAR(80),
+                            reference_id VARCHAR(120),
+                            user_id VARCHAR(120),
+                            created_at DATETIME,
+                            FOREIGN KEY(product_id) REFERENCES products (id)
+                        )
+                    ''')
+                    conn.exec_driver_sql('''
+                        INSERT INTO stock_movements_nullable (
+                            id, product_id, product_sku, product_name, movement_type,
+                            quantity_before, quantity_changed, quantity_after, reason,
+                            reference_type, reference_id, user_id, created_at
+                        )
+                        SELECT id, product_id, product_sku, product_name, movement_type,
+                               quantity_before, quantity_changed, quantity_after, reason,
+                               reference_type, reference_id, user_id, created_at
+                        FROM stock_movements
+                    ''')
+                    conn.exec_driver_sql('DROP TABLE stock_movements')
+                    conn.exec_driver_sql(
+                        'ALTER TABLE stock_movements_nullable RENAME TO stock_movements'
+                    )
+                    conn.exec_driver_sql(
+                        'CREATE INDEX ix_stock_movements_product_id ON stock_movements (product_id)'
+                    )
+            else:
+                raise RuntimeError(
+                    f'Cannot migrate stock_movements.product_id on {dialect}.'
+                )
 
     if 'products' in tables:
         product_columns = {column['name'] for column in inspector.get_columns('products')}
@@ -206,18 +277,35 @@ def create_app():
     cors_origins = production_origins + dev_origins
     if frontend_origin and frontend_origin not in cors_origins:
         cors_origins.append(frontend_origin)
-    # For development, allow all origins
-    cors_resources = {r'/api/*': {'origins': cors_origins}}
-    if app.debug or os.getenv('FLASK_ENV') == 'development':
-        cors_resources = {r'/api/*': {'origins': '*'}}
+    if '*' in cors_origins:
+        raise ValueError('CORS_ORIGINS must contain explicit origins, not a wildcard.')
     CORS(
         app,
-        resources=cors_resources,
+        resources={r'/api/.*': {'origins': cors_origins}},
         methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         allow_headers=['Content-Type', 'Authorization'],
         supports_credentials=False,
         max_age=86400,
     )
+
+    @app.before_request
+    def log_api_request():
+        if request.path.startswith('/api/'):
+            if request.method == 'OPTIONS':
+                app.logger.info(
+                    'api_preflight method=%s path=%s origin=%s requested_method=%s requested_headers=%s',
+                    request.method,
+                    request.path,
+                    request.headers.get('Origin', ''),
+                    request.headers.get('Access-Control-Request-Method', ''),
+                    request.headers.get('Access-Control-Request-Headers', ''),
+                )
+            else:
+                app.logger.info(
+                    'api_request method=%s path=%s',
+                    request.method,
+                    request.path,
+                )
 
     with app.app_context():
         db.create_all()

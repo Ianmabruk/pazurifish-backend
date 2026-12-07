@@ -2,7 +2,7 @@ import os
 import secrets
 from datetime import datetime, timedelta
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
@@ -34,18 +34,36 @@ def normalize_admin_email(email):
 def get_authenticated_admin():
     header = request.headers.get('Authorization', '')
     if not header.startswith('Bearer '):
+        current_app.logger.warning(
+            'admin_authentication_failed path=%s reason=missing_bearer_token',
+            request.path,
+        )
         return None
     token = header.split(' ', 1)[1].strip()
     admin_token = AdminToken.query.filter_by(token=token).first()
     if not admin_token or not admin_token.is_valid():
+        current_app.logger.warning(
+            'admin_authentication_failed path=%s reason=invalid_or_expired_token',
+            request.path,
+        )
         return None
     email = normalize_admin_email(admin_token.email)
     if email not in get_allowed_admin_emails():
+        current_app.logger.warning(
+            'admin_authentication_failed path=%s reason=admin_not_allowed',
+            request.path,
+        )
         return None
     # Update last used timestamp
     admin_token.last_used_at = datetime.utcnow()
     db.session.commit()
-    return AdminUser.query.filter_by(email=email).first()
+    user = AdminUser.query.filter_by(email=email).first()
+    if user is None:
+        current_app.logger.warning(
+            'admin_authentication_failed path=%s reason=admin_account_not_found',
+            request.path,
+        )
+    return user
 
 
 def cleanup_expired_tokens():
