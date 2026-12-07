@@ -10,6 +10,7 @@ from datetime import date, datetime
 from urllib.parse import urlsplit
 
 from sqlalchemy import delete, insert, text, update
+from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models import (
@@ -675,6 +676,20 @@ def bulk_delete_products(product_ids, confirmation):
         if deleted_count != len(deletable_ids):
             raise RuntimeError('The selected product set changed during deletion.')
         db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        logger.exception('Database integrity error during permanent bulk product deletion')
+        return {
+            'error': 'Some selected products are protected by database references and could not be deleted.',
+            'deleted_count': 0,
+            'deleted_ids': [],
+            'skipped_ids': skipped_ids,
+            'failed': [
+                {'id': product_id, 'reason': 'Product has protected database references.'}
+                for product_id in deletable_ids
+            ],
+            'media_cleanup': {'queued': 0, 'completed': 0, 'pending': 0},
+        }, 409
     except Exception:
         db.session.rollback()
         logger.exception('Permanent bulk product deletion failed')

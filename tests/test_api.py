@@ -8,6 +8,7 @@ from types import ModuleType
 from unittest.mock import Mock
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
+os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
 from app import create_app
@@ -575,6 +576,44 @@ def _authorized_admin_headers(client, monkeypatch):
     })
     assert login.status_code == 200
     return {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+
+def test_individual_product_delete_requires_auth_and_returns_json(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        product = Product(
+            name='Disposable Individual Delete Product',
+            description='Disposable product deletion test.',
+            category='Raw Fish Butchery',
+            selling_price=250,
+            stock_quantity=4,
+        )
+        db.session.add(product)
+        db.session.commit()
+        product_id = product.id
+
+    unauthorized = client.delete(f'/api/admin/products/{product_id}')
+    assert unauthorized.status_code == 401
+    assert unauthorized.get_json()['error'] == 'Unauthorized'
+
+    headers = _authorized_admin_headers(client, monkeypatch)
+    nonexistent = client.delete('/api/admin/products/2147483647', headers=headers)
+    assert nonexistent.status_code == 404
+    assert nonexistent.get_json()['error'] == 'Product not found.'
+
+    deleted = client.delete(f'/api/admin/products/{product_id}', headers=headers)
+    assert deleted.status_code == 200
+    assert deleted.get_json()['deleted'] is True
+    assert deleted.get_json()['id'] == product_id
+
+    with app.app_context():
+        assert db.session.get(Product, product_id) is None
+
+    deleted_again = client.delete(f'/api/admin/products/{product_id}', headers=headers)
+    assert deleted_again.status_code == 404
+    assert deleted_again.get_json()['error'] == 'Product not found.'
 
 
 def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatch):

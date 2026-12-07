@@ -237,7 +237,11 @@ def create_app():
                 kitchen_product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
         db.session.commit()
 
-        if Product.query.count() == 0:
+        catalog_seeding_enabled = os.getenv(
+            'PAZURI_AUTO_SEED_CATALOG', 'false'
+        ).strip().lower() in {'1', 'true', 'yes', 'on'}
+
+        if catalog_seeding_enabled and Product.query.count() == 0:
             default_products = [
                 Product(
                     sku='PF-001',
@@ -379,6 +383,8 @@ def create_app():
             ('PF-DRINK-05', 'Lemon Mint Cooler', 'Drinks', 'A cool lemon and mint drink for a refreshing pairing.', 280, 'per glass', '/images/categories/drinks/lemon-mint.jpg'),
             ('PF-DRINK-06', 'Passion Fruit Juice', 'Drinks', 'A chilled passion fruit juice with a tangy finish.', 300, 'per bottle', '/images/categories/drinks/passion-fruit.jpg'),
         ]
+        if not catalog_seeding_enabled:
+            category_products = []
         seeded_products_by_sku = {sku: details for sku, *details in category_products}
         legacy_skus = [sku.replace('PF-', 'DEMO-', 1) for sku, *_ in category_products]
         legacy_products = Product.query.filter(Product.sku.in_(legacy_skus)).all()

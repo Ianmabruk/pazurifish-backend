@@ -201,8 +201,10 @@ def manage_product(product_id):
     if admin is None:
         return jsonify({'error': 'Unauthorized'}), 401
 
-    product = Product.query.get_or_404(product_id)
+    product = db.session.get(Product, product_id)
     if request.method == 'DELETE':
+        if product is None:
+            return jsonify({'error': 'Product not found.', 'id': product_id}), 404
         result, status = bulk_delete_products(
             [product_id],
             'DELETE PRODUCTS PERMANENTLY',
@@ -214,6 +216,8 @@ def manage_product(product_id):
             'id': product_id,
             'media_cleanup': result.get('media_cleanup', {}),
         })
+    if product is None:
+        return jsonify({'error': 'Product not found.', 'id': product_id}), 404
 
     payload = request.get_json(silent=True) or {}
     product.name = payload.get('name', product.name)
