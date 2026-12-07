@@ -154,37 +154,6 @@ def get_product(product_id):
     return jsonify({'product': product.to_dict()})
 
 
-@products_bp.post('/products')
-def create_product():
-    auth_user = get_authenticated_admin()
-    if auth_user is None:
-        return jsonify({'error': 'Unauthorized'}), 401
-
-    payload = request.get_json(silent=True) or {}
-    required = {'name', 'category', 'selling_price', 'unit'}
-    missing = sorted(required.difference(payload.keys()))
-
-    if missing:
-        return jsonify({'error': f'Missing required fields: {missing}'}), 400
-
-    try:
-        product = make_product(payload)
-    except ValueError as error:
-        return jsonify({'error': str(error)}), 400
-    db.session.add(product)
-    try:
-        db.session.flush()
-        sync_product_variations(product, payload)
-        db.session.commit()
-    except (IntegrityError, ValueError) as error:
-        db.session.rollback()
-        if isinstance(error, ValueError):
-            return jsonify({'error': str(error)}), 400
-        return jsonify({'error': 'A product with this SKU already exists'}), 409
-    return jsonify({'product': product.to_dict()}), 201
-
-
-@products_bp.route('/products/<int:product_id>', methods=['PUT', 'DELETE'])
 def manage_product(product_id):
     admin = get_authenticated_admin()
     if admin is None:

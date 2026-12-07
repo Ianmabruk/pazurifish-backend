@@ -115,7 +115,7 @@ def test_product_deletion_preflights_are_public_but_mutations_require_auth():
 
     for path, method in (
         ('/api/admin/products/bulk-delete', 'POST'),
-        ('/api/products/7', 'DELETE'),
+        ('/api/admin/products/7', 'DELETE'),
     ):
         response = client.options(path, headers={
             'Origin': origin,
@@ -136,7 +136,7 @@ def test_product_deletion_preflights_are_public_but_mutations_require_auth():
         headers={'Origin': origin},
         json={'product_ids': [7], 'confirmation': 'DELETE PRODUCTS PERMANENTLY'},
     )
-    unauthorized_single = client.delete('/api/products/7', headers={'Origin': origin})
+    unauthorized_single = client.delete('/api/admin/products/7', headers={'Origin': origin})
     for response in (unauthorized_bulk, unauthorized_single):
         assert response.status_code == 401
         assert response.headers['Access-Control-Allow-Origin'] == origin
@@ -411,7 +411,7 @@ def test_admin_can_assign_kitchen_serving_sizes():
     token = login.get_json()['token']
     headers = {'Authorization': f'Bearer {token}'}
 
-    response = client.post('/api/products', headers=headers, json={
+    response = client.post('/api/admin/products', headers=headers, json={
         'sku': 'TEST-KITCHEN-1',
         'name': 'Test Family Meal',
         'description': 'A test kitchen menu item.',
@@ -455,7 +455,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
         'stock_quantity': 2,
     }
 
-    created = client.post('/api/products', headers=headers, json=product_data)
+    created = client.post('/api/admin/products', headers=headers, json=product_data)
     assert created.status_code == 201
     product = created.get_json()['product']
     assert product['description'] == ''
@@ -465,12 +465,12 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     assert any(item['id'] == product['id'] and item['sku'] == product['sku'] for item in admin_list)
     assert client.get(f"/api/products/{product['id']}").get_json()['product']['sku'] == product['sku']
 
-    second_created = client.post('/api/products', headers=headers, json=product_data)
+    second_created = client.post('/api/admin/products', headers=headers, json=product_data)
     assert second_created.status_code == 201
     second_product = second_created.get_json()['product']
     assert second_product['sku'] != product['sku']
 
-    updated = client.put(f"/api/products/{product['id']}", headers=headers, json={
+    updated = client.put(f"/api/admin/products/{product['id']}", headers=headers, json={
         'sku': 'EDITED-SKU',
         'selling_price': 0,
         'cost_price': 0,
@@ -485,7 +485,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     assert updated_product['stock_quantity'] == 0
     assert updated_product['is_available'] is False
 
-    invalid = client.post('/api/products', headers=headers, json={
+    invalid = client.post('/api/admin/products', headers=headers, json={
         **product_data,
         'name': 'Invalid Price Product',
         'selling_price': 'not-a-number',
@@ -743,7 +743,7 @@ def test_individual_product_delete_requires_auth_and_returns_json(monkeypatch):
         product_id = product.id
         movement_id = movement.id
 
-    unauthorized = client.delete(f'/api/products/{product_id}')
+    unauthorized = client.delete(f'/api/admin/products/{product_id}')
     assert unauthorized.status_code == 401
     assert unauthorized.get_json()['error'] == 'Unauthorized'
 
@@ -752,7 +752,7 @@ def test_individual_product_delete_requires_auth_and_returns_json(monkeypatch):
     assert nonexistent.status_code == 404
     assert nonexistent.get_json()['error'] == 'Product not found.'
 
-    deleted = client.delete(f'/api/products/{product_id}', headers=headers)
+    deleted = client.delete(f'/api/admin/products/{product_id}', headers=headers)
     assert deleted.status_code == 200
     assert deleted.get_json()['deleted'] is True
     assert deleted.get_json()['id'] == product_id
