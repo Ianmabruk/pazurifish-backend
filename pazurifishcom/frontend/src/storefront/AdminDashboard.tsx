@@ -40,7 +40,8 @@ import {
   ChevronRight,
   Newspaper,
 } from 'lucide-react'
-import { adminApi, publicApi, formatKsh, type Product, type Promotion, type HeroContent, type Deal, type LoyaltyAccount, type LoyaltySettings, type LoyaltyTransaction, type Order, type WalletAccount, type WalletTransaction, type RechargeRequest, isUnauthorizedError, handleUnauthorizedError } from '../storefront/shared'
+import { adminApi, publicApi, formatKsh, type Product, type Promotion, type HeroContent, type LoyaltyAccount, type LoyaltySettings, type LoyaltyTransaction, type Order, type WalletAccount, type WalletTransaction, type RechargeRequest } from '../storefront/shared'
+import { isUnauthorizedError, handleUnauthorizedError } from '../lib/api'
 import { Button, Input, Select, Textarea, Badge, Modal, ConfirmDialog, LoadingState, EmptyState, Table, PageHeader, Container, Section, Card, Tabs, TabList, TabTrigger, TabContent } from '../components/SharedComponents'
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand'
 
@@ -1419,7 +1420,7 @@ function ProductTable({ products, onEdit, onDelete, loading }: { products: Produ
     { key: 'actions', header: 'Actions', width: '100px', render: (p: Product) => (
       <div className="flex gap-2">
         <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onEdit(p); }}><Edit size={16} /></Button>
-        <Button variant="ghost" size="sm" variant="error" onClick={(e) => { e.stopPropagation(); onDelete(p.id); }}><Trash2 size={16} /></Button>
+        <Button variant="error" size="sm" onClick={(e) => { e.stopPropagation(); onDelete(p.id); }}><Trash2 size={16} /></Button>
       </div>
     )},
   ]
@@ -1449,7 +1450,7 @@ function PromotionsTable({ promotions, onEdit, onDelete, loading }: { promotions
     { key: 'actions', header: 'Actions', width: '100px', render: (p: any) => (
       <div className="flex gap-2">
         <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onEdit(p); }}><Edit size={16} /></Button>
-        <Button variant="ghost" size="sm" variant="error" onClick={(e) => { e.stopPropagation(); onDelete(p.id); }}><Trash2 size={16} /></Button>
+        <Button variant="error" size="sm" onClick={(e) => { e.stopPropagation(); onDelete(p.id); }}><Trash2 size={16} /></Button>
       </div>
     )},
   ]
@@ -1470,7 +1471,7 @@ function HeroGrid({ slides, onEdit, onDelete, loading }: { slides: any[]; onEdit
           <p className="text-tertiary text-sm mb-3">{slide.subtitle}</p>
           <div className="flex gap-2">
             <Button variant="ghost" size="sm" className="flex-1" onClick={() => onEdit(slide)}><Edit size={16} /> Edit</Button>
-            <Button variant="ghost" size="sm" variant="error" onClick={() => onDelete(slide.id)}><Trash2 size={16} /></Button>
+            <Button variant="error" size="sm" onClick={() => onDelete(slide.id)}><Trash2 size={16} /></Button>
           </div>
         </Card>
       ))}
@@ -1491,7 +1492,7 @@ function CategoriesGrid({ categories, onEdit, onDelete, loading }: { categories:
           <p className="text-tertiary text-sm mb-3">Order: {category.display_order} · {category.is_active ? 'Active' : 'Inactive'} · {category.show_on_homepage ? 'Homepage' : 'Hidden'}</p>
           <div className="flex gap-2">
             <Button variant="ghost" size="sm" className="flex-1" onClick={() => onEdit(category)}><Edit size={16} /> Edit</Button>
-            <Button variant="ghost" size="sm" variant="error" onClick={() => onDelete(category.id)}><Trash2 size={16} /></Button>
+            <Button variant="error" size="sm" onClick={() => onDelete(category.id)}><Trash2 size={16} /></Button>
           </div>
         </Card>
       ))}
@@ -1509,11 +1510,14 @@ function DealsTable({ deals, onEdit, onDelete, loading }: { deals: any[]; onEdit
     { key: 'original_price', header: 'Original', width: '120px', render: (d: any) => formatKsh(d.original_price) },
     { key: 'deal_price', header: 'Deal Price', width: '120px', render: (d: any) => <span className="font-bold text-accent">{formatKsh(d.deal_price)}</span> },
     { key: 'discount', header: 'Discount', width: '120px', render: (d: any) => d.discount_info || `${Math.round((1 - d.deal_price / d.original_price) * 100)}%` },
-    { key: 'status', header: 'Status', width: '120px', render: (d: any) => <Badge variant={d.is_active ? 'success' : 'neutral'>{d.is_active ? 'Active' : 'Inactive'}</Badge> },
+    { key: 'status', header: 'Status', width: '120px', render: (d: any) => {
+      const active = d.is_active;
+      return <Badge variant={active ? 'success' : 'neutral'}>{active ? 'Active' : 'Inactive'}</Badge>
+    } },
     { key: 'actions', header: 'Actions', width: '100px', render: (d: any) => (
       <div className="flex gap-2">
         <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onEdit(d); }}><Edit size={16} /></Button>
-        <Button variant="ghost" size="sm" variant="error" onClick={(e) => { e.stopPropagation(); onDelete(d.id); }}><Trash2 size={16} /></Button>
+        <Button variant="error" size="sm" onClick={(e) => { e.stopPropagation(); onDelete(d.id); }}><Trash2 size={16} /></Button>
       </div>
     )},
   ]
@@ -1542,7 +1546,10 @@ function OrdersTable({ orders, onStatusChange, loading }: { orders: Order[]; onS
         <option value="CANCELLED">Cancelled</option>
       </select>
     )},
-    { key: 'payment', header: 'Payment', width: '120px', render: (o: Order) => <Badge variant={o.payment_status === 'PAID' ? 'success' : 'warning'>{o.payment_status}</Badge> },
+    { key: 'payment', header: 'Payment', width: '120px', render: (o: Order) => {
+      const paid = o.payment_status === 'PAID';
+      return <Badge variant={paid ? 'success' : 'warning'}>{o.payment_status}</Badge>
+    } },
     { key: 'date', header: 'Date', width: '120px', render: (o: Order) => <span className="text-sm">{new Date(o.created_at).toLocaleDateString()}</span> },
     { key: 'actions', header: 'Actions', width: '80px', render: (o: Order) => (
       <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); navigate(`/tracking/${o.tracking_number}`); }}><Eye size={16} /></Button>
@@ -1559,7 +1566,10 @@ function LoyaltyTable({ customers, onAdjust, loading }: { customers: LoyaltyAcco
     { key: 'available_points', header: 'Available Points', width: '160px', render: (c: LoyaltyAccount) => <span className="font-bold text-accent">{c.available_points.toLocaleString()}</span> },
     { key: 'total_earned', header: 'Total Earned', width: '140px', render: (c: LoyaltyAccount) => c.total_earned.toLocaleString() },
     { key: 'total_redeemed', header: 'Total Redeemed', width: '140px', render: (c: LoyaltyAccount) => c.total_redeemed.toLocaleString() },
-    { key: 'status', header: 'Status', width: '120px', render: (c: LoyaltyAccount) => <Badge variant={c.is_active ? 'success' : 'neutral'>{c.is_active ? 'Active' : 'Inactive'}</Badge> },
+    { key: 'status', header: 'Status', width: '120px', render: (c: LoyaltyAccount) => {
+      const active = c.is_active;
+      return <Badge variant={active ? 'success' : 'neutral'}>{active ? 'Active' : 'Inactive'}</Badge>
+    } },
     { key: 'actions', header: 'Actions', width: '120px', render: (c: LoyaltyAccount) => (
       <Button variant="ghost" size="sm" onClick={() => onAdjust(c)}><Gift size={16} /> Adjust</Button>
     )},
