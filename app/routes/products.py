@@ -203,11 +203,17 @@ def manage_product(product_id):
 
     product = Product.query.get_or_404(product_id)
     if request.method == 'DELETE':
-        product.is_available = False
-        product.status = 'Deleted'
-        product.updated_at = datetime.utcnow()
-        db.session.commit()
-        return jsonify({'deleted': True, 'id': product_id})
+        result, status = bulk_delete_products(
+            [product_id],
+            'DELETE PRODUCTS PERMANENTLY',
+        )
+        if status != 200:
+            return jsonify(result), status
+        return jsonify({
+            'deleted': True,
+            'id': product_id,
+            'media_cleanup': result.get('media_cleanup', {}),
+        })
 
     payload = request.get_json(silent=True) or {}
     product.name = payload.get('name', product.name)

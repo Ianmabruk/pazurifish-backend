@@ -564,8 +564,8 @@ def process_media_cleanup_jobs(job_ids=None, limit=20):
 
 
 def bulk_delete_products(product_ids, confirmation):
-    if not confirmation:
-        return {'error': 'Please confirm the deletion to continue.'}, 400
+    if confirmation != PRODUCT_DELETE_CONFIRMATION_PHRASE:
+        return {'error': f'Please confirm deletion with "{PRODUCT_DELETE_CONFIRMATION_PHRASE}".'}, 400
     if (
         not isinstance(product_ids, list)
         or not product_ids
@@ -573,13 +573,23 @@ def bulk_delete_products(product_ids, confirmation):
         or any(type(product_id) is not int or product_id <= 0 for product_id in product_ids)
         or len(set(product_ids)) != len(product_ids)
     ):
-        return {'error': 'product_ids must be a non-empty list of unique positive integers (maximum 1000).'}, 400
+        return {'error': 'product_ids must be a non-empty list of positive integers (maximum 1000).'}, 400
 
-    products = Product.query.filter(Product.id.in_(product_ids)).order_by(Product.id).with_for_update().all()
-    if len(products) != len(product_ids):
-        return {'error': 'One or more selected products do not exist.'}, 404
+    unique_ids = list(dict.fromkeys(product_ids))
+    products = Product.query.filter(Product.id.in_(unique_ids)).order_by(Product.id).with_for_update().all()
+    found_ids = {product.id for product in products}
+    selected_ids = found_ids
+    skipped_ids = [product_id for product_id in unique_ids if product_id not in found_ids]
+    if not products:
+        return {
+            'deleted_count': 0,
+            'deleted_ids': [],
+            'skipped_ids': skipped_ids,
+            'failed': [{'id': product_id, 'reason': 'Product does not exist.'} for product_id in skipped_ids],
+            'media_cleanup': {'queued': 0, 'completed': 0, 'pending': 0},
+        }, 200
 
-    selected_ids = set(product_ids)
+    deletable_ids = [product.id for product in products]
     deal_updates = []
     for deal in Deal.query.order_by(Deal.id).all():
         try:
@@ -625,12 +635,12 @@ def bulk_delete_products(product_ids, confirmation):
         variation_ids = [
             variation_id
             for (variation_id,) in db.session.query(ProductVariation.id).filter(
-                ProductVariation.product_id.in_(product_ids)
+                ProductVariation.product_id.in_(deletable_ids)
             ).all()
         ]
         db.session.execute(
             update(OrderItem)
-            .where(OrderItem.product_id.in_(product_ids))
+            .where(OrderItem.product_id.in_(deletable_ids))
             .values(product_id=None)
         )
         if variation_ids:
@@ -641,12 +651,12 @@ def bulk_delete_products(product_ids, confirmation):
             )
         db.session.execute(
             update(SaleItem)
-            .where(SaleItem.product_id.in_(product_ids))
+            .where(SaleItem.product_id.in_(deletable_ids))
             .values(product_id=None)
         )
         db.session.execute(
             update(Offer)
-            .where(Offer.product_id.in_(product_ids))
+            .where(Offer.product_id.in_(deletable_ids))
             .values(product_id=None)
         )
         for deal, product_ids_json in deal_updates:
@@ -654,15 +664,15 @@ def bulk_delete_products(product_ids, confirmation):
         for article, product_ids_json in article_updates:
             article.related_product_ids = product_ids_json
         db.session.execute(
-            delete(StockMovement).where(StockMovement.product_id.in_(product_ids))
+            delete(StockMovement).where(StockMovement.product_id.in_(deletable_ids))
         )
         if variation_ids:
             db.session.execute(
                 delete(ProductVariation).where(ProductVariation.id.in_(variation_ids))
             )
-        deleted = db.session.execute(delete(Product).where(Product.id.in_(product_ids)))
+        deleted = db.session.execute(delete(Product).where(Product.id.in_(deletable_ids)))
         deleted_count = int(deleted.rowcount or 0)
-        if deleted_count != len(product_ids):
+        if deleted_count != len(deletable_ids):
             raise RuntimeError('The selected product set changed during deletion.')
         db.session.commit()
     except Exception:
@@ -673,7 +683,9 @@ def bulk_delete_products(product_ids, confirmation):
     media_result = process_media_cleanup_jobs(media_job_ids) if media_job_ids else {'completed': 0, 'pending': 0}
     return {
         'deleted_count': deleted_count,
-        'deleted_ids': product_ids,
+        'deleted_ids': deletable_ids,
+        'skipped_ids': skipped_ids,
+        'failed': [],
         'media_cleanup': {
             'queued': len(media_job_ids),
             'completed': media_result['completed'],
