@@ -1,4 +1,5 @@
 import os
+from dotenv import load_dotenv
 import json
 from datetime import datetime, timedelta
 
@@ -413,6 +414,7 @@ def ensure_schema_compatibility():
 
 
 def create_app():
+    load_dotenv()
     app = Flask(__name__)
     app.config.from_object(Config)
     if os.getenv('PYTEST_CURRENT_TEST'):
