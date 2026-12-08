@@ -5,6 +5,8 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
 from werkzeug.security import generate_password_hash
@@ -339,6 +341,49 @@ def create_app():
         supports_credentials=False,
         max_age=86400,
     )
+
+    # Rate limiting
+    limiter = Limiter(
+        get_remote_address,
+        app=app,
+        default_limits=["200 per day", "50 per hour"],
+        storage_uri="memory://",
+    )
+    
+    # Apply stricter limits to auth endpoints
+    limiter.limit("5 per minute")(auth_bp)
+    limiter.limit("10 per minute")(products_bp)
+    limiter.limit("10 per minute")(categories_bp)
+    limiter.limit("10 per minute")(content_bp)
+
+    # Security headers
+    @app.after_request
+    def add_security_headers(response):
+        # Prevent clickjacking
+        response.headers['X-Frame-Options'] = 'DENY'
+        # Prevent MIME type sniffing
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        # Enable XSS protection
+        response.headers['X-XSS-Protection'] = '1; mode=block'
+        # Referrer policy
+        response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+        # Content Security Policy (adjust as needed for your frontend)
+        csp = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https:; "
+            "font-src 'self' data:; "
+            "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'"
+        )
+        response.headers['Content-Security-Policy'] = csp
+        # HSTS (only in production with HTTPS)
+        if not app.debug and os.getenv('FLASK_ENV') == 'production':
+            response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+        return response
 
     @app.before_request
     def log_api_request():
@@ -762,16 +807,78 @@ def create_app():
 
     @app.route('/api/health')
     def health():
+        """Liveness probe - basic application health"""
         try:
             with db.engine.connect() as connection:
                 connection.execute(text('SELECT 1'))
-            return jsonify({'status': 'ok', 'primary': 'healthy'})
-        except Exception:
-            return jsonify({'status': 'degraded', 'primary': 'offline'}), 503
+            return jsonify({
+                'status': 'ok',
+                'primary': 'healthy',
+                'timestamp': datetime.utcnow().isoformat(),
+                'version': os.getenv('APP_VERSION', 'unknown')
+            })
+        except Exception as e:
+            app.logger.error(f'Health check failed: {e}')
+            return jsonify({'status': 'degraded', 'primary': 'offline', 'error': str(e)}), 503
+
+    @app.route('/api/health/ready')
+    def health_ready():
+        """Readiness probe - checks if application can serve traffic"""
+        checks = {
+            'database': False,
+            'tables': False,
+            'admin_user': False,
+        }
+        errors = []
+        
+        # Check database connection with retry
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                with db.engine.connect() as connection:
+                    connection.execute(text('SELECT 1'))
+                checks['database'] = True
+                break
+            except Exception as e:
+                if attempt == max_retries - 1:
+                    errors.append(f'Database: {str(e)}')
+                else:
+                    import time
+                    time.sleep(0.5 * (attempt + 1))
+        
+        if checks['database']:
+            try:
+                inspector = inspect(db.engine)
+                required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders'}
+                tables = set(inspector.get_table_names())
+                missing = sorted(required_tables - tables)
+                if not missing:
+                    checks['tables'] = True
+                else:
+                    errors.append(f'Missing tables: {missing}')
+                
+                # Check at least one admin user exists
+                admin_count = AdminUser.query.count()
+                if admin_count > 0:
+                    checks['admin_user'] = True
+                else:
+                    errors.append('No admin users configured')
+            except Exception as e:
+                errors.append(f'Table check: {str(e)}')
+        
+        all_healthy = all(checks.values())
+        status_code = 200 if all_healthy else 503
+        
+        return jsonify({
+            'status': 'ok' if all_healthy else 'not_ready',
+            'checks': checks,
+            'errors': errors,
+            'timestamp': datetime.utcnow().isoformat(),
+        }), status_code
 
     @app.route('/api/health/app')
     def health_app():
-        return jsonify({'status': 'ok', 'application': 'healthy'})
+        return jsonify({'status': 'ok', 'application': 'healthy', 'timestamp': datetime.utcnow().isoformat()})
 
     @app.route('/api/health/db')
     def health_db():
@@ -784,9 +891,27 @@ def create_app():
             missing = sorted(required_tables - tables)
             if missing:
                 return jsonify({'status': 'degraded', 'database': 'connected', 'missing_tables': missing}), 503
-            return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present'})
-        except Exception:
-            return jsonify({'status': 'degraded', 'database': 'offline'}), 503
+            return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present', 'timestamp': datetime.utcnow().isoformat()})
+        except Exception as e:
+            app.logger.error(f'Database health check failed: {e}')
+            return jsonify({'status': 'degraded', 'database': 'offline', 'error': str(e)}), 503
+
+    # Global error handlers
+    @app.errorhandler(404)
+    def not_found_error(error):
+        return jsonify({'error': 'Resource not found'}), 404
+
+    @app.errorhandler(500)
+    def internal_error(error):
+        db.session.rollback()
+        app.logger.error(f'Internal server error: {error}')
+        return jsonify({'error': 'Internal server error'}), 500
+
+    @app.errorhandler(Exception)
+    def handle_exception(error):
+        db.session.rollback()
+        app.logger.exception(f'Unhandled exception: {error}')
+        return jsonify({'error': 'An unexpected error occurred'}), 500
 
     return app
 

@@ -19,6 +19,7 @@ from app.models import (
     Sale,
     SaleItem,
     StockMovement,
+    WhatsAppMessage,
 )
 from app.routes.auth import get_authenticated_admin
 
@@ -265,3 +266,92 @@ def payment_report():
     mpesa = sum(float(sale.total) for sale in Sale.query.filter_by(payment_method='M-Pesa').all())
     card = sum(float(sale.total) for sale in Sale.query.filter_by(payment_method='Card').all())
     return jsonify({'report': {'cash': cash, 'mpesa': mpesa, 'card': card, 'other': 0}})
+
+
+@admin_bp.post('/overview/clear-test-orders')
+def admin_clear_test_orders():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    confirmation = payload.get('confirmation')
+    if confirmation != 'CLEAR TEST ORDERS':
+        return jsonify({'error': 'Please confirm with "CLEAR TEST ORDERS".'}), 400
+    
+    # Delete orders that are clearly test orders (e.g., specific order numbers or status)
+    # For safety, only delete orders with status PENDING_CONFIRMATION or CANCELLED that have test-like patterns
+    test_orders = Order.query.filter(
+        Order.order_status.in_(['PENDING_CONFIRMATION', 'CANCELLED']),
+        Order.order_number.like('TEST-%')
+    ).all()
+    
+    deleted_count = 0
+    for order in test_orders:
+        OrderItem.query.filter_by(order_id=order.id).delete()
+        OrderStatusUpdate.query.filter_by(order_id=order.id).delete()
+        WhatsAppMessage.query.filter_by(order_id=order.id).delete()
+        db.session.delete(order)
+        deleted_count += 1
+    
+    db.session.commit()
+    return jsonify({'deleted_count': deleted_count, 'message': f'Cleared {deleted_count} test orders.'}), 200
+
+
+@admin_bp.post('/overview/clear-test-activity')
+def admin_clear_test_activity():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    confirmation = payload.get('confirmation')
+    if confirmation != 'CLEAR TEST ACTIVITY':
+        return jsonify({'error': 'Please confirm with "CLEAR TEST ACTIVITY".'}), 400
+    
+    # Clear WhatsApp messages that are not linked to real orders
+    deleted_whatsapp = WhatsAppMessage.query.filter(WhatsAppMessage.order_id.is_(None)).delete()
+    
+    # Clear stock movements that are manual adjustments (likely test data)
+    deleted_movements = StockMovement.query.filter(StockMovement.reference_type == 'manual').delete()
+    
+    db.session.commit()
+    return jsonify({
+        'deleted_whatsapp': deleted_whatsapp,
+        'deleted_movements': deleted_movements,
+        'message': f'Cleared {deleted_whatsapp} unlinked WhatsApp messages and {deleted_movements} manual stock movements.'
+    }), 200
+
+
+@admin_bp.post('/overview/reset-test-stats')
+def admin_reset_test_stats():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    confirmation = payload.get('confirmation')
+    if confirmation != 'RESET TEST STATS':
+        return jsonify({'error': 'Please confirm with "RESET TEST STATS".'}), 400
+    
+    # Reset product stock to default for products that look like test data
+    # This is a conservative operation - only reset stock for products with specific test patterns
+    test_products = Product.query.filter(
+        Product.name.like('%Test%')
+    ).all()
+    
+    reset_count = 0
+    for product in test_products:
+        product.stock_quantity = 0
+        reset_count += 1
+    
+    # Also reset variation stock for test products
+    test_variation_count = 0
+    for product in test_products:
+        for variation in product.variations:
+            variation.stock_quantity = 0
+            test_variation_count += 1
+    
+    db.session.commit()
+    return jsonify({
+        'reset_products': reset_count,
+        'reset_variations': test_variation_count,
+        'message': f'Reset stock for {reset_count} test products and {test_variation_count} variations.'
+    }), 200

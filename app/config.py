@@ -23,6 +23,15 @@ class Config:
         _db_url = urlunparse(parsed._replace(query=new_query))
     SQLALCHEMY_DATABASE_URI = _db_url
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # Connection pool settings for PostgreSQL (not used with SQLite)
+    if _db_url.startswith('postgresql'):
+        SQLALCHEMY_ENGINE_OPTIONS = {
+            'pool_pre_ping': True,
+            'pool_recycle': 300,
+            'pool_size': 5,
+            'max_overflow': 10,
+            'pool_timeout': 30,
+        }
     SECRET_KEY = os.getenv('SECRET_KEY', 'development-secret-key')
     JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY', 'development-jwt-secret')
     CDN_BASE_URL = os.getenv('CDN_BASE_URL', '')

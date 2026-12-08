@@ -284,6 +284,29 @@ def admin_bulk_delete_products():
     return jsonify(result), status
 
 
+@products_bp.post('/admin/products/clear-all')
+def admin_clear_all_products():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    confirmation = payload.get('confirmation')
+    if confirmation != 'CLEAR ALL PRODUCTS':
+        return jsonify({'error': 'Please confirm with "CLEAR ALL PRODUCTS".'}), 400
+    
+    # Get all product IDs
+    product_ids = [p.id for p in Product.query.with_entities(Product.id).all()]
+    if not product_ids:
+        return jsonify({'deleted_count': 0, 'deleted_ids': [], 'message': 'No products to delete.'}), 200
+    
+    result, status = bulk_delete_products(product_ids, 'DELETE PRODUCTS PERMANENTLY')
+    if status != 200:
+        return jsonify(result), status
+    
+    result['message'] = f'All {result["deleted_count"]} products permanently deleted.'
+    return jsonify(result), 200
+
+
 @products_bp.post('/admin/products/media-cleanup/retry')
 def retry_product_media_cleanup():
     if get_authenticated_admin() is None:

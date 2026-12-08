@@ -80,8 +80,33 @@ def manage_category(category_id):
 
     category = Category.query.get_or_404(category_id)
     if request.method == 'DELETE':
-        category.is_active = False
-        category.show_on_homepage = False
+        payload = request.get_json(silent=True) or {}
+        confirmation = payload.get('confirmation')
+        reassign_to_id = payload.get('reassign_to')
+        
+        # Check if category has products
+        product_count = Product.query.filter_by(category_id=category_id).count()
+        if product_count > 0:
+            if not reassign_to_id:
+                return jsonify({
+                    'error': f'Category has {product_count} product(s). Provide reassign_to category ID to reassign products before deletion.',
+                    'product_count': product_count,
+                    'requires_reassignment': True
+                }), 409
+            
+            # Verify reassignment target exists
+            target_category = Category.query.get(reassign_to_id)
+            if not target_category:
+                return jsonify({'error': 'Reassignment target category not found.'}), 404
+            
+            # Reassign products
+            Product.query.filter_by(category_id=category_id).update(
+                {Product.category_id: reassign_to_id, Product.category: target_category.name},
+                synchronize_session=False,
+            )
+        
+        # Hard delete the category
+        db.session.delete(category)
         db.session.commit()
         return jsonify({'deleted': True, 'id': category_id})
 
@@ -112,3 +137,35 @@ def manage_category(category_id):
         category.show_on_homepage = bool(payload['show_on_homepage'])
     db.session.commit()
     return jsonify({'category': category.to_dict()})
+
+
+@categories_bp.post('/admin/categories/clear-all')
+def admin_clear_all_categories():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    confirmation = payload.get('confirmation')
+    if confirmation != 'CLEAR ALL CATEGORIES':
+        return jsonify({'error': 'Please confirm with "CLEAR ALL CATEGORIES".'}), 400
+    
+    category_ids = [c.id for c in Category.query.with_entities(Category.id).all()]
+    if not category_ids:
+        return jsonify({'deleted_count': 0, 'deleted_ids': [], 'message': 'No categories to delete.'}), 200
+    
+    # Check for products in categories
+    products_with_categories = Product.query.filter(Product.category_id.in_(category_ids)).count()
+    if products_with_categories > 0:
+        return jsonify({
+            'error': f'Cannot delete categories: {products_with_categories} product(s) are assigned to these categories. Reassign or delete products first.',
+            'products_affected': products_with_categories
+        }), 409
+    
+    Category.query.filter(Category.id.in_(category_ids)).delete(synchronize_session=False)
+    db.session.commit()
+    
+    return jsonify({
+        'deleted_count': len(category_ids),
+        'deleted_ids': category_ids,
+        'message': f'All {len(category_ids)} categories permanently deleted.'
+    }), 200

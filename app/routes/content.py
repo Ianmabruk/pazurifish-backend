@@ -171,6 +171,30 @@ def admin_hero():
     return jsonify({'slide': slide.to_dict()})
 
 
+@content_bp.post('/admin/content/hero/clear-all')
+def admin_clear_all_hero():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    confirmation = payload.get('confirmation')
+    if confirmation != 'CLEAR ALL HERO CONTENT':
+        return jsonify({'error': 'Please confirm with "CLEAR ALL HERO CONTENT".'}), 400
+    
+    slide_ids = [s.id for s in HeroContent.query.with_entities(HeroContent.id).all()]
+    if not slide_ids:
+        return jsonify({'deleted_count': 0, 'deleted_ids': [], 'message': 'No hero content to delete.'}), 200
+    
+    HeroContent.query.filter(HeroContent.id.in_(slide_ids)).delete(synchronize_session=False)
+    db.session.commit()
+    
+    return jsonify({
+        'deleted_count': len(slide_ids),
+        'deleted_ids': slide_ids,
+        'message': f'All {len(slide_ids)} hero content slides permanently deleted.'
+    }), 200
+
+
 @content_bp.post('/admin/uploads/hero')
 def upload_hero_image():
     admin = get_authenticated_admin()
