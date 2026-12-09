@@ -110,7 +110,7 @@ def admin_hero():
             description=payload.get('description', ''),
             cta_label=payload.get('cta_label', ''),
             cta_url=payload.get('cta_url', ''),
-            image_url=payload.get('image_url') or payload.get('url') or 'https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=1200&q=80',
+            image_url=payload.get('image_url') or payload.get('url') or '',
             sort_order=int(payload.get('sort_order', 0) or 0),
             is_published=bool(payload.get('is_published', True)),
         )

@@ -15,7 +15,7 @@ from werkzeug.security import generate_password_hash
 from app.config import Config
 from app.extensions import db
 from app.models import (
-    AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, HeroContent, Offer,
+    AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation
 )
@@ -25,6 +25,7 @@ from app.routes.admin import admin_bp
 from app.routes.auth import auth_bp
 from app.routes.content import content_bp
 from app.routes.deals import deals_bp
+from app.routes.delivery import delivery_bp
 from app.routes.offers import offers_bp
 from app.routes.orders import orders_bp
 from app.routes.products import products_bp
@@ -219,9 +220,26 @@ def ensure_schema_compatibility():
         if 'idempotency_key' not in order_columns:
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE orders ADD COLUMN idempotency_key VARCHAR(100)'))
+        for column_name, ddl in {
+            'delivery_zone': 'ALTER TABLE orders ADD COLUMN delivery_zone VARCHAR(200)',
+            'destination_name': 'ALTER TABLE orders ADD COLUMN destination_name VARCHAR(200)',
+            'destination_type': 'ALTER TABLE orders ADD COLUMN destination_type VARCHAR(60)',
+            'destination_address': 'ALTER TABLE orders ADD COLUMN destination_address VARCHAR(500)',
+            'additional_location_details': 'ALTER TABLE orders ADD COLUMN additional_location_details TEXT DEFAULT ""',
+            'dispatch_hub': 'ALTER TABLE orders ADD COLUMN dispatch_hub VARCHAR(500)',
+        }.items():
+            if column_name not in order_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
         for order in Order.query.filter(Order.tracking_number.is_(None)).all():
             order.tracking_number = f"PAZ-{order.created_at.strftime('%Y%m%d') if order.created_at else datetime.utcnow().strftime('%Y%m%d')}-{order.id:06d}"
         db.session.commit()
+
+    if 'delivery_destinations' in tables:
+        dest_columns = {column['name'] for column in inspector.get_columns('delivery_destinations')}
+        if 'corridor' not in dest_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE delivery_destinations ADD COLUMN corridor VARCHAR(80) DEFAULT ""'))
 
     # Create indexes for performance (SQLite compatible)
     if 'products' in tables:
@@ -253,6 +271,123 @@ def ensure_schema_compatibility():
     # loyalty_settings, loyalty_consent, deals, mpesa_transactions, mpesa_config, admin_tokens)
     # are created by db.create_all() using SQLAlchemy models, which handles dialect differences.
     # Only ALTER TABLE statements for existing tables are handled here.
+    # Only ALTER TABLE statements for existing tables are handled here.
+
+
+def seed_delivery_locations(db):
+    """Seed the initial Langata (Zone 1) and Kilimani/Ngong/CBD (Zone 2) delivery locations idempotently.
+
+    Safe to run on every deployment: existing zones and destinations are reconciled
+    (fees/dispatch hub/addresses updated) rather than duplicated.
+    """
+    # --- Zone 1: Langata (KSh 100) ---
+    zone1 = DeliveryZone.query.filter_by(name='Langata – Maboko Road and surrounding areas').first()
+    if zone1 is None:
+        zone1 = DeliveryZone(
+            name='Langata – Maboko Road and surrounding areas',
+            fee_kes=100.0,
+            dispatch_hub='Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)',
+            is_active=True,
+        )
+        db.session.add(zone1)
+        db.session.flush()
+    else:
+        zone1.fee_kes = 100.0
+        zone1.dispatch_hub = 'Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)'
+        zone1.is_active = True
+
+    zone1_destinations = [
+        ('Langata Apartments', 'apartment', 'Langata', 'MQFM+564, Maboko Rd, Nairobi'),
+        ('Makao Apartments - Langata', 'apartment', 'Langata', 'MQGM+G67, Maboko Rd, Nairobi'),
+        ('LANGATA HEIGHTS BUSINESS AND RESIDENCE', 'mixed_residence', 'Langata', 'Maboko Rd, Nairobi'),
+        ('Langata Gardens Apartments', 'apartment', 'Langata', 'MQGG+X6P, Nairobi'),
+        ('Langata Paradise Apartments', 'apartment', 'Langata', 'Langata Rd, Nairobi'),
+        ('Freedom Heights Residences', 'apartment', 'Langata', 'Langata Rd, Nairobi'),
+        ('Jamhuri Heights Langata', 'apartment', 'Langata', 'MQHX+8MP, Off Langata Rd, Nairobi'),
+        ('NGEI 2 ESTATE LANGATA', 'estate', 'Langata', 'Ngei-2 Estate, Nairobi'),
+        ('Ngei 2 Estate', 'estate', 'Langata', '165 Malibet Rd, Nairobi'),
+        ('Royal Park Estate', 'estate', 'Langata', 'Police Dog Unit Rd, Nairobi'),
+        ('Freedom Heights Mall', 'commercial_landmark', 'Langata', 'Langata Rd, Nairobi'),
+        ('Pazuri Fish – Soleri Apartments, Maboko Road', 'landmark', 'Langata', 'Soleri Apartments, Maboko Road, Nairobi'),
+        ('Uhuru Gardens – Langata Road', 'landmark', 'Langata', 'Uhuru Gardens, Langata Road, Nairobi'),
+        ('Carnivore Grounds – Langata Road', 'landmark', 'Langata', 'Carnivore Grounds, Langata Road, Nairobi'),
+        ('Nairobi National Park – Langata entrance area', 'landmark', 'Langata', 'Nairobi National Park, Langata entrance area, Nairobi'),
+        ('Galleria Mall – Langata Road', 'landmark', 'Langata', 'Galleria Mall, Langata Road, Nairobi'),
+        ('The Waterfront Mall – Karen', 'landmark', 'Karen', 'The Waterfront Mall, Karen, Nairobi'),
+        ('Bomas of Kenya – Langata Road', 'landmark', 'Langata', 'Bomas of Kenya, Langata Road, Nairobi'),
+    ]
+    _upsert_destinations(db, zone1.id, zone1_destinations)
+
+    # --- Zone 2: Kilimani, Ngong Road, CBD & Ngara (KSh 200) ---
+    zone2 = DeliveryZone.query.filter_by(name='Kilimani, Ngong Road & Town Corridor').first()
+    if zone2 is None:
+        zone2 = DeliveryZone(
+            name='Kilimani, Ngong Road & Town Corridor',
+            fee_kes=200.0,
+            dispatch_hub='Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)',
+            is_active=True,
+        )
+        db.session.add(zone2)
+        db.session.flush()
+    else:
+        zone2.fee_kes = 200.0
+        zone2.dispatch_hub = 'Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)'
+        zone2.is_active = True
+
+    zone2_destinations = [
+        # KILIMANI
+        ('Capital Rise Apartments - Kilimani', 'apartment', 'Kilimani', 'Menelik Rd, Nairobi'),
+        ('Capital Garden Apartments Kilimani', 'apartment', 'Kilimani', 'George Padmore Road, Nairobi'),
+        ('Heartland Apartments Kilimani', 'apartment', 'Kilimani', 'Nairobi'),
+        ('Skyhorse Apartments', 'apartment', 'Kilimani', 'Wood Ave & Kindaruma Rd, Nairobi'),
+        ('Kilimani Furnished Apartments', 'apartment', 'Kilimani', 'Argwings Kodhek Rd, Nairobi'),
+        ('Estate 24', 'estate', 'Kilimani', 'Kirichwa Rd, Nairobi'),
+        ('Smart Homes Airbnbs Kilimani, Nairobi', 'apartment', 'Kilimani', 'Wood Ave, Nairobi'),
+        ('Stunning Homes Apartment', 'apartment', 'Kilimani', '5 Turbo Rd, Nairobi'),
+        # NGONG ROAD
+        ('Ngong Road Apartments', 'apartment', 'Ngong Road', 'PQ2X+7Q8, Ngong Rd, Nairobi'),
+        ('Serengeti Homes', 'apartment', 'Ngong Road', 'Ngong Rd, Nairobi'),
+        ('Jamhuri Estate Phase 1/2', 'estate', 'Ngong Road', 'Ngong Road, Nairobi'),
+        ('Enkang - Ngong Road', 'apartment', 'Ngong Road', 'Ngong Rd, Nairobi'),
+        ('Casamia Apartments (ngong road)', 'apartment', 'Ngong Road', 'PQ2V+5R9, Ngong Rd, Nairobi'),
+        ('Amani estate Ngong road', 'estate', 'Ngong Road', 'MQX2+5RX, Ngong Rd, Nairobi'),
+        # NAIROBI CBD AND TOWN APPROACH
+        ('Nairobi Homes and Apartments', 'apartment', 'CBD', 'Kaunda St, Nairobi'),
+        ('Seefar Apartments - Highrise', 'apartment', 'CBD Approach', 'MRM4+4FH, Nairobi'),
+        ('West Suites Sherry Homes', 'apartment', 'CBD Approach', 'Kisauni Rd, Nairobi'),
+        ('Residential apartment Ngara', 'apartment', 'Ngara', 'Ngara, Nairobi'),
+    ]
+    _upsert_destinations(db, zone2.id, zone2_destinations)
+
+    db.session.commit()
+
+
+def _upsert_destinations(db, zone_id, destinations):
+    """Insert destinations missing from a zone; update existing ones in place.
+
+    Reconciles by destination name within the zone so repeated deployments never
+    create duplicate records.
+    """
+    existing = {
+        dest.name: dest
+        for dest in DeliveryDestination.query.filter_by(zone_id=zone_id).all()
+    }
+    for name, dtype, corridor, address in destinations:
+        dest = existing.get(name)
+        if dest is None:
+            db.session.add(DeliveryDestination(
+                zone_id=zone_id,
+                name=name,
+                type=dtype,
+                corridor=corridor,
+                address=address,
+                is_active=True,
+            ))
+        else:
+            dest.type = dtype
+            dest.corridor = corridor
+            dest.address = address
+            dest.is_active = True
 
 
 def migrate_fish_kraft_category_name():
@@ -631,29 +766,6 @@ def create_app():
                 category_stock += 1
 
 
-        demo_hero_slides = [
-            ('Demo hero: Fresh seafood', '/images/hero-seafood.png'),
-            ('Demo hero: Fresh fish', '/images/products/fresh-fish.jpg'),
-            ('Demo hero: Nile perch', '/images/products/nile-perch.jpg'),
-            ('Demo hero: Fish cuts', '/images/products/fish-cuts.jpg'),
-            ('Demo hero: Family combo', '/images/products/family-combo.jpg'),
-            ('Demo hero: Fish and chips', '/images/products/fish-and-chips.jpg'),
-        ]
-        existing_hero_slides = HeroContent.query.all()
-        existing_hero_titles = {slide.title for slide in existing_hero_slides}
-        next_hero_order = max((slide.sort_order or 0 for slide in existing_hero_slides), default=-1) + 1
-        if seed_initial_catalog_content:
-            for image_index, (title, image_url) in enumerate(demo_hero_slides):
-                if title in existing_hero_titles:
-                    continue
-                db.session.add(HeroContent(
-                    title=title,
-                    subtitle='FRESH FROM LAKE VICTORIA',
-                    image_url=image_url,
-                    sort_order=next_hero_order + image_index,
-                    is_published=True,
-                ))
-
         if seed_initial_catalog_content and Offer.query.count() == 0:
             first_product = Product.query.first()
             db.session.add_all([
@@ -746,6 +858,8 @@ def create_app():
         migrate_fish_kraft_category_name()
         db.session.commit()
 
+        seed_delivery_locations(db)
+
     # Bootstrap initial admin user from environment variables
     def get_allowed_admin_emails_local():
         configured = os.getenv('ADMIN_ALLOWED_EMAILS', '')
@@ -817,6 +931,7 @@ def create_app():
     app.register_blueprint(whatsapp_bp)
     app.register_blueprint(categories_bp)
     app.register_blueprint(deals_bp)
+    app.register_blueprint(delivery_bp)
     app.register_blueprint(settings_bp)
     app.register_blueprint(blog_bp)
     app.register_blueprint(customer_auth_bp)

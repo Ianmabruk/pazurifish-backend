@@ -172,11 +172,15 @@ class HeroContent(db.Model):
     description = db.Column(db.String(500), default='')
     cta_label = db.Column(db.String(80), default='')
     cta_url = db.Column(db.String(500), default='')
-    image_url = db.Column(db.String(500), default='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=1200&q=80')
+    image_url = db.Column(db.String(500), default='')
     sort_order = db.Column(db.Integer, default=0)
     is_published = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        db.Index('ix_hero_content_published_sort', 'is_published', 'sort_order'),
+    )
 
     def to_dict(self):
         return {
@@ -304,6 +308,12 @@ class Order(db.Model):
     customer_phone = db.Column(db.String(80), index=True)
     delivery_area = db.Column(db.String(100), default='Nairobi')
     delivery_address = db.Column(db.String(200))
+    delivery_zone = db.Column(db.String(200))
+    destination_name = db.Column(db.String(200))
+    destination_type = db.Column(db.String(60))
+    destination_address = db.Column(db.String(500))
+    additional_location_details = db.Column(db.Text, default='')
+    dispatch_hub = db.Column(db.String(500))
     source = db.Column(db.String(40), default='ONLINE')
     subtotal = db.Column(db.Float, default=0.0)
     discount = db.Column(db.Float, default=0.0)
@@ -331,6 +341,12 @@ class Order(db.Model):
             'customer_phone': self.customer_phone,
             'delivery_area': self.delivery_area,
             'delivery_address': self.delivery_address,
+            'delivery_zone': self.delivery_zone,
+            'destination_name': self.destination_name,
+            'destination_type': self.destination_type,
+            'destination_address': self.destination_address,
+            'additional_location_details': self.additional_location_details or '',
+            'dispatch_hub': self.dispatch_hub,
             'source': self.source,
             'subtotal': float(self.subtotal),
             'discount': float(self.discount),
@@ -389,6 +405,62 @@ class OrderStatusUpdate(db.Model):
             'status': self.status,
             'note': self.note or '',
             'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class DeliveryZone(db.Model):
+    __tablename__ = 'delivery_zones'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(200), nullable=False, index=True)
+    fee_kes = db.Column(db.Float, default=0.0, nullable=False)
+    dispatch_hub = db.Column(db.String(500), default='')
+    is_active = db.Column(db.Boolean, default=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    destinations = db.relationship('DeliveryDestination', backref='zone', lazy=True, cascade='all, delete-orphan')
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'name': self.name,
+            'fee_kes': float(self.fee_kes),
+            'dispatch_hub': self.dispatch_hub,
+            'is_active': bool(self.is_active),
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class DeliveryDestination(db.Model):
+    __tablename__ = 'delivery_destinations'
+
+    id = db.Column(db.Integer, primary_key=True)
+    zone_id = db.Column(db.Integer, db.ForeignKey('delivery_zones.id'), nullable=False, index=True)
+    name = db.Column(db.String(200), nullable=False, index=True)
+    type = db.Column(db.String(60), nullable=False, default='apartment')
+    corridor = db.Column(db.String(80), default='')
+    address = db.Column(db.String(500), default='')
+    latitude = db.Column(db.Float, nullable=True)
+    longitude = db.Column(db.Float, nullable=True)
+    is_active = db.Column(db.Boolean, default=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'zone_id': self.zone_id,
+            'name': self.name,
+            'type': self.type,
+            'corridor': self.corridor,
+            'address': self.address,
+            'latitude': self.latitude,
+            'longitude': self.longitude,
+            'is_active': bool(self.is_active),
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }
 
 

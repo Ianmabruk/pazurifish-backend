@@ -6,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
 from app.category_names import FISH_KRAFT_KITCHEN, canonical_category_name
@@ -130,7 +131,7 @@ def make_product(payload: dict) -> Product:
 def get_products():
     page = max(request.args.get('page', 1, type=int), 1)
     per_page = min(max(request.args.get('per_page', 100, type=int), 1), 100)
-    query = Product.query.filter_by(is_available=True)
+    query = Product.query.filter_by(is_available=True).options(joinedload(Product.variations))
     category = request.args.get('category', '').strip()
     search = request.args.get('search', '').strip()
     if category:
@@ -244,7 +245,7 @@ def admin_products():
     admin = get_authenticated_admin()
     if admin is None:
         return jsonify({'error': 'Unauthorized'}), 401
-    products = [product.to_dict() for product in Product.query.order_by(Product.name.asc()).all()]
+    products = [product.to_dict() for product in Product.query.options(joinedload(Product.variations)).order_by(Product.name.asc()).all()]
     return jsonify({'products': products})
 
 

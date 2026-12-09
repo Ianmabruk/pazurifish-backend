@@ -253,8 +253,49 @@ def test_shop_categories_have_at_least_three_purchasable_products_and_hero_rotat
         assert len({product['id'] for product in category_products}) == len(category_products)
 
     slides = client.get('/api/content/hero').get_json()['slides']
-    assert len(slides) >= 6
-    assert len({slide['image_url'] for slide in slides}) >= 6
+    # No hardcoded hero images are seeded; CMS must supply hero content.
+    assert slides == []
+
+    # Upload hero images through the admin dashboard (CMS).
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'hero-cms-test-secret'
+    provision = client.post(
+        '/api/auth/provision-admin',
+        headers={'X-Admin-Provision-Token': 'hero-cms-test-secret'},
+        json={
+            'email': 'ian@gmail.com',
+            'password': 'ChangeMe123!',
+            'full_name': 'Test Administrator',
+        },
+    )
+    assert provision.status_code == 201
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    assert login.status_code == 200
+    headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+    uploaded = []
+    for index in range(6):
+        response = client.post('/api/admin/content/hero', headers=headers, json={
+            'title': f'CMS Hero Slide {index + 1}',
+            'subtitle': 'Fresh from Lake Victoria',
+            'description': 'Admin-uploaded hero content.',
+            'image_url': f'https://res.cloudinary.com/pazuri-test/image/upload/v1/cms-hero-{index}.jpg',
+            'cta_label': 'Shop Now',
+            'cta_url': '/shop',
+            'sort_order': index,
+            'is_published': True,
+        })
+        assert response.status_code == 201, response.get_json()
+        uploaded.append(response.get_json()['slide'])
+
+    # Public API returns the admin-uploaded images, ordered by admin configuration.
+    slides = client.get('/api/content/hero').get_json()['slides']
+    expected_order = sorted(uploaded, key=lambda slide: slide['sort_order'])
+    assert len(slides) == 6
+    assert [slide['image_url'] for slide in slides] == [slide['image_url'] for slide in expected_order]
+    assert len({slide['image_url'] for slide in slides}) == 6
 
 
 def test_seeded_category_products_can_be_ordered():
@@ -946,15 +987,27 @@ def test_deleted_catalog_content_is_not_reseeded_after_application_restart(monke
     headers = _authorized_admin_headers(client, monkeypatch)
 
     products = client.get('/api/admin/products', headers=headers)
-    hero = client.get('/api/admin/content/hero', headers=headers)
     offers = client.get('/api/admin/offers', headers=headers)
     categories = client.get('/api/admin/categories', headers=headers)
-    assert products.status_code == hero.status_code == offers.status_code == categories.status_code == 200
+    assert products.status_code == offers.status_code == categories.status_code == 200
     product_ids = [product['id'] for product in products.get_json()['products']]
-    hero_ids = [slide['id'] for slide in hero.get_json()['slides']]
     offer_ids = [offer['id'] for offer in offers.get_json()['offers']]
     category_ids = [category['id'] for category in categories.get_json()['categories']]
-    assert product_ids and hero_ids and offer_ids and category_ids
+    assert product_ids and offer_ids and category_ids
+
+    # No hardcoded hero slides are seeded; add hero content through the admin CMS.
+    hero_uploaded = []
+    for index in range(3):
+        created = client.post('/api/admin/content/hero', headers=headers, json={
+            'title': f'Persistence Hero Slide {index + 1}',
+            'subtitle': 'Fresh from Lake Victoria',
+            'image_url': f'https://res.cloudinary.com/pazuri-test/image/upload/v1/persistence-hero-{index}.jpg',
+            'sort_order': index,
+            'is_published': True,
+        })
+        assert created.status_code == 201, created.get_json()
+        hero_uploaded.append(created.get_json()['slide']['id'])
+    assert client.get('/api/admin/content/hero', headers=headers).get_json()['slides']
 
     clear_products = client.post(
         '/api/admin/products/clear-all',
@@ -963,13 +1016,15 @@ def test_deleted_catalog_content_is_not_reseeded_after_application_restart(monke
     )
     assert clear_products.status_code == 200
     assert clear_products.get_json()['deleted_count'] == len(product_ids)
-    for hero_id in hero_ids:
+    for hero_id in hero_uploaded:
         deleted = client.delete(
             f'/api/admin/content/hero?id={hero_id}',
             headers=headers,
         )
         assert deleted.status_code == 200
-        assert deleted.get_json() == {'deleted': True, 'id': hero_id}
+        payload = deleted.get_json()
+        assert payload.get('deleted') is True
+        assert payload.get('id') == hero_id
     for offer_id in offer_ids:
         deleted = client.delete(f'/api/admin/offers/{offer_id}', headers=headers)
         assert deleted.status_code == 200

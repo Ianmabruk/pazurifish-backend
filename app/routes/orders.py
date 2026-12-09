@@ -1,9 +1,20 @@
 from datetime import datetime
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy.orm import joinedload
 
 from app.extensions import db
-from app.models import Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement
+from app.models import (
+    DeliveryDestination,
+    DeliveryZone,
+    Order,
+    OrderItem,
+    OrderStatusUpdate,
+    Product,
+    Sale,
+    SaleItem,
+    StockMovement,
+)
 from app.models import ProductVariation
 from app.routes.auth import get_authenticated_admin
 
@@ -83,19 +94,53 @@ def create_order():
             'variation': variation,
         })
 
+    discount = 0.0
+
+    # --- Delivery location and fee (calculated server-side, never trusted from client) ---
+    destination_id = payload.get('destination_id')
+    destination = None
+    zone = None
+    delivery_fee = 0.0
+    if destination_id is not None:
+        try:
+            destination = db.session.get(DeliveryDestination, int(destination_id))
+        except (TypeError, ValueError):
+            destination = None
+        if destination is None or not destination.is_active:
+            destination = None
+    if destination is not None:
+        zone = destination.zone
+        delivery_fee = float(zone.fee_kes) if zone and zone.is_active else 0.0
+
+    delivery_zone = str(payload.get('delivery_zone') or (zone.name if zone else '') or '')
+    destination_name = str(payload.get('destination_name') or (destination.name if destination else '') or '')
+    destination_type = str(payload.get('destination_type') or (destination.type if destination else '') or '')
+    destination_address = str(payload.get('destination_address') or (destination.address if destination else '') or customer.get('address') or customer.get('delivery_address') or '')
+    additional_location_details = str(payload.get('additional_location_details') or customer.get('instructions') or '')
+    dispatch_hub = str(payload.get('dispatch_hub') or (zone.dispatch_hub if zone else '') or '')
+    delivery_area = str(payload.get('delivery_area') or customer.get('location') or (zone.name if zone else 'Nairobi') or 'Nairobi')
+
+    total = round(subtotal + delivery_fee - discount, 2)
+
     order = Order(
         order_number=next_order_number(),
         tracking_number=next_tracking_number(),
         idempotency_key=idempotency_key or None,
         customer_name=name,
         customer_phone=phone,
-        delivery_area=str(payload.get('delivery_area') or customer.get('location') or 'Nairobi'),
-        delivery_address=str(customer.get('address') or customer.get('delivery_address') or ''),
+        delivery_area=delivery_area,
+        delivery_address=destination_address,
+        delivery_zone=delivery_zone,
+        destination_name=destination_name,
+        destination_type=destination_type,
+        destination_address=destination_address,
+        additional_location_details=additional_location_details,
+        dispatch_hub=dispatch_hub,
         source='ONLINE',
         subtotal=subtotal,
-        discount=0.0,
-        delivery_fee=0.0,
-        total=subtotal,
+        discount=discount,
+        delivery_fee=delivery_fee,
+        total=total,
         order_status='PENDING_CONFIRMATION',
         payment_status='PENDING',
         whatsapp_status='PENDING',
@@ -214,7 +259,7 @@ def create_pos_sale():
 def list_orders():
     if not require_admin():
         return jsonify({'error': 'Unauthorized'}), 401
-    orders = [order.to_dict() for order in Order.query.order_by(Order.created_at.desc()).all()]
+    orders = [order.to_dict() for order in Order.query.options(joinedload(Order.items), joinedload(Order.status_updates)).order_by(Order.created_at.desc()).all()]
     return jsonify({'orders': orders})
 
 
@@ -269,5 +314,5 @@ def track_order(tracking_number):
 def list_sales():
     if not require_admin():
         return jsonify({'error': 'Unauthorized'}), 401
-    sales = [sale.to_dict() for sale in Sale.query.order_by(Sale.created_at.desc()).all()]
+    sales = [sale.to_dict() for sale in Sale.query.options(joinedload(Sale.items)).order_by(Sale.created_at.desc()).all()]
     return jsonify({'sales': sales})

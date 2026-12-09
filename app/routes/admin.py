@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
+from sqlalchemy.orm import joinedload
 
 from app.business_reset import (
     _verify_backup,
@@ -117,7 +118,7 @@ def download_admin_business_reset_backup(run_id):
 
 @admin_bp.get('/orders')
 def admin_orders():
-    orders = [order.to_dict() for order in Order.query.order_by(Order.created_at.desc()).all()]
+    orders = [order.to_dict() for order in Order.query.options(joinedload(Order.items), joinedload(Order.status_updates)).order_by(Order.created_at.desc()).all()]
     return jsonify({'orders': orders})
 
 
@@ -213,7 +214,7 @@ def low_stock():
 
 @admin_bp.get('/sales')
 def admin_sales():
-    sales = [sale.to_dict() for sale in Sale.query.order_by(Sale.created_at.desc()).all()]
+    sales = [sale.to_dict() for sale in Sale.query.options(joinedload(Sale.items)).order_by(Sale.created_at.desc()).all()]
     return jsonify({'sales': sales})
 
 

@@ -764,7 +764,9 @@ def bulk_delete_products(product_ids, confirmation):
         'deleted_count': deleted_count,
         'deleted_ids': deletable_ids,
         'skipped_ids': skipped_ids,
-        'failed': [],
+        'failed': [
+            {'id': product_id, 'reason': 'Product does not exist.'} for product_id in skipped_ids
+        ],
         'media_cleanup': {
             'queued': len(media_job_ids),
             'completed': media_result['completed'],
