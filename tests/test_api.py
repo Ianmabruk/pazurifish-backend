@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from types import ModuleType
 from unittest.mock import Mock
 
+from flask import abort
 from sqlalchemy import inspect, text
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
@@ -23,6 +24,7 @@ from app.models import (
     Category,
     Customer,
     Deal,
+    HeroContent,
     LoyaltyAccount,
     LoyaltyRedemption,
     LoyaltySettings,
@@ -713,6 +715,46 @@ def _authorized_admin_headers(client, monkeypatch):
     })
     assert login.status_code == 200
     return {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+
+def test_admin_hero_deletes_can_run_repeatedly_within_a_minute(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    with app.app_context():
+        slides = [
+            HeroContent(
+                title=f'Delete rate-limit regression {index}',
+                image_url=f'https://example.com/hero-{index}.jpg',
+            )
+            for index in range(6)
+        ]
+        db.session.add_all(slides)
+        db.session.commit()
+        slide_ids = [slide.id for slide in slides]
+
+    for slide_id in slide_ids:
+        deleted = client.delete(f'/api/admin/content/hero?id={slide_id}', headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.get_json() == {'deleted': True, 'id': slide_id}
+
+        refreshed = client.get('/api/admin/content/hero', headers=headers)
+        assert refreshed.status_code == 200
+
+
+def test_http_exception_status_is_preserved_as_json():
+    app = create_app()
+    client = app.test_client()
+
+    @app.get('/api/test-rate-limit-error')
+    def trigger_rate_limit_error():
+        abort(429, description='Request limit exceeded')
+
+    response = client.get('/api/test-rate-limit-error')
+
+    assert response.status_code == 429
+    assert response.get_json() == {'error': 'Request limit exceeded'}
 
 
 def test_individual_product_delete_requires_auth_and_returns_json(monkeypatch):

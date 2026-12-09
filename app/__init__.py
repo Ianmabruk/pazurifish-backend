@@ -9,6 +9,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
 from app.config import Config
@@ -354,7 +355,6 @@ def create_app():
     limiter.limit("5 per minute")(auth_bp)
     limiter.limit("10 per minute")(products_bp)
     limiter.limit("10 per minute")(categories_bp)
-    limiter.limit("10 per minute")(content_bp)
 
     # Security headers
     @app.after_request
@@ -906,6 +906,13 @@ def create_app():
         db.session.rollback()
         app.logger.error(f'Internal server error: {error}')
         return jsonify({'error': 'Internal server error'}), 500
+
+    @app.errorhandler(HTTPException)
+    def handle_http_exception(error):
+        response = error.get_response()
+        response.data = app.json.dumps({'error': error.description})
+        response.content_type = 'application/json'
+        return response
 
     @app.errorhandler(Exception)
     def handle_exception(error):
