@@ -104,13 +104,15 @@ def admin_create_zone():
         return jsonify({'error': 'Zone name is required.'}), 400
     try:
         fee = float(payload.get('fee_kes', 0) or 0)
+        minimum_order = float(payload.get('minimum_order_amount', 0) or 0)
     except (TypeError, ValueError):
         return jsonify({'error': 'Delivery fee must be a valid number.'}), 400
-    if fee < 0:
-        return jsonify({'error': 'Delivery fee cannot be negative.'}), 400
+    if fee < 0 or minimum_order < 0:
+        return jsonify({'error': 'Delivery fee and minimum order cannot be negative.'}), 400
     zone = DeliveryZone(
         name=name,
         fee_kes=fee,
+        minimum_order_amount=minimum_order,
         dispatch_hub=str(payload.get('dispatch_hub') or '').strip(),
         is_active=bool(payload.get('is_active', True)),
     )
@@ -143,6 +145,14 @@ def admin_update_zone(zone_id):
         zone.fee_kes = fee
     if 'dispatch_hub' in payload:
         zone.dispatch_hub = str(payload.get('dispatch_hub') or '').strip()
+    if 'minimum_order_amount' in payload:
+        try:
+            minimum_order = float(payload.get('minimum_order_amount') or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Minimum order must be a valid number.'}), 400
+        if minimum_order < 0:
+            return jsonify({'error': 'Minimum order cannot be negative.'}), 400
+        zone.minimum_order_amount = minimum_order
     if 'is_active' in payload:
         zone.is_active = bool(payload.get('is_active'))
     db.session.commit()

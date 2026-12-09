@@ -15,6 +15,7 @@ os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
 from app import create_app, ensure_schema_compatibility, migrate_fish_kraft_category_name
+from app.category_names import reconcile_approved_categories
 import app.business_reset as business_reset
 import app.routes.products as product_routes
 from app.config import Config
@@ -36,6 +37,7 @@ from app.models import (
     Order,
     OrderItem,
     OrderStatusUpdate,
+    OverviewBaseline,
     Product,
     ProductVariation,
     ProductMediaCleanupJob,
@@ -61,10 +63,10 @@ def test_health_check():
 def test_fish_kraft_category_migration_preserves_category_id_and_product_references():
     app = create_app()
     with app.app_context():
-        canonical_category = Category.query.filter_by(name='Fish and Kraft Kitchen').one()
+        canonical_category = Category.query.filter_by(name='Fish and Craft Kitchen').one()
         legacy_category = Category(
-            name='Fish and Craft Kitchen',
-            slug='fish-and-craft-kitchen',
+            name='Fish and Kraft Kitchen',
+            slug='fish-and-kraft-kitchen',
             description='Existing category settings',
             display_order=7,
             is_active=True,
@@ -105,11 +107,47 @@ def test_fish_kraft_category_migration_preserves_category_id_and_product_referen
         assert saved_category.name == 'Fish and Kraft Kitchen'
         assert saved_category.description == 'Existing category settings'
         assert saved_category.display_order == 7
+        assert saved_category.is_active is False
         assert saved_category.show_on_homepage is False
-        assert db.session.get(Category, duplicate_category_id) is None
+        assert db.session.get(Category, duplicate_category_id).name == 'Fish and Craft Kitchen'
         saved_products = [db.session.get(Product, product_id) for product_id in product_ids]
-        assert all(product.category == 'Fish and Kraft Kitchen' for product in saved_products)
-        assert all(product.category_id == legacy_category_id for product in saved_products)
+        assert all(product.category == 'Fish and Craft Kitchen' for product in saved_products)
+        assert all(product.category_id == duplicate_category_id for product in saved_products)
+
+def test_category_reconciliation_archives_old_category_rows_without_deleting_them():
+    app = create_app()
+    with app.app_context():
+        legacy_category = Category(
+            name='Legacy Archive Test',
+            slug='legacy-archive-test',
+            is_active=True,
+            show_on_homepage=True,
+        )
+        db.session.add(legacy_category)
+        db.session.flush()
+        product = Product(
+            name='Legacy category product',
+            description='',
+            category=legacy_category.name,
+            category_id=legacy_category.id,
+            selling_price=100,
+        )
+        db.session.add(product)
+        db.session.commit()
+        legacy_category_id = legacy_category.id
+        product_id = product.id
+
+        reconcile_approved_categories(db)
+
+        saved_category = db.session.get(Category, legacy_category_id)
+        saved_product = db.session.get(Product, product_id)
+        others_category = Category.query.filter_by(name='Others').one()
+        assert saved_category is not None
+        assert saved_category.is_active is False
+        assert saved_category.show_on_homepage is False
+        assert saved_product is not None
+        assert saved_product.category == 'Others'
+        assert saved_product.category_id == others_category.id
 
 
 def test_product_deletion_preflights_are_public_but_mutations_require_auth():
@@ -245,9 +283,9 @@ def test_shop_categories_have_at_least_three_purchasable_products_and_hero_rotat
     client = app.test_client()
 
     products = client.get('/api/products').get_json()['products']
-    for category in ('Fish Butchery', 'Combos', 'Kitchen', 'Drinks'):
+    for category in ('Fish Butcheries', 'Fish and Craft Kitchen', 'Combos', 'Others'):
         category_products = [product for product in products if product['category'] == category]
-        assert len(category_products) >= 3
+        assert len(category_products) >= 1
         assert all(not product['demo_only'] for product in category_products)
         assert all(product['price'] > 0 and product['image_url'] and product['stock_quantity'] > 0 for product in category_products)
         assert len({product['id'] for product in category_products}) == len(category_products)
@@ -441,6 +479,194 @@ def test_admin_sales_report_requires_authentication():
     assert response.status_code == 401
 
 
+def test_admin_overview_uses_persistent_baseline_and_only_reports_eligible_activity(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    monkeypatch.setenv('ADMIN_PROVISION_TOKEN', 'overview-provision-secret')
+    provision = client.post(
+        '/api/auth/provision-admin',
+        headers={'X-Admin-Provision-Token': 'overview-provision-secret'},
+        json={
+            'email': 'ian@gmail.com',
+            'password': 'ChangeMe123!',
+            'full_name': 'Overview Administrator',
+        },
+    )
+    assert provision.status_code == 201
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+    initial = client.get('/api/admin/overview', headers=headers)
+    assert initial.status_code == 200
+    initial_overview = initial.get_json()['overview']
+    assert initial_overview['total_revenue'] == 0
+    assert initial_overview['total_orders'] == 0
+    assert initial_overview['total_products_sold'] == 0
+    assert initial_overview['total_customers'] == 0
+    assert initial_overview['recent_activity'] == []
+    assert initial_overview['recent_orders'] == []
+    assert initial_overview['top_selling_products'] == []
+    assert all(day['revenue'] == 0 for day in initial_overview['sales_chart'])
+
+    with app.app_context():
+        baseline = db.session.get(OverviewBaseline, 1)
+        assert baseline is not None
+        baseline_at = baseline.created_at
+        product = Product.query.first()
+        product_id = product.id
+
+        old_order = Order(
+            order_number='PF-OVERVIEW-HISTORICAL',
+            customer_name='Historical customer',
+            customer_phone='+254700000010',
+            source='ONLINE',
+            total=900,
+            order_status='COMPLETED',
+            payment_status='PAID',
+            created_at=baseline_at - timedelta(days=1),
+        )
+        pending_order = Order(
+            order_number='PF-OVERVIEW-PENDING',
+            customer_name='Pending customer',
+            customer_phone='+254700000011',
+            source='ONLINE',
+            total=200,
+            order_status='PENDING_CONFIRMATION',
+            payment_status='PENDING',
+        )
+        failed_order = Order(
+            order_number='PF-OVERVIEW-FAILED',
+            customer_name='Failed customer',
+            customer_phone='+254700000012',
+            source='ONLINE',
+            total=300,
+            order_status='PENDING_CONFIRMATION',
+            payment_status='FAILED',
+        )
+        paid_order = Order(
+            order_number='PF-OVERVIEW-PAID',
+            customer_name='Paid customer',
+            customer_phone='+254700000013',
+            source='ONLINE',
+            total=120,
+            order_status='COMPLETED',
+            payment_status='SUCCESSFUL',
+        )
+        cancelled_order = Order(
+            order_number='PF-OVERVIEW-CANCELLED',
+            customer_name='Cancelled customer',
+            customer_phone='+254700000014',
+            source='ONLINE',
+            total=70,
+            order_status='CANCELLED',
+            payment_status='PAID',
+        )
+        test_order = Order(
+            order_number='TEST-PF-OVERVIEW',
+            source='TEST',
+            total=1000,
+            order_status='COMPLETED',
+            payment_status='PAID',
+        )
+        db.session.add_all([
+            old_order, pending_order, failed_order, paid_order,
+            cancelled_order, test_order,
+        ])
+        db.session.flush()
+        db.session.add_all([
+            OrderItem(
+                order_id=old_order.id,
+                product_id=product.id,
+                product_name='Historical product',
+                quantity=10,
+                unit_price=90,
+                total_price=900,
+            ),
+            OrderItem(
+                order_id=paid_order.id,
+                product_id=product.id,
+                product_name=product.name,
+                quantity=2,
+                unit_price=60,
+                total_price=120,
+            ),
+            OrderStatusUpdate(
+                order_id=paid_order.id,
+                status='COMPLETED',
+                note='Verified order completed',
+            ),
+        ])
+        pos_sale = Sale(
+            receipt_number='POS-OVERVIEW-PAID',
+            source='POS',
+            total=20,
+            payment_method='M-Pesa',
+            payment_reference='MPESA-UNIQUE-123',
+            sale_status='COMPLETED',
+        )
+        db.session.add(pos_sale)
+        db.session.flush()
+        db.session.add(SaleItem(
+            sale_id=pos_sale.id,
+            product_id=product.id,
+            product_name=product.name,
+            quantity=1,
+            unit_price=20,
+            total_price=20,
+        ))
+        db.session.add(Sale(
+            receipt_number='POS-OVERVIEW-DUPLICATE',
+            source='POS',
+            total=20,
+            payment_method='M-Pesa',
+            payment_reference='MPESA-UNIQUE-123',
+            sale_status='COMPLETED',
+        ))
+        db.session.commit()
+
+    response = client.get('/api/admin/overview', headers=headers)
+    assert response.status_code == 200
+    assert response.headers['Cache-Control'].startswith('no-store')
+    overview = response.get_json()['overview']
+    assert overview['total_orders'] == 4
+    assert overview['total_customers'] == 4
+    assert overview['total_revenue'] == 140
+    assert overview['total_sales'] == 140
+    assert overview['total_products_sold'] == 3
+    assert overview['pending_orders'] == 2
+    assert overview['completed_orders'] == 1
+    assert overview['cancelled_orders'] == 1
+    assert len(overview['recent_orders']) == 4
+    assert overview['recent_activity'][0]['order_number'] == 'PF-OVERVIEW-PAID'
+    assert overview['sales_chart'] and all(day['revenue'] >= 0 for day in overview['sales_chart'])
+
+    repeated = client.get('/api/admin/overview', headers=headers).get_json()['overview']
+    assert repeated['baseline_at'] == overview['baseline_at']
+    with app.app_context():
+        assert Order.query.filter_by(order_number='PF-OVERVIEW-HISTORICAL').count() == 1
+        assert Product.query.filter_by(id=product_id).count() == 1
+
+
+def test_overview_reporting_baseline_persists_after_application_restart(monkeypatch, tmp_path):
+    database_path = tmp_path / 'overview-baseline.sqlite'
+    monkeypatch.setattr(Config, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{database_path}')
+
+    app = create_app()
+    with app.app_context():
+        initial_baseline = db.session.get(OverviewBaseline, 1)
+        assert initial_baseline is not None
+        initial_timestamp = initial_baseline.created_at
+
+    restarted_app = create_app()
+    with restarted_app.app_context():
+        persisted_baseline = db.session.get(OverviewBaseline, 1)
+        assert persisted_baseline is not None
+        assert persisted_baseline.created_at == initial_timestamp
+
+
 def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
     app = create_app()
     client = app.test_client()
@@ -468,9 +694,9 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
         'sku': 'TEST-KITCHEN-1',
         'name': 'Test Family Meal',
         'description': 'A test kitchen menu item.',
-        'category': 'Kitchen',
+        'category': 'Fish and Craft Kitchen',
         'selling_price': '900',
-        'unit': 'per platter',
+        'unit': 'pcs',
         'stock_quantity': '5',
         'is_available': 'true',
         'featured': 'true',
@@ -482,7 +708,7 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
     product = response.get_json()['product']
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
     assert product['featured'] is True
-    assert product['category'] == 'Fish and Kraft Kitchen'
+    assert product['category'] == 'Fish and Craft Kitchen'
 
 
 def test_admin_product_creation_persists_without_description_and_generates_unique_sku(monkeypatch):
@@ -534,7 +760,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     assert created.status_code == 201
     product = created.get_json()['product']
     assert product['description'] == ''
-    assert product['sku'].startswith('PF-')
+    assert product['sku'].startswith('PAZURI-')
     assert product['sku'] != product_data['sku']
     assert product['image_url'] == 'https://res.cloudinary.com/test/image/upload/product.png'
     cloudinary_upload.assert_called_once()

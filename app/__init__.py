@@ -19,9 +19,9 @@ from app.models import (
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation
 )
-from app.category_names import FISH_KRAFT_KITCHEN, LEGACY_FISH_CRAFT_KITCHEN
+from app.category_names import FISH_BUTCHERIES, FISH_AND_CRAFT_KITCHEN, reconcile_approved_categories
 
-from app.routes.admin import admin_bp
+from app.routes.admin import admin_bp, initialize_overview_baseline
 from app.routes.auth import auth_bp
 from app.routes.content import content_bp
 from app.routes.deals import deals_bp
@@ -243,6 +243,12 @@ def ensure_schema_compatibility():
             order.tracking_number = f"PAZ-{order.created_at.strftime('%Y%m%d') if order.created_at else datetime.utcnow().strftime('%Y%m%d')}-{order.id:06d}"
         db.session.commit()
 
+    if 'delivery_zones' in tables:
+        zone_columns = {column['name'] for column in inspector.get_columns('delivery_zones')}
+        if 'minimum_order_amount' not in zone_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE delivery_zones ADD COLUMN minimum_order_amount FLOAT DEFAULT 0'))
+
     if 'delivery_destinations' in tables:
         dest_columns = {column['name'] for column in inspector.get_columns('delivery_destinations')}
         if 'corridor' not in dest_columns:
@@ -400,29 +406,29 @@ def _upsert_destinations(db, zone_id, destinations):
 
 def migrate_fish_kraft_category_name():
     legacy_category = Category.query.filter(
-        db.func.lower(Category.name) == LEGACY_FISH_CRAFT_KITCHEN.lower()
+        db.func.lower(Category.name) == 'fish and kraft kitchen'
     ).first()
     canonical_category = Category.query.filter(
-        db.func.lower(Category.name) == FISH_KRAFT_KITCHEN.lower()
+        db.func.lower(Category.name) == FISH_AND_CRAFT_KITCHEN.lower()
     ).first()
 
     category = legacy_category or canonical_category
     if legacy_category and canonical_category and legacy_category.id != canonical_category.id:
-        Product.query.filter_by(category_id=canonical_category.id).update(
-            {Product.category_id: legacy_category.id},
+        Product.query.filter_by(category_id=legacy_category.id).update(
+            {Product.category_id: canonical_category.id},
             synchronize_session=False,
         )
-        db.session.delete(canonical_category)
-        db.session.flush()
-        category = legacy_category
+        legacy_category.is_active = False
+        legacy_category.show_on_homepage = False
+        category = canonical_category
 
     if category:
-        category.name = FISH_KRAFT_KITCHEN
+        category.name = FISH_AND_CRAFT_KITCHEN
         Product.query.filter(
             Product.category_id.is_(None),
             db.func.lower(Product.category).in_({
-                LEGACY_FISH_CRAFT_KITCHEN.lower(),
-                FISH_KRAFT_KITCHEN.lower(),
+                'fish and kraft kitchen',
+                FISH_AND_CRAFT_KITCHEN.lower(),
             }),
         ).update(
             {Product.category_id: category.id},
@@ -431,18 +437,21 @@ def migrate_fish_kraft_category_name():
         Product.query.filter(
             (Product.category_id == category.id)
             | db.func.lower(Product.category).in_({
-                LEGACY_FISH_CRAFT_KITCHEN.lower(),
-                FISH_KRAFT_KITCHEN.lower(),
+                'fish and kraft kitchen',
+                FISH_AND_CRAFT_KITCHEN.lower(),
             })
         ).update(
-            {Product.category: FISH_KRAFT_KITCHEN},
+            {Product.category: FISH_AND_CRAFT_KITCHEN},
             synchronize_session=False,
         )
     else:
         Product.query.filter(
-            db.func.lower(Product.category) == LEGACY_FISH_CRAFT_KITCHEN.lower()
+            db.func.lower(Product.category).in_({
+                'fish and kraft kitchen',
+                FISH_AND_CRAFT_KITCHEN.lower(),
+            })
         ).update(
-            {Product.category: FISH_KRAFT_KITCHEN},
+            {Product.category: FISH_AND_CRAFT_KITCHEN},
             synchronize_session=False,
         )
 
@@ -550,6 +559,7 @@ def create_app():
     with app.app_context():
         db.create_all()
         ensure_schema_compatibility()
+        initialize_overview_baseline()
         loyalty_settings = db.session.query(LoyaltySettings).first()
         if loyalty_settings:
             if float(loyalty_settings.points_per_kes or 0) == 1.0:
@@ -648,7 +658,7 @@ def create_app():
                     name='Grilled Tilapia',
                     description='A freshly prepared kitchen favourite.',
                     specifications='Perfectly grilled and served ready for immediate dining.',
-                    category=FISH_KRAFT_KITCHEN,
+                    category=FISH_AND_CRAFT_KITCHEN,
                     selling_price=1200,
                     cost_price=870,
                     unit='per serving',
@@ -663,7 +673,7 @@ def create_app():
                     name='Fish and Chips',
                     description='A satisfying classic meal.',
                     specifications='Crisp golden chips paired with fresh fish for a favourite comfort meal.',
-                    category=FISH_KRAFT_KITCHEN,
+                    category=FISH_AND_CRAFT_KITCHEN,
                     selling_price=950,
                     cost_price=680,
                     unit='per serving',
@@ -847,7 +857,7 @@ def create_app():
         if seed_initial_catalog_content and Category.query.count() == 0:
             default_categories = [
                 Category(name='Fish Butchery', image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
-                Category(name=FISH_KRAFT_KITCHEN, image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
+                Category(name=FISH_AND_CRAFT_KITCHEN, image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
                 Category(name='Kitchen', image_url='https://images.unsplash.com/photo-1515516969-d4008cc6241a?auto=format&fit=crop&w=900&q=80', display_order=2, is_active=True, show_on_homepage=True),
                 Category(name='Combos', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=3, is_active=True, show_on_homepage=True),
                 Category(name='Others', image_url='/images/products/fresh-fish.jpg', display_order=4, is_active=True, show_on_homepage=True),
@@ -864,6 +874,7 @@ def create_app():
             ))
 
         migrate_fish_kraft_category_name()
+        reconcile_approved_categories(db)
         db.session.commit()
 
         seed_delivery_locations(db)

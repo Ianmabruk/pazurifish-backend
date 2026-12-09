@@ -298,6 +298,13 @@ class Customer(db.Model):
         }
 
 
+class OverviewBaseline(db.Model):
+    __tablename__ = 'overview_baselines'
+
+    id = db.Column(db.Integer, primary_key=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
 class Order(db.Model):
     __tablename__ = 'orders'
 
@@ -415,6 +422,7 @@ class DeliveryZone(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(200), nullable=False, index=True)
     fee_kes = db.Column(db.Float, default=0.0, nullable=False)
+    minimum_order_amount = db.Column(db.Float, default=0.0, nullable=False)
     dispatch_hub = db.Column(db.String(500), default='')
     is_active = db.Column(db.Boolean, default=True, index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -427,6 +435,7 @@ class DeliveryZone(db.Model):
             'id': self.id,
             'name': self.name,
             'fee_kes': float(self.fee_kes),
+            'minimum_order_amount': float(self.minimum_order_amount or 0),
             'dispatch_hub': self.dispatch_hub,
             'is_active': bool(self.is_active),
             'created_at': self.created_at.isoformat() if self.created_at else None,

@@ -2,7 +2,7 @@ from flask import Blueprint, jsonify, request
 from sqlalchemy import func
 import re
 
-from app.category_names import canonical_category_record_name
+from app.category_names import APPROVED_CATEGORY_NAMES, canonical_category_record_name
 from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import Category, Product
@@ -53,6 +53,8 @@ def manage_categories():
         name = canonical_category_record_name(payload.get('name', ''))
         if not name:
             return jsonify({'error': 'Category name is required.'}), 400
+        if name not in APPROVED_CATEGORY_NAMES:
+            return jsonify({'error': 'Only the four approved Pazuri Fish categories are available.'}), 400
         if Category.query.filter(func.lower(Category.name) == name.lower()).first():
             return jsonify({'error': 'Category already exists.'}), 400
         base_slug = generate_slug(name)
@@ -123,6 +125,8 @@ def manage_category(category_id):
         name = canonical_category_record_name(payload['name'])
         if not name:
             return jsonify({'error': 'Category name is required.'}), 400
+        if name not in APPROVED_CATEGORY_NAMES:
+            return jsonify({'error': 'Only the four approved Pazuri Fish categories are available.'}), 400
         duplicate = Category.query.filter(func.lower(Category.name) == name.lower(), Category.id != category_id).first()
         if duplicate:
             return jsonify({'error': 'Category already exists.'}), 400

@@ -9,7 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
-from app.category_names import FISH_KRAFT_KITCHEN, canonical_category_name
+from app.category_names import FISH_AND_CRAFT_KITCHEN, canonical_category_name
 from app.extensions import db
 from app.media_uploads import ImageUploadError, upload_image_file
 from app.models import Category, Product, ProductVariation
@@ -57,10 +57,29 @@ def sync_product_variations(product: Product, payload: dict):
 
 
 def generate_product_sku() -> str:
-    while True:
-        sku = f"PF-{uuid.uuid4().hex[:12].upper()}"
+    existing_numbers = []
+    for (sku,) in Product.query.with_entities(Product.sku).all():
+        suffix = str(sku or '').upper().removeprefix('PAZURI-')
+        if suffix.isdigit():
+            existing_numbers.append(int(suffix))
+    next_number = max(existing_numbers, default=0) + 1
+    while next_number < 1000000:
+        sku = f"PAZURI-{next_number:04d}"
         if not Product.query.filter_by(sku=sku).first():
             return sku
+        next_number += 1
+    raise ValueError('No available PAZURI SKU identifiers.')
+
+
+def canonical_unit(unit: str) -> str:
+    normalized = str(unit or '').strip().lower()
+    if normalized in {'kilogram', 'kilograms', 'kg', 'per kg'}:
+        return 'kg'
+    if normalized in {'piece', 'pieces', 'pcs', 'pc', 'per piece', 'pack', 'packs', 'per pack', 'piece(s)'}:
+        return 'pcs'
+    if normalized in {'milliliter', 'milliliters', 'ml', 'per ml'}:
+        return 'ml'
+    raise ValueError('Unit must be one of kg, pcs, or ml.')
 
 
 def payload_bool(payload: dict, key: str, default: bool = False) -> bool:
@@ -82,7 +101,7 @@ def category_id_for_name(name: str):
     aliases = {
         'others': ('others', 'other'),
         'other': ('others', 'other'),
-        FISH_KRAFT_KITCHEN.lower(): ('fish and craft kitchen', 'fish and kitchen', 'kitchen'),
+        FISH_AND_CRAFT_KITCHEN.lower(): ('fish and craft kitchen', 'fish and kitchen', 'kitchen'),
         'fish and craft kitchen': ('fish and kitchen', 'kitchen'),
     }
     candidates = aliases.get(normalized, (normalized,))
@@ -93,7 +112,7 @@ def category_id_for_name(name: str):
 def make_product(payload: dict) -> Product:
     name = str(payload.get('name') or '').strip()
     category = canonical_category_name(payload.get('category') or '')
-    unit = str(payload.get('unit') or '').strip()
+    unit = canonical_unit(payload.get('unit') or '')
     if not name or not category or not unit:
         raise ValueError('Product name, category, and unit are required.')
     try:
@@ -116,17 +135,20 @@ def make_product(payload: dict) -> Product:
     if discount_price is not None and (not math.isfinite(discount_price) or discount_price < 0):
         raise ValueError('Discount price cannot be negative.')
     status = str(payload.get('status') or 'Active')
-    serving_sizes = payload.get('serving_sizes', [])
+    serving_sizes = payload.get('selected_specifications', payload.get('serving_sizes', []))
     if isinstance(serving_sizes, str):
         try:
             serving_sizes = json.loads(serving_sizes)
         except ValueError:
             serving_sizes = []
+    specifications_text = str(payload.get('specifications') or '')
+    if not specifications_text and isinstance(serving_sizes, list):
+        specifications_text = ', '.join(str(item).strip() for item in serving_sizes if str(item).strip())
     return Product(
         sku=generate_product_sku(),
         name=name,
         description=str(payload.get('description') or ''),
-        specifications=str(payload.get('specifications') or ''),
+        specifications=specifications_text,
         category=category,
         category_id=category_id_for_name(category),
         selling_price=selling_price,
@@ -208,6 +230,8 @@ def manage_product(product_id):
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
     product.category = canonical_category_name(payload.get('category', product.category))
+    if product.category not in {'Fish Butcheries', 'Fish and Craft Kitchen', 'Combos', 'Others'}:
+        raise ValueError('Invalid product category.')
     try:
         if 'selling_price' in payload:
             product.selling_price = float(payload['selling_price'])
@@ -233,7 +257,17 @@ def manage_product(product_id):
         except ImageUploadError as error:
             db.session.rollback()
             return jsonify({'error': str(error)}), error.status_code
-    product.unit = payload.get('unit', product.unit)
+    if 'unit' in payload:
+        try:
+            product.unit = canonical_unit(payload['unit'])
+        except ValueError as error:
+            db.session.rollback()
+            return jsonify({'error': str(error)}), 400
+    else:
+        try:
+            product.unit = canonical_unit(product.unit)
+        except ValueError:
+            product.unit = 'pcs'
     if uploaded_image_url:
         product.image_url = uploaded_image_url
     elif 'image_url' in payload:
@@ -264,6 +298,15 @@ def manage_product(product_id):
             except ValueError:
                 sizes = []
         product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
+    if 'selected_specifications' in payload:
+        sizes = payload['selected_specifications']
+        if isinstance(sizes, str):
+            try:
+                sizes = json.loads(sizes)
+            except ValueError:
+                sizes = []
+        product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
+        product.specifications = ', '.join(str(item).strip() for item in sizes if str(item).strip()) if isinstance(sizes, list) else ''
     if 'category' in payload:
         product.category_id = category_id_for_name(product.category)
     try:
@@ -282,6 +325,17 @@ def admin_products():
         return jsonify({'error': 'Unauthorized'}), 401
     products = [product.to_dict() for product in Product.query.options(joinedload(Product.variations)).order_by(Product.name.asc()).all()]
     return jsonify({'products': products})
+
+
+@products_bp.get('/admin/products/next-sku')
+def next_product_sku():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    try:
+        return jsonify({'sku': generate_product_sku()})
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 409
 
 
 @products_bp.post('/admin/products')
