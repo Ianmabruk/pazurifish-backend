@@ -11,6 +11,7 @@ from sqlalchemy.orm import joinedload
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
 from app.category_names import FISH_KRAFT_KITCHEN, canonical_category_name
 from app.extensions import db
+from app.media_uploads import ImageUploadError, upload_image_file
 from app.models import Category, Product, ProductVariation
 from app.routes.auth import get_authenticated_admin
 
@@ -62,6 +63,15 @@ def generate_product_sku() -> str:
             return sku
 
 
+def payload_bool(payload: dict, key: str, default: bool = False) -> bool:
+    value = payload.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {'1', 'true', 'yes', 'on'}
+    return bool(value)
+
+
 def category_id_for_name(name: str):
     normalized = name.strip().lower()
     exact_match = Category.query.filter(func.lower(Category.name) == normalized).order_by(Category.id.asc()).with_entities(Category.id).first()
@@ -106,6 +116,12 @@ def make_product(payload: dict) -> Product:
     if discount_price is not None and (not math.isfinite(discount_price) or discount_price < 0):
         raise ValueError('Discount price cannot be negative.')
     status = str(payload.get('status') or 'Active')
+    serving_sizes = payload.get('serving_sizes', [])
+    if isinstance(serving_sizes, str):
+        try:
+            serving_sizes = json.loads(serving_sizes)
+        except ValueError:
+            serving_sizes = []
     return Product(
         sku=generate_product_sku(),
         name=name,
@@ -119,11 +135,11 @@ def make_product(payload: dict) -> Product:
         image_url=str(payload.get('image_url') or payload.get('image') or ''),
         stock_quantity=stock_quantity,
         minimum_stock=minimum_stock,
-        is_available=bool(payload.get('is_available', True)) and status.lower() != 'archived',
-        featured=bool(payload.get('featured', False)),
+        is_available=payload_bool(payload, 'is_available', True) and status.lower() != 'archived',
+        featured=payload_bool(payload, 'featured'),
         status=status,
         discount_price=discount_price,
-        serving_sizes=json.dumps(payload.get('serving_sizes', []) if isinstance(payload.get('serving_sizes', []), list) else []),
+        serving_sizes=json.dumps(serving_sizes if isinstance(serving_sizes, list) else []),
     )
 
 
@@ -184,7 +200,10 @@ def manage_product(product_id):
     if product is None:
         return jsonify({'error': 'Product not found.', 'id': product_id}), 404
 
-    payload = request.get_json(silent=True) or {}
+    is_multipart = request.mimetype == 'multipart/form-data'
+    payload = request.form.to_dict() if is_multipart else (request.get_json(silent=True) or {})
+    image = request.files.get('image') if is_multipart else None
+    uploaded_image_url = None
     product.name = payload.get('name', product.name)
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
@@ -208,11 +227,22 @@ def manage_product(product_id):
     if not all(math.isfinite(value) for value in (product.selling_price, product.cost_price or 0)) or min(product.selling_price, product.cost_price or 0, product.stock_quantity, product.minimum_stock) < 0:
         db.session.rollback()
         return jsonify({'error': 'Product price and stock values cannot be negative.'}), 400
+    if image is not None and image.filename:
+        try:
+            uploaded_image_url = upload_image_file(image)
+        except ImageUploadError as error:
+            db.session.rollback()
+            return jsonify({'error': str(error)}), error.status_code
     product.unit = payload.get('unit', product.unit)
-    product.image_url = payload.get('image_url') or payload.get('image') or product.image_url
-    product.is_available = bool(payload.get('is_available', product.is_available))
+    if uploaded_image_url:
+        product.image_url = uploaded_image_url
+    elif 'image_url' in payload:
+        product.image_url = str(payload['image_url'] or '')
+    elif 'image' in payload:
+        product.image_url = str(payload['image'] or '')
+    product.is_available = payload_bool(payload, 'is_available', product.is_available)
     if 'featured' in payload:
-        product.featured = bool(payload['featured'])
+        product.featured = payload_bool(payload, 'featured')
     if 'status' in payload:
         product.status = str(payload['status'])
     if product.status.lower() == 'archived':
@@ -228,6 +258,11 @@ def manage_product(product_id):
             return jsonify({'error': 'Discount price cannot be negative.'}), 400
     if 'serving_sizes' in payload:
         sizes = payload['serving_sizes']
+        if isinstance(sizes, str):
+            try:
+                sizes = json.loads(sizes)
+            except ValueError:
+                sizes = []
         product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
     if 'category' in payload:
         product.category_id = category_id_for_name(product.category)
@@ -254,7 +289,23 @@ def admin_create_product():
     admin = get_authenticated_admin()
     if admin is None:
         return jsonify({'error': 'Unauthorized'}), 401
-    payload = request.get_json(silent=True) or {}
+    is_multipart = request.mimetype == 'multipart/form-data'
+    payload = request.form.to_dict() if is_multipart else (request.get_json(silent=True) or {})
+    idempotency_key = (
+        request.headers.get('Idempotency-Key')
+        or payload.get('idempotency_key')
+        or ''
+    ).strip()
+    if len(idempotency_key) > 100:
+        return jsonify({'error': 'The product request key is too long.'}), 400
+    if idempotency_key:
+        existing_product = Product.query.filter_by(idempotency_key=idempotency_key).first()
+        if existing_product is not None:
+            return jsonify({'product': existing_product.to_dict()}), 200
+
+    image = request.files.get('image') if is_multipart else None
+    if image is None or not image.filename:
+        return jsonify({'error': 'Please select a product image.'}), 400
     required = {'name', 'category', 'selling_price', 'unit'}
     missing = sorted(required.difference(payload.keys()))
     if missing:
@@ -263,6 +314,11 @@ def admin_create_product():
         product = make_product(payload)
     except ValueError as error:
         return jsonify({'error': str(error)}), 400
+    try:
+        product.image_url = upload_image_file(image)
+    except ImageUploadError as error:
+        return jsonify({'error': str(error)}), error.status_code
+    product.idempotency_key = idempotency_key or None
     db.session.add(product)
     try:
         db.session.flush()
@@ -272,6 +328,10 @@ def admin_create_product():
         db.session.rollback()
         if isinstance(error, ValueError):
             return jsonify({'error': str(error)}), 400
+        if idempotency_key:
+            existing_product = Product.query.filter_by(idempotency_key=idempotency_key).first()
+            if existing_product is not None:
+                return jsonify({'product': existing_product.to_dict()}), 200
         return jsonify({'error': 'A product with this SKU already exists'}), 409
     return jsonify({'product': product.to_dict()}), 201
 

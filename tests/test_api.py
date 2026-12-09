@@ -441,7 +441,7 @@ def test_admin_sales_report_requires_authentication():
     assert response.status_code == 401
 
 
-def test_admin_can_assign_kitchen_serving_sizes():
+def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
     app = create_app()
     client = app.test_client()
 
@@ -456,20 +456,28 @@ def test_admin_can_assign_kitchen_serving_sizes():
     })
     token = login.get_json()['token']
     headers = {'Authorization': f'Bearer {token}'}
+    monkeypatch.setenv('CLOUDINARY_CLOUD_NAME', 'test-cloud')
+    monkeypatch.setenv('CLOUDINARY_API_KEY', 'test-key')
+    monkeypatch.setenv('CLOUDINARY_API_SECRET', 'test-secret')
+    import cloudinary.uploader
+    monkeypatch.setattr(cloudinary.uploader, 'upload', Mock(return_value={
+        'secure_url': 'https://res.cloudinary.com/test/image/upload/kitchen.png',
+    }))
 
-    response = client.post('/api/admin/products', headers=headers, json={
+    response = client.post('/api/admin/products', headers=headers, data={
         'sku': 'TEST-KITCHEN-1',
         'name': 'Test Family Meal',
         'description': 'A test kitchen menu item.',
         'category': 'Kitchen',
-        'selling_price': 900,
+        'selling_price': '900',
         'unit': 'per platter',
-        'stock_quantity': 5,
-        'is_available': True,
-        'featured': True,
+        'stock_quantity': '5',
+        'is_available': 'true',
+        'featured': 'true',
         'status': 'Active',
-        'serving_sizes': ['2–3 People', '4–5 People'],
-    })
+        'serving_sizes': json.dumps(['2–3 People', '4–5 People']),
+        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'kitchen.png'),
+    }, content_type='multipart/form-data')
     assert response.status_code == 201
     product = response.get_json()['product']
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
@@ -477,7 +485,7 @@ def test_admin_can_assign_kitchen_serving_sizes():
     assert product['category'] == 'Fish and Kraft Kitchen'
 
 
-def test_admin_product_creation_persists_without_description_and_generates_unique_sku():
+def test_admin_product_creation_persists_without_description_and_generates_unique_sku(monkeypatch):
     app = create_app()
     client = app.test_client()
 
@@ -491,27 +499,60 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
         'password': 'ChangeMe123!',
     })
     headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+    monkeypatch.setenv('CLOUDINARY_CLOUD_NAME', 'test-cloud')
+    monkeypatch.setenv('CLOUDINARY_API_KEY', 'test-key')
+    monkeypatch.setenv('CLOUDINARY_API_SECRET', 'test-secret')
+    import cloudinary.uploader
+    cloudinary_files = []
+    upload_results = iter([
+        {'secure_url': 'https://res.cloudinary.com/test/image/upload/product.png'},
+        {'secure_url': 'https://res.cloudinary.com/test/image/upload/product-copy.png'},
+        {'secure_url': 'https://res.cloudinary.com/test/image/upload/product-replacement.png'},
+    ])
+
+    def record_cloudinary_upload(image, **_kwargs):
+        cloudinary_files.append((image.filename, image.stream.read(12)))
+        return next(upload_results)
+
+    cloudinary_upload = Mock(side_effect=record_cloudinary_upload)
+    monkeypatch.setattr(cloudinary.uploader, 'upload', cloudinary_upload)
     product_data = {
         'sku': 'CLIENT-SUPPLIED-SKU',
         'name': 'Persistence Test Product',
         'category': 'Others',
-        'selling_price': 125,
-        'cost_price': 0,
+        'selling_price': '125',
+        'cost_price': '0',
         'unit': 'per pack',
-        'stock_quantity': 2,
+        'stock_quantity': '2',
     }
 
-    created = client.post('/api/admin/products', headers=headers, json=product_data)
+    create_headers = {**headers, 'Idempotency-Key': 'product-create-test-001'}
+    created = client.post('/api/admin/products', headers=create_headers, data={
+        **product_data,
+        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'product.png'),
+    }, content_type='multipart/form-data')
     assert created.status_code == 201
     product = created.get_json()['product']
     assert product['description'] == ''
     assert product['sku'].startswith('PF-')
     assert product['sku'] != product_data['sku']
+    assert product['image_url'] == 'https://res.cloudinary.com/test/image/upload/product.png'
+    cloudinary_upload.assert_called_once()
+    assert cloudinary_files == [('product.png', b'\x89PNG\r\n\x1a\nvali')]
+    retry = client.post('/api/admin/products', headers=create_headers, json={
+        'name': 'Persistence Test Product',
+    })
+    assert retry.status_code == 200
+    assert retry.get_json()['product']['id'] == product['id']
+    cloudinary_upload.assert_called_once()
     admin_list = client.get('/api/admin/products', headers=headers).get_json()['products']
     assert any(item['id'] == product['id'] and item['sku'] == product['sku'] for item in admin_list)
     assert client.get(f"/api/products/{product['id']}").get_json()['product']['sku'] == product['sku']
 
-    second_created = client.post('/api/admin/products', headers=headers, json=product_data)
+    second_created = client.post('/api/admin/products', headers=headers, data={
+        **product_data,
+        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'product.png'),
+    }, content_type='multipart/form-data')
     assert second_created.status_code == 201
     second_product = second_created.get_json()['product']
     assert second_product['sku'] != product['sku']
@@ -530,6 +571,16 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     assert updated_product['cost_price'] == 0
     assert updated_product['stock_quantity'] == 0
     assert updated_product['is_available'] is False
+    replaced_image = client.put(
+        f"/api/admin/products/{product['id']}",
+        headers=headers,
+        data={'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nreplacement image'), 'replacement.png')},
+        content_type='multipart/form-data',
+    )
+    assert replaced_image.status_code == 200
+    assert replaced_image.get_json()['product']['image_url'] == (
+        'https://res.cloudinary.com/test/image/upload/product-replacement.png'
+    )
 
     invalid = client.post('/api/admin/products', headers=headers, json={
         **product_data,
@@ -539,6 +590,22 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     assert invalid.status_code == 400
     with app.app_context():
         assert Product.query.filter_by(name='Invalid Price Product').first() is None
+
+    missing_image = client.post('/api/admin/products', headers=headers, json={
+        **product_data,
+        'name': 'Product Without Image',
+    })
+    assert missing_image.status_code == 400
+    cloudinary_upload.side_effect = RuntimeError('Cloudinary unavailable')
+    failed_upload = client.post('/api/admin/products', headers=headers, data={
+        **product_data,
+        'name': 'Product With Failed Upload',
+        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'failed.png'),
+    }, content_type='multipart/form-data')
+    assert failed_upload.status_code == 502
+    with app.app_context():
+        assert Product.query.filter_by(name='Product Without Image').first() is None
+        assert Product.query.filter_by(name='Product With Failed Upload').first() is None
 
     invalid_image = client.post(
         '/api/admin/uploads',

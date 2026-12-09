@@ -118,6 +118,14 @@ def ensure_schema_compatibility():
         if 'specifications' not in product_columns:
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE products ADD COLUMN specifications TEXT DEFAULT ""'))
+        if 'idempotency_key' not in product_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE products ADD COLUMN idempotency_key VARCHAR(100)'))
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                'CREATE UNIQUE INDEX IF NOT EXISTS ix_products_idempotency_key '
+                'ON products(idempotency_key)'
+            ))
         if 'is_available' not in product_columns:
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE products ADD COLUMN is_available BOOLEAN DEFAULT 1'))

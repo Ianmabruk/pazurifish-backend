@@ -32,6 +32,7 @@ class Product(db.Model):
     cost_price = db.Column(db.Float, default=0.0)
     unit = db.Column(db.String(50), default='per kg')
     image_url = db.Column(db.String(500))
+    idempotency_key = db.Column(db.String(100), unique=True)
     stock_quantity = db.Column(db.Integer, default=0, index=True)
     minimum_stock = db.Column(db.Integer, default=0)
     is_available = db.Column(db.Boolean, default=True, index=True)

@@ -4,17 +4,14 @@ import uuid
 
 from flask import Blueprint, current_app, jsonify, request, send_from_directory
 from sqlalchemy import inspect, text
-from werkzeug.utils import secure_filename
 
 from app.admin_deletions import delete_admin_record
 from app.extensions import db
+from app.media_uploads import ImageUploadError, upload_image_file
 from app.models import HeroContent
 from app.routes.auth import get_authenticated_admin
 
 content_bp = Blueprint('content', __name__, url_prefix='/api')
-
-ALLOWED_IMAGE_TYPES = {'png', 'jpg', 'jpeg', 'webp'}
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
 
 @content_bp.post('/admin/uploads')
@@ -23,61 +20,16 @@ def upload_image():
     if admin is None:
         return jsonify({'error': 'Unauthorized'}), 401
     image = request.files.get('file') or request.files.get('image')
-    if image is None:
-        return jsonify({'error': 'An image file is required.'}), 400
-    filename = secure_filename(image.filename or '')
-    extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-    if extension not in ALLOWED_IMAGE_TYPES:
-        return jsonify({'error': 'Use a JPG, PNG, or WebP image.'}), 400
-    header = image.stream.read(12)
-    image.stream.seek(0)
-    valid_signatures = {
-        'png': header.startswith(b'\x89PNG\r\n\x1a\n'),
-        'jpg': header.startswith(b'\xff\xd8\xff'),
-        'jpeg': header.startswith(b'\xff\xd8\xff'),
-        'webp': header.startswith(b'RIFF') and header[8:12] == b'WEBP',
-    }
-    if not valid_signatures[extension]:
-        return jsonify({'error': 'The file contents do not match a supported image format.'}), 400
-    image.seek(0, os.SEEK_END)
-    size = image.tell()
-    image.seek(0)
-    if size > MAX_UPLOAD_BYTES:
-        return jsonify({'error': 'Image must be 5 MB or smaller.'}), 400
-
-    cloud_name = os.getenv('CLOUDINARY_CLOUD_NAME', '').strip()
-    api_key = os.getenv('CLOUDINARY_API_KEY', '').strip()
-    api_secret = os.getenv('CLOUDINARY_API_SECRET', '').strip()
-    if all([cloud_name, api_key, api_secret]):
-        try:
-            import cloudinary
-            import cloudinary.uploader
-            cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
-            result = cloudinary.uploader.upload(
-                image,
-                folder='pazuri-website',
-                resource_type='image',
-                overwrite=False,
-                unique_filename=True,
-                transformation=[
-                    {'width': 1600, 'height': 1600, 'crop': 'limit'},
-                    {'quality': 'auto:good', 'fetch_format': 'auto'},
-                ],
-            )
-            public_url = result.get('secure_url')
-            if not public_url:
-                raise RuntimeError('Cloudinary returned no URL')
-            return jsonify({
-                'image_url': public_url,
-                'url': public_url,
-                'public_id': result.get('public_id'),
-            }), 201
-        except Exception as exc:
-            current_app.logger.exception('Cloudinary upload failed: %s', type(exc).__name__)
-            return jsonify({'error': 'Image upload failed. Please try again.'}), 502
-
-    if not all([cloud_name, api_key, api_secret]):
-        return jsonify({'error': 'Image upload is not configured on the server'}), 503
+    if image is None or not image.filename:
+        return jsonify({'error': 'Please select an image file.'}), 400
+    try:
+        public_url = upload_image_file(image)
+    except ImageUploadError as error:
+        return jsonify({'error': str(error)}), error.status_code
+    return jsonify({
+        'image_url': public_url,
+        'url': public_url,
+    }), 201
 
 
 @content_bp.get('/uploads/<path:filename>')
