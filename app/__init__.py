@@ -15,7 +15,7 @@ from werkzeug.security import generate_password_hash
 from app.config import Config
 from app.extensions import db
 from app.models import (
-    AdminUser, AdminToken, Category, Deal, HeroContent, Offer,
+    AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, HeroContent, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation
 )
@@ -425,8 +425,24 @@ def create_app():
         catalog_seeding_enabled = os.getenv(
             'PAZURI_AUTO_SEED_CATALOG', 'false'
         ).strip().lower() in {'1', 'true', 'yes', 'on'}
+        seed_marker_key = 'pazuri_initial_catalog_content_seeded_v1'
+        seed_marker = AdminSetting.query.filter_by(key=seed_marker_key).first()
+        has_existing_catalog_content = any((
+            Product.query.first(),
+            Category.query.first(),
+            HeroContent.query.first(),
+            Offer.query.first(),
+            Deal.query.first(),
+            BlogArticle.query.first(),
+            Order.query.first(),
+            Sale.query.first(),
+            AdminSetting.query.filter(AdminSetting.key != seed_marker_key).first(),
+        ))
+        seed_initial_catalog_content = seed_marker is None and not has_existing_catalog_content
+        if seed_marker is None:
+            db.session.add(AdminSetting(key=seed_marker_key, value='true'))
 
-        if catalog_seeding_enabled and Product.query.count() == 0:
+        if seed_initial_catalog_content and catalog_seeding_enabled and Product.query.count() == 0:
             default_products = [
                 Product(
                     sku='PF-001',
@@ -568,7 +584,7 @@ def create_app():
             ('PF-DRINK-05', 'Lemon Mint Cooler', 'Drinks', 'A cool lemon and mint drink for a refreshing pairing.', 280, 'per glass', '/images/categories/drinks/lemon-mint.jpg'),
             ('PF-DRINK-06', 'Passion Fruit Juice', 'Drinks', 'A chilled passion fruit juice with a tangy finish.', 300, 'per bottle', '/images/categories/drinks/passion-fruit.jpg'),
         ]
-        if not catalog_seeding_enabled:
+        if not catalog_seeding_enabled or not seed_initial_catalog_content:
             category_products = []
         seeded_products_by_sku = {sku: details for sku, *details in category_products}
         legacy_skus = [sku.replace('PF-', 'DEMO-', 1) for sku, *_ in category_products]
@@ -626,18 +642,19 @@ def create_app():
         existing_hero_slides = HeroContent.query.all()
         existing_hero_titles = {slide.title for slide in existing_hero_slides}
         next_hero_order = max((slide.sort_order or 0 for slide in existing_hero_slides), default=-1) + 1
-        for image_index, (title, image_url) in enumerate(demo_hero_slides):
-            if title in existing_hero_titles:
-                continue
-            db.session.add(HeroContent(
-                title=title,
-                subtitle='FRESH FROM LAKE VICTORIA',
-                image_url=image_url,
-                sort_order=next_hero_order + image_index,
-                is_published=True,
-            ))
+        if seed_initial_catalog_content:
+            for image_index, (title, image_url) in enumerate(demo_hero_slides):
+                if title in existing_hero_titles:
+                    continue
+                db.session.add(HeroContent(
+                    title=title,
+                    subtitle='FRESH FROM LAKE VICTORIA',
+                    image_url=image_url,
+                    sort_order=next_hero_order + image_index,
+                    is_published=True,
+                ))
 
-        if Offer.query.count() == 0:
+        if seed_initial_catalog_content and Offer.query.count() == 0:
             first_product = Product.query.first()
             db.session.add_all([
                 Offer(
@@ -685,28 +702,29 @@ def create_app():
         ]
         deal_now = datetime.utcnow()
         deal_expiry = deal_now + timedelta(days=30)
-        for deal_index, (title, description, category_name, original_price, promo_price, image_url) in enumerate(active_deals):
-            if Offer.query.filter_by(title=title).first():
-                continue
-            product = Product.query.filter(db.func.lower(Product.category) == category_name.lower()).first()
-            db.session.add(Offer(
-                product_id=product.id if product else None,
-                title=title,
-                description=description,
-                image_url=image_url,
-                badge=f'DEAL {deal_index + 1}',
-                discount_type='percentage',
-                discount_value=round((1 - promo_price / original_price) * 100),
-                original_price=original_price,
-                promo_price=promo_price,
-                start_date=deal_now,
-                expiry_date=deal_expiry,
-                cta_label='View Deal',
-                cta_url='#deals',
-                is_published=True,
-            ))
+        if seed_initial_catalog_content:
+            for deal_index, (title, description, category_name, original_price, promo_price, image_url) in enumerate(active_deals):
+                if Offer.query.filter_by(title=title).first():
+                    continue
+                product = Product.query.filter(db.func.lower(Product.category) == category_name.lower()).first()
+                db.session.add(Offer(
+                    product_id=product.id if product else None,
+                    title=title,
+                    description=description,
+                    image_url=image_url,
+                    badge=f'DEAL {deal_index + 1}',
+                    discount_type='percentage',
+                    discount_value=round((1 - promo_price / original_price) * 100),
+                    original_price=original_price,
+                    promo_price=promo_price,
+                    start_date=deal_now,
+                    expiry_date=deal_expiry,
+                    cta_label='View Deal',
+                    cta_url='#deals',
+                    is_published=True,
+                ))
 
-        if Category.query.count() == 0:
+        if seed_initial_catalog_content and Category.query.count() == 0:
             default_categories = [
                 Category(name='Fish Butchery', image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
                 Category(name=FISH_KRAFT_KITCHEN, image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
@@ -716,7 +734,7 @@ def create_app():
             ]
             db.session.add_all(default_categories)
 
-        if Category.query.filter(db.func.lower(Category.name) == 'others').first() is None:
+        if seed_initial_catalog_content and Category.query.filter(db.func.lower(Category.name) == 'others').first() is None:
             db.session.add(Category(
                 name='Others',
                 image_url='/images/products/fresh-fish.jpg',

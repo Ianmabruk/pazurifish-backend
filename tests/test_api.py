@@ -15,6 +15,9 @@ os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
 from app import create_app, ensure_schema_compatibility, migrate_fish_kraft_category_name
+import app.business_reset as business_reset
+import app.routes.products as product_routes
+from app.config import Config
 from app.extensions import db
 from app.models import (
     AdminSetting,
@@ -614,6 +617,9 @@ def test_admin_can_create_edit_publish_and_delete_blog_article():
 
     deleted = client.delete(f'/api/admin/blog/{article_id}', headers=headers)
     assert deleted.status_code == 200
+    assert client.get('/api/blog/benefits-of-tilapia').status_code == 404
+    with app.app_context():
+        assert db.session.get(BlogArticle, article_id) is None
 
 
 def test_existing_loyalty_number_logs_in_through_register_endpoint():
@@ -741,6 +747,260 @@ def test_admin_hero_deletes_can_run_repeatedly_within_a_minute(monkeypatch):
 
         refreshed = client.get('/api/admin/content/hero', headers=headers)
         assert refreshed.status_code == 200
+        assert all(slide['id'] != slide_id for slide in refreshed.get_json()['slides'])
+        with app.app_context():
+            assert db.session.get(HeroContent, slide_id) is None
+
+
+def test_admin_category_delete_reassigns_products_from_json_body(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    with app.app_context():
+        source = Category(name='Delete source category', slug='delete-source-category')
+        target = Category(name='Delete target category', slug='delete-target-category')
+        db.session.add_all([source, target])
+        db.session.flush()
+        product = Product(
+            name='Reassigned category product',
+            description='',
+            category=source.name,
+            category_id=source.id,
+            selling_price=100,
+        )
+        db.session.add(product)
+        db.session.commit()
+        source_id = source.id
+        target_id = target.id
+        product_id = product.id
+
+    requires_reassignment = client.delete(
+        f'/api/admin/categories/{source_id}',
+        headers=headers,
+    )
+    assert requires_reassignment.status_code == 409
+    assert requires_reassignment.get_json()['requires_reassignment'] is True
+
+    deleted = client.delete(
+        f'/api/admin/categories/{source_id}',
+        headers=headers,
+        json={'reassign_to': target_id},
+    )
+    assert deleted.status_code == 200
+    assert deleted.get_json() == {'deleted': True, 'id': source_id}
+
+    with app.app_context():
+        assert db.session.get(Category, source_id) is None
+        reassigned = db.session.get(Product, product_id)
+        assert reassigned.category_id == target_id
+        assert reassigned.category == 'Delete target category'
+
+
+def test_admin_offer_and_deal_deletes_return_success_only_after_commit(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    with app.app_context():
+        offer = Offer(title='Delete test offer', description='A test offer.')
+        deal = Deal(title='Delete test deal', product_ids='[]')
+        db.session.add_all([offer, deal])
+        db.session.commit()
+        offer_id = offer.id
+        deal_id = deal.id
+
+    for path, record_id in (
+        (f'/api/admin/offers/{offer_id}', offer_id),
+        (f'/api/admin/deals/{deal_id}', deal_id),
+    ):
+        response = client.delete(path, headers=headers)
+        assert response.status_code == 200
+        assert response.get_json() == {'deleted': True, 'id': record_id}
+
+    with app.app_context():
+        assert db.session.get(Offer, offer_id) is None
+        assert db.session.get(Deal, deal_id) is None
+
+
+def test_product_delete_remains_successful_when_post_commit_media_cleanup_fails(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    def fail_cleanup(_job_ids):
+        raise RuntimeError('simulated cleanup queue outage')
+
+    monkeypatch.setattr(business_reset, 'process_media_cleanup_jobs', fail_cleanup)
+    with app.app_context():
+        product = Product(
+            name='Post-commit cleanup failure product',
+            description='',
+            category='Raw Fish Butchery',
+            selling_price=250,
+            image_url='https://res.cloudinary.com/test/image/upload/v123/pazuri-products/post-commit-failure.jpg',
+        )
+        db.session.add(product)
+        db.session.commit()
+        product_id = product.id
+
+    response = client.post(
+        '/api/admin/products/bulk-delete',
+        headers=headers,
+        json={'product_ids': [product_id], 'confirmation': 'DELETE PRODUCTS PERMANENTLY'},
+    )
+    assert response.status_code == 200
+    assert response.get_json()['deleted_ids'] == [product_id]
+    assert response.get_json()['media_cleanup'] == {'queued': 1, 'completed': 0, 'pending': 1}
+    with app.app_context():
+        assert db.session.get(Product, product_id) is None
+        cleanup_job = ProductMediaCleanupJob.query.filter_by(
+            public_id='pazuri-products/post-commit-failure',
+        ).one()
+        assert cleanup_job.status == 'pending'
+
+
+def test_bulk_delete_counts_and_ids_persist_across_batches_and_reauthentication(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    with app.app_context():
+        selected_products = [
+            Product(
+                name=f'Bulk stability selected {index}',
+                description='Isolated bulk deletion regression record.',
+                category='Bulk Stability Test',
+                selling_price=100 + index,
+            )
+            for index in range(41)
+        ]
+        untouched_product = Product(
+            name='Bulk stability untouched product',
+            description='Must remain in the database.',
+            category='Bulk Stability Test',
+            selling_price=200,
+        )
+        db.session.add_all([*selected_products, untouched_product])
+        db.session.commit()
+        selected_ids = [product.id for product in selected_products]
+        untouched_id = untouched_product.id
+
+    processed_ids = set()
+    for batch_size in (2, 3, 5, 10, 21):
+        remaining_ids = [product_id for product_id in selected_ids if product_id not in processed_ids]
+        batch = remaining_ids[:batch_size]
+        assert len(batch) == batch_size
+        assert len(set(batch)) == batch_size
+
+        response = client.post(
+            '/api/admin/products/bulk-delete',
+            headers=headers,
+            json={
+                'product_ids': batch,
+                'confirmation': 'DELETE PRODUCTS PERMANENTLY',
+            },
+        )
+        assert response.status_code == 200
+        result = response.get_json()
+        assert result['deleted_count'] == batch_size
+        assert sorted(result['deleted_ids']) == sorted(batch)
+        assert len(result['deleted_ids']) == len(set(result['deleted_ids']))
+        assert result['failed'] == []
+        assert result['skipped_ids'] == []
+        processed_ids.update(result['deleted_ids'])
+
+        refreshed = client.get('/api/admin/products', headers=headers)
+        assert refreshed.status_code == 200
+        refreshed_ids = {product['id'] for product in refreshed.get_json()['products']}
+        assert processed_ids.isdisjoint(refreshed_ids)
+        assert untouched_id in refreshed_ids
+
+    assert processed_ids == set(selected_ids)
+    logout = client.post('/api/auth/logout', headers=headers)
+    assert logout.status_code == 200
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    assert login.status_code == 200
+    new_headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+    after_login = client.get('/api/admin/products', headers=new_headers)
+    assert after_login.status_code == 200
+    persisted_ids = {product['id'] for product in after_login.get_json()['products']}
+    assert processed_ids.isdisjoint(persisted_ids)
+    assert untouched_id in persisted_ids
+
+    with app.app_context():
+        assert all(db.session.get(Product, product_id) is None for product_id in selected_ids)
+        assert db.session.get(Product, untouched_id) is not None
+
+
+def test_deleted_catalog_content_is_not_reseeded_after_application_restart(monkeypatch, tmp_path):
+    database_path = tmp_path / 'deletion-persistence.sqlite'
+    monkeypatch.setattr(Config, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{database_path}')
+    monkeypatch.setenv('PAZURI_AUTO_SEED_CATALOG', 'true')
+
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    products = client.get('/api/admin/products', headers=headers)
+    hero = client.get('/api/admin/content/hero', headers=headers)
+    offers = client.get('/api/admin/offers', headers=headers)
+    categories = client.get('/api/admin/categories', headers=headers)
+    assert products.status_code == hero.status_code == offers.status_code == categories.status_code == 200
+    product_ids = [product['id'] for product in products.get_json()['products']]
+    hero_ids = [slide['id'] for slide in hero.get_json()['slides']]
+    offer_ids = [offer['id'] for offer in offers.get_json()['offers']]
+    category_ids = [category['id'] for category in categories.get_json()['categories']]
+    assert product_ids and hero_ids and offer_ids and category_ids
+
+    clear_products = client.post(
+        '/api/admin/products/clear-all',
+        headers=headers,
+        json={'confirmation': 'CLEAR ALL PRODUCTS'},
+    )
+    assert clear_products.status_code == 200
+    assert clear_products.get_json()['deleted_count'] == len(product_ids)
+    for hero_id in hero_ids:
+        deleted = client.delete(
+            f'/api/admin/content/hero?id={hero_id}',
+            headers=headers,
+        )
+        assert deleted.status_code == 200
+        assert deleted.get_json() == {'deleted': True, 'id': hero_id}
+    for offer_id in offer_ids:
+        deleted = client.delete(f'/api/admin/offers/{offer_id}', headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.get_json() == {'deleted': True, 'id': offer_id}
+    clear_categories = client.post(
+        '/api/admin/categories/clear-all',
+        headers=headers,
+        json={'confirmation': 'CLEAR ALL CATEGORIES'},
+    )
+    assert clear_categories.status_code == 200
+    assert clear_categories.get_json()['deleted_count'] == len(category_ids)
+
+    assert client.post('/api/auth/logout', headers=headers).status_code == 200
+    restarted_app = create_app()
+    restarted_client = restarted_app.test_client()
+    login = restarted_client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    assert login.status_code == 200
+    restarted_headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+    assert restarted_client.get('/api/admin/products', headers=restarted_headers).get_json()['products'] == []
+    assert restarted_client.get('/api/admin/content/hero', headers=restarted_headers).get_json()['slides'] == []
+    assert restarted_client.get('/api/admin/offers', headers=restarted_headers).get_json()['offers'] == []
+    assert restarted_client.get('/api/admin/categories', headers=restarted_headers).get_json()['categories'] == []
+    with restarted_app.app_context():
+        assert Product.query.count() == 0
+        assert HeroContent.query.count() == 0
+        assert Offer.query.count() == 0
+        assert Category.query.count() == 0
 
 
 def test_http_exception_status_is_preserved_as_json():
@@ -810,6 +1070,48 @@ def test_individual_product_delete_requires_auth_and_returns_json(monkeypatch):
     deleted_again = client.delete(f'/api/admin/products/{product_id}', headers=headers)
     assert deleted_again.status_code == 404
     assert deleted_again.get_json()['error'] == 'Product not found.'
+
+
+def test_individual_product_delete_does_not_report_success_if_a_race_removed_it(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    with app.app_context():
+        product = Product(
+            name='Concurrent delete regression product',
+            description='Isolated race regression record.',
+            category='Raw Fish Butchery',
+            selling_price=250,
+        )
+        db.session.add(product)
+        db.session.commit()
+        product_id = product.id
+
+    def product_was_deleted_by_another_admin(_product_ids, _confirmation):
+        with app.app_context():
+            raced_product = db.session.get(Product, product_id)
+            db.session.delete(raced_product)
+            db.session.commit()
+        return {
+            'deleted_count': 0,
+            'deleted_ids': [],
+            'skipped_ids': [product_id],
+            'failed': [{'id': product_id, 'reason': 'Product does not exist.'}],
+            'media_cleanup': {'queued': 0, 'completed': 0, 'pending': 0},
+        }, 200
+
+    monkeypatch.setattr(product_routes, 'bulk_delete_products', product_was_deleted_by_another_admin)
+    response = client.delete(f'/api/admin/products/{product_id}', headers=headers)
+
+    assert response.status_code == 404
+    assert response.get_json() == {
+        'deleted': False,
+        'id': product_id,
+        'error': 'Product was not deleted; it may already have been removed.',
+    }
+    with app.app_context():
+        assert db.session.get(Product, product_id) is None
 
 
 def test_admin_bulk_delete_preserves_history_and_shared_product_media(monkeypatch):

@@ -3,6 +3,7 @@ from sqlalchemy import func
 import re
 
 from app.category_names import canonical_category_record_name
+from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import Category, Product
 from app.routes.auth import get_authenticated_admin
@@ -80,9 +81,19 @@ def manage_category(category_id):
 
     category = Category.query.get_or_404(category_id)
     if request.method == 'DELETE':
-        payload = request.get_json(silent=True) or {}
-        confirmation = payload.get('confirmation')
-        reassign_to_id = payload.get('reassign_to')
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            payload = {}
+        reassign_to_id = payload.get('reassign_to', request.args.get('reassign_to'))
+        if reassign_to_id is not None:
+            if isinstance(reassign_to_id, bool):
+                return jsonify({'error': 'reassign_to must be a positive category ID.'}), 400
+            try:
+                reassign_to_id = int(reassign_to_id)
+            except (TypeError, ValueError):
+                return jsonify({'error': 'reassign_to must be a positive category ID.'}), 400
+            if reassign_to_id <= 0 or reassign_to_id == category_id:
+                return jsonify({'error': 'Choose a different, valid target category.'}), 400
         
         # Check if category has products
         product_count = Product.query.filter_by(category_id=category_id).count()
@@ -95,7 +106,7 @@ def manage_category(category_id):
                 }), 409
             
             # Verify reassignment target exists
-            target_category = Category.query.get(reassign_to_id)
+            target_category = db.session.get(Category, reassign_to_id)
             if not target_category:
                 return jsonify({'error': 'Reassignment target category not found.'}), 404
             
@@ -105,10 +116,7 @@ def manage_category(category_id):
                 synchronize_session=False,
             )
         
-        # Hard delete the category
-        db.session.delete(category)
-        db.session.commit()
-        return jsonify({'deleted': True, 'id': category_id})
+        return delete_admin_record(category, 'category', category_id, (category.image_url, category.description))
 
     payload = request.get_json(silent=True) or {}
     if 'name' in payload:

@@ -169,6 +169,12 @@ def manage_product(product_id):
         )
         if status != 200:
             return jsonify(result), status
+        if result.get('deleted_count') != 1 or result.get('deleted_ids') != [product_id]:
+            return jsonify({
+                'deleted': False,
+                'id': product_id,
+                'error': 'Product was not deleted; it may already have been removed.',
+            }), 404
         return jsonify({
             'deleted': True,
             'id': product_id,

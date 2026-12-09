@@ -5,6 +5,7 @@ import os
 
 from flask import Blueprint, jsonify, request
 
+from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import BlogArticle
 from app.routes.auth import get_authenticated_admin
@@ -189,9 +190,12 @@ def manage_article(article_id):
     if article is None:
         return jsonify({'error': 'Article not found'}), 404
     if request.method == 'DELETE':
-        db.session.delete(article)
-        db.session.commit()
-        return jsonify({'deleted': True, 'id': article_id})
+        return delete_admin_record(
+            article,
+            'blog article',
+            article_id,
+            (article.featured_image, article.content, article.gallery),
+        )
     payload = request.get_json(silent=True) or {}
     next_status = str(payload.get('status', article.status)).lower()
     next_content = str(payload.get('content', article.content) or '')

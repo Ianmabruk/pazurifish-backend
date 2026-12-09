@@ -3,6 +3,7 @@ import json
 
 from flask import Blueprint, jsonify, request
 
+from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import Deal, Product
 from app.routes.auth import get_authenticated_admin
@@ -80,9 +81,7 @@ def manage_deal(deal_id):
 
     deal = Deal.query.get_or_404(deal_id)
     if request.method == 'DELETE':
-        db.session.delete(deal)
-        db.session.commit()
-        return jsonify({'deleted': True, 'id': deal_id})
+        return delete_admin_record(deal, 'deal', deal_id, (deal.image_url, deal.description))
 
     payload = request.get_json(silent=True) or {}
     for field in ('title', 'description', 'image_url', 'deal_type', 'discount_info'):

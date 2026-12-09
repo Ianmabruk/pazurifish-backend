@@ -470,10 +470,10 @@ def _lock_media_reference_data(job_id):
     return False
 
 
-def _create_media_cleanup_jobs(products):
+def create_media_cleanup_jobs_for_values(values):
     selected_image_counts = Counter()
-    for product in products:
-        selected_image_counts.update(_cloudinary_public_id(product.image_url))
+    for value in values:
+        selected_image_counts.update(_cloudinary_public_id(value))
     if not selected_image_counts:
         return []
 
@@ -490,6 +490,10 @@ def _create_media_cleanup_jobs(products):
         if job.status != 'completed':
             job_ids.append(job.id)
     return job_ids
+
+
+def _create_media_cleanup_jobs(products):
+    return create_media_cleanup_jobs_for_values(product.image_url for product in products)
 
 
 def process_media_cleanup_jobs(job_ids=None, limit=20):
@@ -562,6 +566,15 @@ def process_media_cleanup_jobs(job_ids=None, limit=20):
             ProductMediaCleanupJob.id.in_(job_ids),
         ).count(),
     }
+
+
+def process_media_cleanup_jobs_after_delete(job_ids):
+    try:
+        return process_media_cleanup_jobs(job_ids)
+    except Exception:
+        db.session.rollback()
+        logger.exception('Media cleanup failed after a successful database deletion; jobs remain queued.')
+        return {'completed': 0, 'pending': len(job_ids)}
 
 
 def bulk_delete_products(product_ids, confirmation):
@@ -746,7 +759,7 @@ def bulk_delete_products(product_ids, confirmation):
         )
         return {'error': 'Product deletion failed; the database transaction was rolled back.'}, 500
 
-    media_result = process_media_cleanup_jobs(media_job_ids) if media_job_ids else {'completed': 0, 'pending': 0}
+    media_result = process_media_cleanup_jobs_after_delete(media_job_ids) if media_job_ids else {'completed': 0, 'pending': 0}
     return {
         'deleted_count': deleted_count,
         'deleted_ids': deletable_ids,

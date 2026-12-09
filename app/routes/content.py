@@ -6,6 +6,7 @@ from flask import Blueprint, current_app, jsonify, request, send_from_directory
 from sqlalchemy import inspect, text
 from werkzeug.utils import secure_filename
 
+from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import HeroContent
 from app.routes.auth import get_authenticated_admin
@@ -122,10 +123,18 @@ def admin_hero():
         slide_id = payload.get('id') or request.args.get('id')
         if slide_id is None:
             return jsonify({'error': 'slide id is required'}), 400
-        slide = HeroContent.query.get_or_404(int(slide_id))
-        db.session.delete(slide)
-        db.session.commit()
-        return jsonify({'deleted': True, 'id': int(slide_id)})
+        if isinstance(slide_id, bool):
+            return jsonify({'error': 'slide id must be a positive integer.'}), 400
+        try:
+            slide_id = int(slide_id)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'slide id must be a positive integer.'}), 400
+        if slide_id <= 0:
+            return jsonify({'error': 'slide id must be a positive integer.'}), 400
+        slide = db.session.get(HeroContent, slide_id)
+        if slide is None:
+            return jsonify({'error': 'Hero slide not found.'}), 404
+        return delete_admin_record(slide, 'hero slide', slide_id, (slide.image_url, slide.description))
 
     payload = request.get_json(silent=True) or {}
     slide_id = payload.get('id')

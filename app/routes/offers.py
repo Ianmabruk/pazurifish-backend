@@ -2,6 +2,7 @@ from datetime import datetime
 
 from flask import Blueprint, jsonify, request
 
+from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import Offer, Product
 from app.routes.auth import get_authenticated_admin
@@ -94,6 +95,4 @@ def manage_offer(offer_id):
         db.session.commit()
         return jsonify({'offer': offer.to_dict()})
 
-    db.session.delete(offer)
-    db.session.commit()
-    return jsonify({'deleted': True, 'id': offer_id})
+    return delete_admin_record(offer, 'offer', offer_id, (offer.image_url, offer.description))
