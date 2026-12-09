@@ -318,8 +318,8 @@ def create_app():
         'https://pazurifish2026.netlify.app',
     ]
     default_dev_origins = (
-        'http://localhost:5173,http://localhost:4173,http://localhost:4174,'
-        'http://127.0.0.1:5173,http://127.0.0.1:4173,'
+        'http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:4173,http://localhost:4174,'
+        'http://127.0.0.1:5173,http://127.0.0.1:5174,http://127.0.0.1:5175,http://127.0.0.1:4173,'
         'http://192.168.100.34:4173'
     )
     dev_origins = [

@@ -87,34 +87,8 @@ def serve_upload(filename):
 @content_bp.get('/content/hero')
 def get_hero():
     slides = HeroContent.query.filter(HeroContent.is_published.is_(True)).order_by(HeroContent.sort_order.asc(), HeroContent.id.asc()).all()
-    fixed_images = [
-        '/images/products/fresh-fish.jpg',
-        '/images/categories/combos/family-feast.jpg',
-        '/images/categories/kitchen/grilled-tilapia.jpg',
-        '/images/categories/drinks/tropical-cooler.jpg',
-        '/images/products/fish-cuts.jpg',
-        '/images/products/fish-and-chips.jpg',
-    ]
-    existing_images = {slide.image_url for slide in slides}
-    for sort_order, image_url in enumerate(fixed_images):
-        if image_url in existing_images:
-            continue
-        db.session.add(HeroContent(
-            title='Pazuri Fish Fresh Catch',
-            subtitle='FRESH FROM LAKE VICTORIA',
-            description="Sourced from Lake Victoria's waters",
-            image_url=image_url,
-            sort_order=sort_order,
-            is_published=True,
-        ))
-    if slides:
-        db.session.commit()
-        slides = HeroContent.query.filter(HeroContent.is_published.is_(True)).order_by(HeroContent.sort_order.asc(), HeroContent.id.asc()).all()
-    else:
-        db.session.commit()
-        slides = HeroContent.query.filter(HeroContent.is_published.is_(True)).order_by(HeroContent.sort_order.asc(), HeroContent.id.asc()).all()
     slides = slides[:6]
-    return jsonify({'hero': slides[0].to_dict(), 'slides': [slide.to_dict() for slide in slides]})
+    return jsonify({'hero': slides[0].to_dict() if slides else None, 'slides': [slide.to_dict() for slide in slides]})
 
 
 @content_bp.route('/admin/content/hero', methods=['GET', 'POST', 'PUT', 'DELETE'])

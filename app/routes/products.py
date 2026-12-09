@@ -274,6 +274,12 @@ def admin_manage_product(product_id):
     return manage_product(product_id)
 
 
+@products_bp.route('/products/<int:product_id>', methods=['DELETE'])
+def delete_product(product_id):
+    """Public-facing DELETE endpoint that requires admin auth (for frontend compatibility)."""
+    return manage_product(product_id)
+
+
 @products_bp.post('/admin/products/bulk-delete')
 def admin_bulk_delete_products():
     admin = get_authenticated_admin()

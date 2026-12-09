@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 
 from app.extensions import db
-from flask import current_app
+from flask import current_app, has_app_context
 
 
 def get_cdn_url(path: str) -> str:
@@ -12,7 +12,7 @@ def get_cdn_url(path: str) -> str:
         return path
     if path.startswith(('http://', 'https://', 'data:')):
         return path
-    cdn_base = current_app.config.get('CDN_BASE_URL', '') if current_app else ''
+    cdn_base = current_app.config.get('CDN_BASE_URL', '') if has_app_context() else ''
     if cdn_base:
         return f"{cdn_base.rstrip('/')}/{path.lstrip('/')}"
     return path
