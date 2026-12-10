@@ -5,7 +5,7 @@ from flask import Blueprint, jsonify, request
 
 from app.admin_deletions import delete_admin_record
 from app.extensions import db
-from app.models import Deal, Offer, Product
+from app.models import Deal
 from app.routes.auth import get_authenticated_admin
 
 
@@ -30,40 +30,11 @@ def public_deals():
         db.or_(Deal.start_date.is_(None), Deal.start_date <= now),
         db.or_(Deal.end_date.is_(None), Deal.end_date >= now),
     ).order_by(Deal.display_order.asc(), Deal.id.desc()).all()
-    deal_rows = [deal.to_dict() for deal in deals]
-    offer_promotions = Offer.query.filter(
-        Offer.is_published.is_(True),
-        Offer.display_location == 'deals',
-        db.or_(Offer.start_date.is_(None), Offer.start_date <= now),
-        db.or_(Offer.expiry_date.is_(None), Offer.expiry_date >= now),
-    ).order_by(Offer.id.desc()).all()
-    for offer in offer_promotions:
-        product = Product.query.get(offer.product_id) if offer.product_id else None
-        deal_rows.append({
-            'id': -offer.id,
-            'title': offer.title,
-            'description': offer.description or '',
-            'image_url': offer.image_url or '',
-            'deal_type': 'promotion',
-            'product_ids': [offer.product_id] if offer.product_id else [],
-            'original_price': float(offer.original_price or 0),
-            'deal_price': float(offer.promo_price or 0),
-            'discount_amount': max(0.0, float(offer.original_price or 0) - float(offer.promo_price or 0)),
-            'discount_percentage': round(
-                max(0.0, float(offer.original_price or 0) - float(offer.promo_price or 0))
-                / float(offer.original_price) * 100,
-                2,
-            ) if float(offer.original_price or 0) > 0 else 0.0,
-            'discount_info': offer.badge or 'Offer',
-            'start_date': offer.start_date.isoformat() if offer.start_date else None,
-            'end_date': offer.expiry_date.isoformat() if offer.expiry_date else None,
-            'is_active': True,
-            'is_featured': False,
-            'display_order': 0,
-            'display_location': 'deals',
-            'product_name': product.name if product else None,
-        })
-    return jsonify({'deals': deal_rows})
+    response = jsonify({'deals': [deal.to_dict() for deal in deals]})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    return response
 
 
 @deals_bp.route('/admin/deals', methods=['GET', 'POST'])
