@@ -6,8 +6,9 @@ from sqlalchemy.exc import IntegrityError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
-from app.models import Customer, LoyaltyAccount, LoyaltySettings
+from app.models import Customer, LegalAcceptance, LoyaltyAccount, LoyaltySettings
 from app.phone_numbers import normalize_kenyan_phone
+from app.routes.legal import PRIVACY_VERSION, TERMS_VERSION, _session_hash
 
 customer_auth_bp = Blueprint('customer_auth', __name__, url_prefix='/api/customer')
 
@@ -74,6 +75,17 @@ def register_customer():
             'existing': True,
         }), 200
 
+    session_hash = _session_hash(payload.get('session_id'))
+    if session_hash is None or payload.get('privacy_accepted') is not True:
+        return jsonify({'error': 'Accept the Privacy Policy before creating an account.'}), 400
+    terms_accepted = LegalAcceptance.query.filter_by(
+        session_hash=session_hash,
+        consent_type='terms',
+        policy_version=TERMS_VERSION,
+    ).first()
+    if terms_accepted is None:
+        return jsonify({'error': 'Accept the current Terms and Conditions before creating an account.'}), 428
+
     pin_hash = generate_password_hash(pin)
     token = secrets.token_urlsafe(32)
     try:
@@ -86,6 +98,12 @@ def register_customer():
         )
         db.session.add(customer)
         db.session.flush()
+        db.session.add(LegalAcceptance(
+            session_hash=session_hash,
+            customer_id=customer.id,
+            consent_type='privacy_account',
+            policy_version=PRIVACY_VERSION,
+        ))
 
         loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
         if loyalty_account is None:

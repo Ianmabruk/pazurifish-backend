@@ -6,6 +6,7 @@ import sys
 from datetime import datetime, timedelta
 from types import ModuleType
 from unittest.mock import Mock
+from uuid import uuid4
 
 from flask import abort
 from sqlalchemy import inspect, text
@@ -33,9 +34,11 @@ from app.models import (
     LoyaltyRedemption,
     LoyaltySettings,
     LoyaltyTransaction,
+    LegalAcceptance,
     Offer,
     Order,
     OrderItem,
+    OrderPaymentVerification,
     OrderStatusUpdate,
     OverviewBaseline,
     Product,
@@ -49,6 +52,18 @@ from app.models import (
     WalletTransaction,
     WhatsAppMessage,
 )
+
+
+def create_order(client, payload, headers=None):
+    session_id = payload.setdefault('session_id', f'test-session-{uuid4()}')
+    payload.setdefault('privacy_acknowledged', True)
+    payload.setdefault('food_safety_acknowledged', True)
+    client.post('/api/legal/session/accept', json={
+        'session_id': session_id,
+        'terms_version': '1.0',
+        'accepted': True,
+    })
+    return client.post('/api/orders', json=payload, headers=headers)
 
 
 def test_health_check():
@@ -289,16 +304,18 @@ def test_order_creation_calculates_subtotal_and_reference():
         if destination['name'] == 'Langata Apartments'
     )
 
-    response = client.post(
-        '/api/orders',
-        json={
+    response = create_order(
+        client,
+        {
             'items': [
                 {'product_id': 1, 'name': 'Fresh Whole Tilapia', 'price': 1, 'quantity': 2},
                 {'product_id': 2, 'name': 'Fresh Juice', 'price': 1, 'quantity': 1},
             ],
             'delivery_area': 'Langata',
             'destination_id': destination['id'],
-            'customer': {'name': 'Jane', 'phone': '+254700000001', 'email': 'jane@example.com'},
+            'additional_location_details': 'Apartment 24, Langata',
+            'building_location_details': 'Apt 24, Floor 3',
+            'customer': {'name': 'Jane Doe', 'phone': '+254700000001'},
         },
     )
 
@@ -306,6 +323,9 @@ def test_order_creation_calculates_subtotal_and_reference():
     payload = response.get_json()['order']
     assert payload['subtotal'] == 1550
     assert payload['delivery_area'] == 'Langata'
+    assert payload['customer_name'] == 'Jane Doe'
+    assert payload['additional_location_details'] == 'Apartment 24, Langata'
+    assert payload['building_location_details'] == 'Apt 24, Floor 3'
     assert 'order_number' in payload
     assert payload['status'] == 'PENDING_CONFIRMATION'
     assert len(payload['items']) == 2
@@ -327,8 +347,8 @@ def test_repeated_order_idempotency_key_does_not_decrement_stock_twice():
         'destination_id': destination['id'],
         'customer': {'name': 'Jane', 'phone': '+254700000001', 'email': 'jane@example.com'},
     }
-    created = client.post('/api/orders', json=payload)
-    repeated = client.post('/api/orders', json=payload)
+    created = create_order(client, payload)
+    repeated = create_order(client, payload)
 
     assert created.status_code == 201
     assert repeated.status_code == 200
@@ -351,7 +371,7 @@ def test_order_stock_conflict_rolls_back_prior_decrements():
         product.stock_quantity = 1
         db.session.commit()
 
-    response = client.post('/api/orders', json={
+    response = create_order(client, {
         'items': [
             {'product_id': 1, 'quantity': 1},
             {'product_id': 1, 'quantity': 1},
@@ -411,13 +431,13 @@ def test_order_uses_destination_fee_and_rejects_unrecognized_location():
         'customer': {'name': 'Jane', 'phone': '+254700000001', 'email': 'jane@example.com'},
     }
 
-    response = client.post('/api/orders', json=payload)
+    response = create_order(client, payload)
     assert response.status_code == 201
     assert response.get_json()['order']['delivery_fee'] == 400
     assert response.get_json()['order']['total'] == response.get_json()['order']['subtotal'] + 400
 
     payload['destination_id'] = 999999
-    invalid = client.post('/api/orders', json=payload)
+    invalid = create_order(client, payload)
     assert invalid.status_code == 400
     assert 'landmark' in invalid.get_json()['error'].lower()
 
@@ -505,9 +525,9 @@ def test_seeded_category_products_can_be_ordered():
         if product['category'] == 'Combos'
     )
 
-    response = client.post(
-        '/api/orders',
-        json={
+    response = create_order(
+        client,
+        {
             'items': [{'product_id': product['id'], 'quantity': 1}],
             'destination_id': destination['id'],
             'customer': {'name': 'Jane Doe', 'phone': '+254700000001', 'email': 'jane@example.com'},
@@ -563,8 +583,8 @@ def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
         wallet_id = wallet.id
 
     url = f'/api/wallet/admin/recharges/{recharge_id}/approve'
-    approved = client.post(url, headers=headers, json={'admin_note': 'Verified'})
-    repeated = client.post(url, headers=headers, json={'admin_note': 'Verified again'})
+    approved = client.post(url, headers=headers, json={'admin_note': 'Verified', 'confirm_receipt': True})
+    repeated = client.post(url, headers=headers, json={'admin_note': 'Verified again', 'confirm_receipt': True})
 
     assert approved.status_code == 200
     assert repeated.status_code == 400
@@ -653,9 +673,9 @@ def test_order_reduces_stock_and_blocks_over_quantity():
     product_response = client.get('/api/products/1')
     product_before = product_response.get_json()['product']['stock_quantity']
 
-    order_response = client.post(
-        '/api/orders',
-        json={
+    order_response = create_order(
+        client,
+        {
             'items': [{'product_id': 1, 'quantity': 2, 'price': 650}],
             'destination_id': destination['id'],
             'customer': {'name': 'Jane Doe', 'phone': '+254700000001', 'email': 'jane@example.com'},
@@ -666,9 +686,9 @@ def test_order_reduces_stock_and_blocks_over_quantity():
     updated_product = client.get('/api/products/1').get_json()['product']
     assert updated_product['stock_quantity'] == product_before - 2
 
-    blocked_response = client.post(
-        '/api/orders',
-        json={
+    blocked_response = create_order(
+        client,
+        {
             'items': [{'product_id': 1, 'quantity': 999, 'price': 650}],
             'destination_id': destination['id'],
             'customer': {'name': 'Jane Doe', 'phone': '+254700000001', 'email': 'jane@example.com'},
@@ -804,6 +824,14 @@ def test_admin_overview_uses_persistent_baseline_and_only_reports_eligible_activ
                 status='COMPLETED',
                 note='Verified order completed',
             ),
+            OrderPaymentVerification(
+                order_id=paid_order.id,
+                payment_method='M-Pesa',
+                payment_reference='MPESA-ORDER-VERIFIED-120',
+                amount=120,
+                verification_source='manual_admin',
+                note='Verified against the official statement.',
+            ),
         ])
         pos_sale = Sale(
             receipt_number='POS-OVERVIEW-PAID',
@@ -841,6 +869,10 @@ def test_admin_overview_uses_persistent_baseline_and_only_reports_eligible_activ
     assert overview['total_customers'] == 4
     assert overview['total_revenue'] == 140
     assert overview['total_sales'] == 140
+    assert overview['confirmed_revenue'] == 140
+    assert overview['completed_sales_count'] == 2
+    assert overview['completed_sales_total'] == 140
+    assert overview['partially_paid_online_orders'] == 0
     assert overview['total_products_sold'] == 3
     assert overview['pending_orders'] == 2
     assert overview['completed_orders'] == 1
@@ -1135,7 +1167,7 @@ def test_order_tracking_returns_sanitized_order_and_generated_tracking_number():
         destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
         if destination['name'] == 'Langata Apartments'
     )
-    created = client.post('/api/orders', json={
+    created = create_order(client, {
         'idempotency_key': 'frontend-tracking-test',
         'items': [{'product_id': 1, 'quantity': 1, 'price': 650}],
         'destination_id': destination['id'],
@@ -1290,7 +1322,7 @@ def test_product_variation_is_saved_in_order_items():
         if destination['name'] == 'Langata Apartments'
     )
 
-    response = client.post('/api/orders', json={
+    response = create_order(client, {
         'items': [{'product_id': product_id, 'variation_id': variation_id, 'quantity': 2}],
         'destination_id': destination['id'],
         'customer': {'name': 'Variation Customer', 'phone': '0712345678', 'email': 'variation@example.com'},

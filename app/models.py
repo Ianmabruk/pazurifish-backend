@@ -137,6 +137,7 @@ class Offer(db.Model):
     expiry_date = db.Column(db.DateTime)
     cta_label = db.Column(db.String(80), default='Shop Offers')
     cta_url = db.Column(db.String(500), default='#offers')
+    display_location = db.Column(db.String(40), nullable=False, default='offers')
     is_published = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -160,6 +161,7 @@ class Offer(db.Model):
             'ends_at': self.expiry_date.isoformat() if self.expiry_date else None,
             'cta_label': self.cta_label or 'Shop Offers',
             'cta_url': self.cta_url or '#offers',
+            'display_location': self.display_location or 'offers',
             'is_published': self.is_published,
         }
 
@@ -298,6 +300,26 @@ class Customer(db.Model):
         }
 
 
+class LegalAcceptance(db.Model):
+    __tablename__ = 'legal_acceptances'
+
+    id = db.Column(db.Integer, primary_key=True)
+    session_hash = db.Column(db.String(64), index=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), index=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), index=True)
+    consent_type = db.Column(db.String(40), nullable=False, index=True)
+    policy_version = db.Column(db.String(40), nullable=False)
+    accepted_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'consent_type': self.consent_type,
+            'policy_version': self.policy_version,
+            'accepted_at': self.accepted_at.isoformat() if self.accepted_at else None,
+        }
+
+
 class OverviewBaseline(db.Model):
     __tablename__ = 'overview_baselines'
 
@@ -322,6 +344,7 @@ class Order(db.Model):
     destination_type = db.Column(db.String(60))
     destination_address = db.Column(db.String(500))
     additional_location_details = db.Column(db.Text, default='')
+    building_location_details = db.Column(db.Text, default='')
     dispatch_hub = db.Column(db.String(500))
     source = db.Column(db.String(40), default='ONLINE')
     subtotal = db.Column(db.Float, default=0.0)
@@ -340,7 +363,7 @@ class Order(db.Model):
         db.Index('ix_order_customer_phone', 'customer_phone'),
     )
 
-    def to_dict(self):
+    def to_dict(self, include_admin_details=False):
         return {
             'id': self.id,
             'order_number': self.order_number,
@@ -355,6 +378,7 @@ class Order(db.Model):
             'destination_type': self.destination_type,
             'destination_address': self.destination_address,
             'additional_location_details': self.additional_location_details or '',
+            'building_location_details': self.building_location_details or '',
             'dispatch_hub': self.dispatch_hub,
             'source': self.source,
             'subtotal': float(self.subtotal),
@@ -364,10 +388,19 @@ class Order(db.Model):
             'status': self.order_status,
             'order_status': self.order_status,
             'payment_status': self.payment_status,
+            'amount_paid': round(sum(float(payment.amount or 0) for payment in self.payment_verifications), 2),
+            'amount_due': max(0.0, round(
+                float(self.total or 0) - sum(float(payment.amount or 0) for payment in self.payment_verifications),
+                2,
+            )),
+            'payment_history': [payment.to_dict(include_admin_details) for payment in sorted(
+                self.payment_verifications,
+                key=lambda item: item.verified_at or datetime.min,
+            )],
             'whatsapp_status': self.whatsapp_status,
             'items': [item.to_dict() for item in self.items],
             'created_at': self.created_at.isoformat() if self.created_at else None,
-            'status_history': [update.to_dict() for update in sorted(self.status_updates, key=lambda item: item.created_at or datetime.min)],
+            'status_history': [update.to_dict(include_admin_details) for update in sorted(self.status_updates, key=lambda item: item.created_at or datetime.min)],
         }
 
 
@@ -404,17 +437,59 @@ class OrderStatusUpdate(db.Model):
     order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=False)
     status = db.Column(db.String(80), nullable=False)
     note = db.Column(db.String(500), default='')
+    admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     order = db.relationship('Order', backref=db.backref('status_updates', lazy=True, cascade='all, delete-orphan'))
+    admin = db.relationship('AdminUser')
 
-    def to_dict(self):
-        return {
+    def to_dict(self, include_admin_details=False):
+        data = {
             'id': self.id,
             'status': self.status,
             'note': self.note or '',
+            'updated_by': 'Administrator' if self.admin_id is not None else 'System',
             'created_at': self.created_at.isoformat() if self.created_at else None,
         }
+        if include_admin_details:
+            data['admin_id'] = self.admin_id
+            data['admin_name'] = self.admin.full_name if self.admin else None
+        return data
+
+
+class OrderPaymentVerification(db.Model):
+    __tablename__ = 'order_payment_verifications'
+
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=False, index=True)
+    payment_method = db.Column(db.String(40), nullable=False)
+    payment_reference = db.Column(db.String(120), unique=True)
+    amount = db.Column(db.Float, nullable=False)
+    verification_source = db.Column(db.String(40), nullable=False, default='manual_admin')
+    note = db.Column(db.String(500), default='')
+    verified_by = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    verified_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    order = db.relationship(
+        'Order',
+        backref=db.backref('payment_verifications', lazy=True, cascade='all, delete-orphan'),
+    )
+    admin = db.relationship('AdminUser')
+
+    def to_dict(self, include_admin_details=False):
+        data = {
+            'id': self.id,
+            'payment_method': self.payment_method,
+            'payment_reference': self.payment_reference,
+            'amount': float(self.amount),
+            'verification_source': self.verification_source,
+            'note': self.note or '',
+            'verified_at': self.verified_at.isoformat() if self.verified_at else None,
+        }
+        if include_admin_details:
+            data['verified_by'] = self.verified_by
+            data['verified_by_name'] = self.admin.full_name if self.admin else None
+        return data
 
 
 class DeliveryZone(db.Model):
@@ -625,6 +700,7 @@ class Deal(db.Model):
     is_active = db.Column(db.Boolean, default=True)
     is_featured = db.Column(db.Boolean, default=False)
     display_order = db.Column(db.Integer, default=0)
+    display_location = db.Column(db.String(40), nullable=False, default='deals')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -656,6 +732,7 @@ class Deal(db.Model):
             'is_active': bool(self.is_active),
             'is_featured': bool(self.is_featured),
             'display_order': self.display_order or 0,
+            'display_location': self.display_location or 'deals',
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }

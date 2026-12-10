@@ -10,16 +10,31 @@ from app.extensions import db
 from app.models import (
     DeliveryDestination,
     DeliveryZone,
+    LegalAcceptance,
     Order,
     OrderItem,
+    OrderPaymentVerification,
     OrderStatusUpdate,
     Product,
     Sale,
     SaleItem,
     StockMovement,
+    WalletAccount,
+    WalletTransaction,
 )
 from app.models import ProductVariation
+from app.loyalty_redemptions import (
+    LoyaltyRedemptionError,
+    apply_points_to_order,
+    customer_from_request,
+)
 from app.routes.auth import get_authenticated_admin
+from app.routes.legal import (
+    PRIVACY_VERSION,
+    TERMS_VERSION,
+    _session_hash,
+)
+from app.phone_numbers import normalize_kenyan_phone
 
 orders_bp = Blueprint('orders', __name__, url_prefix='/api')
 
@@ -41,6 +56,19 @@ def create_order():
     if not items:
         return jsonify({'error': 'Order must include at least one item.'}), 400
 
+    session_hash = _session_hash(payload.get('session_id'))
+    if session_hash is None:
+        return jsonify({'error': 'A valid browser session identifier is required.'}), 400
+    terms_accepted = LegalAcceptance.query.filter_by(
+        session_hash=session_hash,
+        consent_type='terms',
+        policy_version=TERMS_VERSION,
+    ).first()
+    if terms_accepted is None:
+        return jsonify({'error': 'Accept the current Terms and Conditions before placing an order.'}), 428
+    if payload.get('privacy_acknowledged') is not True:
+        return jsonify({'error': 'Confirm the Privacy Policy before placing an order.'}), 400
+
     idempotency_key = str(payload.get('idempotency_key') or '').strip()
     if len(idempotency_key) > 100:
         return jsonify({'error': 'Idempotency key must be 100 characters or fewer.'}), 400
@@ -57,10 +85,33 @@ def create_order():
     name = str(customer.get('name') or customer.get('full_name') or '').strip()
     phone = str(customer.get('phone') or customer.get('mobile') or '').strip()
     email = str(customer.get('email') or '').strip()
-    if not name or not phone or not email:
-        return jsonify({'error': 'Customer name, phone, and email are required.'}), 400
-    if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
+    if not name or not phone:
+        return jsonify({'error': 'Customer name and phone are required.'}), 400
+    if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
         return jsonify({'error': 'Enter a valid email address.'}), 400
+
+    raw_points = payload.get('loyalty_points', 0)
+    if isinstance(raw_points, bool):
+        return jsonify({'error': 'Loyalty points must be a non-negative integer.'}), 400
+    try:
+        loyalty_points = int(raw_points or 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Loyalty points must be a non-negative integer.'}), 400
+    if loyalty_points < 0 or str(raw_points or 0).strip() != str(loyalty_points):
+        return jsonify({'error': 'Loyalty points must be a non-negative integer.'}), 400
+
+    use_prepaid_balance = payload.get('use_prepaid_balance', False)
+    if not isinstance(use_prepaid_balance, bool):
+        return jsonify({'error': 'use_prepaid_balance must be a boolean.'}), 400
+    rewards_customer = None
+    if loyalty_points > 0 or use_prepaid_balance:
+        rewards_customer = customer_from_request()
+        if (
+            rewards_customer is None
+            or not rewards_customer.is_active
+            or normalize_kenyan_phone(rewards_customer.phone) != normalize_kenyan_phone(phone)
+        ):
+            return jsonify({'error': 'Sign in with the customer account linked to this mobile number to use rewards or prepaid funds.'}), 401
 
     subtotal = 0.0
     prepared_items = []
@@ -123,6 +174,11 @@ def create_order():
     destination_type = destination.type
     destination_address = destination.address
     additional_location_details = str(payload.get('additional_location_details') or customer.get('instructions') or '')
+    building_location_details = str(
+        payload.get('building_location_details')
+        or customer.get('building_location_details')
+        or ''
+    ).strip()
     dispatch_hub = zone.dispatch_hub or ''
     delivery_area = str(payload.get('delivery_area') or customer.get('location') or (zone.name if zone else 'Nairobi') or 'Nairobi')
 
@@ -144,6 +200,7 @@ def create_order():
         destination_type=destination_type,
         destination_address=destination_address,
         additional_location_details=additional_location_details,
+        building_location_details=building_location_details,
         dispatch_hub=dispatch_hub,
         source='ONLINE',
         subtotal=subtotal,
@@ -164,6 +221,27 @@ def create_order():
         status='PENDING_CONFIRMATION',
         note='Order received',
     ))
+    db.session.add_all([
+        LegalAcceptance(
+            session_hash=session_hash,
+            order_id=order.id,
+            consent_type='privacy',
+            policy_version=PRIVACY_VERSION,
+        ),
+        LegalAcceptance(
+            session_hash=session_hash,
+            order_id=order.id,
+            consent_type='fish_bone_safety',
+            policy_version='1.0',
+        ),
+    ])
+
+    if loyalty_points:
+        try:
+            apply_points_to_order(rewards_customer, order, loyalty_points)
+        except LoyaltyRedemptionError as error:
+            db.session.rollback()
+            return jsonify({'error': str(error)}), 400
 
     for item in prepared_items:
         product = item['product']
@@ -225,6 +303,42 @@ def create_order():
             reference_id=str(order.id),
             user_id='customer',
         ))
+
+    if use_prepaid_balance:
+        wallet = WalletAccount.query.filter_by(
+            customer_id=rewards_customer.id,
+        ).with_for_update().first()
+        if wallet is None or float(wallet.balance or 0) <= 0:
+            db.session.rollback()
+            return jsonify({'error': 'No available prepaid balance was found.'}), 400
+        wallet_payment = min(round(float(wallet.balance), 2), round(float(order.total), 2))
+        if wallet_payment <= 0:
+            db.session.rollback()
+            return jsonify({'error': 'There is no amount remaining to pay from your prepaid account.'}), 400
+        wallet.balance = round(float(wallet.balance) - wallet_payment, 2)
+        wallet.total_spent = round(float(wallet.total_spent or 0) + wallet_payment, 2)
+        wallet.updated_at = datetime.utcnow()
+        wallet_transaction = WalletTransaction(
+            account_id=wallet.id,
+            transaction_type='purchase_deduction',
+            amount=-wallet_payment,
+            balance_after=wallet.balance,
+            reference_type='order',
+            reference_id=str(order.id),
+            description=f'Prepaid payment for order {order.order_number}',
+            status='completed',
+        )
+        db.session.add(wallet_transaction)
+        db.session.flush()
+        db.session.add(OrderPaymentVerification(
+            order_id=order.id,
+            payment_method='Prepaid Account',
+            payment_reference=f'WALLET-{wallet_transaction.id}',
+            amount=wallet_payment,
+            verification_source='wallet_ledger',
+            note='Confirmed from the customer prepaid wallet ledger.',
+        ))
+        order.payment_status = 'PAID' if wallet_payment >= round(float(order.total), 2) else 'PARTIALLY_PAID'
 
     db.session.commit()
     return jsonify({'order': Order.query.get(order.id).to_dict()}), 201
@@ -302,7 +416,11 @@ def create_pos_sale():
 def list_orders():
     if not require_admin():
         return jsonify({'error': 'Unauthorized'}), 401
-    orders = [order.to_dict() for order in Order.query.options(joinedload(Order.items), joinedload(Order.status_updates)).order_by(Order.created_at.desc()).all()]
+    orders = [order.to_dict(include_admin_details=True) for order in Order.query.options(
+        joinedload(Order.items),
+        joinedload(Order.status_updates),
+        joinedload(Order.payment_verifications),
+    ).order_by(Order.created_at.desc()).all()]
     return jsonify({'orders': orders})
 
 

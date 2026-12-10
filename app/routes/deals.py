@@ -5,7 +5,7 @@ from flask import Blueprint, jsonify, request
 
 from app.admin_deletions import delete_admin_record
 from app.extensions import db
-from app.models import Deal, Product
+from app.models import Deal, Offer, Product
 from app.routes.auth import get_authenticated_admin
 
 
@@ -26,10 +26,44 @@ def public_deals():
     now = datetime.utcnow()
     deals = Deal.query.filter(
         Deal.is_active.is_(True),
+        Deal.display_location == 'deals',
         db.or_(Deal.start_date.is_(None), Deal.start_date <= now),
         db.or_(Deal.end_date.is_(None), Deal.end_date >= now),
     ).order_by(Deal.display_order.asc(), Deal.id.desc()).all()
-    return jsonify({'deals': [deal.to_dict() for deal in deals]})
+    deal_rows = [deal.to_dict() for deal in deals]
+    offer_promotions = Offer.query.filter(
+        Offer.is_published.is_(True),
+        Offer.display_location == 'deals',
+        db.or_(Offer.start_date.is_(None), Offer.start_date <= now),
+        db.or_(Offer.expiry_date.is_(None), Offer.expiry_date >= now),
+    ).order_by(Offer.id.desc()).all()
+    for offer in offer_promotions:
+        product = Product.query.get(offer.product_id) if offer.product_id else None
+        deal_rows.append({
+            'id': -offer.id,
+            'title': offer.title,
+            'description': offer.description or '',
+            'image_url': offer.image_url or '',
+            'deal_type': 'promotion',
+            'product_ids': [offer.product_id] if offer.product_id else [],
+            'original_price': float(offer.original_price or 0),
+            'deal_price': float(offer.promo_price or 0),
+            'discount_amount': max(0.0, float(offer.original_price or 0) - float(offer.promo_price or 0)),
+            'discount_percentage': round(
+                max(0.0, float(offer.original_price or 0) - float(offer.promo_price or 0))
+                / float(offer.original_price) * 100,
+                2,
+            ) if float(offer.original_price or 0) > 0 else 0.0,
+            'discount_info': offer.badge or 'Offer',
+            'start_date': offer.start_date.isoformat() if offer.start_date else None,
+            'end_date': offer.expiry_date.isoformat() if offer.expiry_date else None,
+            'is_active': True,
+            'is_featured': False,
+            'display_order': 0,
+            'display_location': 'deals',
+            'product_name': product.name if product else None,
+        })
+    return jsonify({'deals': deal_rows})
 
 
 @deals_bp.route('/admin/deals', methods=['GET', 'POST'])
@@ -39,6 +73,9 @@ def manage_deals():
 
     if request.method == 'POST':
         payload = request.get_json(silent=True) or {}
+        display_location = str(payload.get('display_location') or 'deals').strip()
+        if display_location not in {'offers', 'deals'}:
+            return jsonify({'error': 'Display location must be Offers or Deals of the Week.'}), 400
         title = str(payload.get('title') or '').strip()
         if not title:
             return jsonify({'error': 'Deal title is required.'}), 400
@@ -65,6 +102,7 @@ def manage_deals():
             is_active=bool(payload.get('is_active', True)),
             is_featured=bool(payload.get('is_featured', False)),
             display_order=int(payload.get('display_order') or 0),
+            display_location=display_location,
         )
         db.session.add(deal)
         db.session.commit()
@@ -112,5 +150,10 @@ def manage_deal(deal_id):
         deal.is_featured = bool(payload['is_featured'])
     if 'display_order' in payload:
         deal.display_order = int(payload['display_order'] or 0)
+    if 'display_location' in payload:
+        display_location = str(payload.get('display_location') or '').strip()
+        if display_location not in {'offers', 'deals'}:
+            return jsonify({'error': 'Display location must be Offers or Deals of the Week.'}), 400
+        deal.display_location = display_location
     db.session.commit()
     return jsonify({'deal': deal.to_dict()})

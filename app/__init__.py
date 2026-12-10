@@ -42,6 +42,7 @@ from app.routes.categories import categories_bp
 from app.routes.blog import blog_bp
 from app.routes.customer_auth import customer_auth_bp
 from app.routes.loyalty import loyalty_bp
+from app.routes.legal import legal_bp
 from app.routes.wallet import wallet_bp
 
 
@@ -242,6 +243,7 @@ def ensure_schema_compatibility():
             'destination_type': 'ALTER TABLE orders ADD COLUMN destination_type VARCHAR(60)',
             'destination_address': 'ALTER TABLE orders ADD COLUMN destination_address VARCHAR(500)',
             'additional_location_details': "ALTER TABLE orders ADD COLUMN additional_location_details TEXT DEFAULT ''",
+            'building_location_details': "ALTER TABLE orders ADD COLUMN building_location_details TEXT DEFAULT ''",
             'dispatch_hub': 'ALTER TABLE orders ADD COLUMN dispatch_hub VARCHAR(500)',
         }.items():
             if column_name not in order_columns:
@@ -250,6 +252,17 @@ def ensure_schema_compatibility():
         for order in Order.query.filter(Order.tracking_number.is_(None)).all():
             order.tracking_number = f"PAZ-{order.created_at.strftime('%Y%m%d') if order.created_at else datetime.utcnow().strftime('%Y%m%d')}-{order.id:06d}"
         db.session.commit()
+
+    for table_name, column_name, ddl in (
+        ('order_status_updates', 'admin_id', 'ALTER TABLE order_status_updates ADD COLUMN admin_id INTEGER REFERENCES admin_users(id)'),
+        ('offers', 'display_location', "ALTER TABLE offers ADD COLUMN display_location VARCHAR(40) NOT NULL DEFAULT 'offers'"),
+        ('deals', 'display_location', "ALTER TABLE deals ADD COLUMN display_location VARCHAR(40) NOT NULL DEFAULT 'deals'"),
+    ):
+        if table_name in tables:
+            columns = {column['name'] for column in inspector.get_columns(table_name)}
+            if column_name not in columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
 
     if 'delivery_zones' in tables:
         zone_columns = {column['name'] for column in inspector.get_columns('delivery_zones')}
@@ -1004,6 +1017,7 @@ def create_app():
     app.register_blueprint(blog_bp)
     app.register_blueprint(customer_auth_bp)
     app.register_blueprint(loyalty_bp)
+    app.register_blueprint(legal_bp)
     app.register_blueprint(wallet_bp)
 
     @app.route('/api/health')

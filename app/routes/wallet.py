@@ -1,5 +1,5 @@
 from datetime import datetime
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func
@@ -7,7 +7,15 @@ from sqlalchemy import update
 
 from app.extensions import db
 from app.models import (
-    WalletAccount, WalletTransaction, RechargeRequest, Customer, LoyaltyAccount, LoyaltyTransaction, LoyaltySettings, Order
+    Customer,
+    LoyaltyAccount,
+    LoyaltySettings,
+    LoyaltyTransaction,
+    Order,
+    OrderPaymentVerification,
+    RechargeRequest,
+    WalletAccount,
+    WalletTransaction,
 )
 from app.loyalty_redemptions import customer_from_request
 from app.routes.auth import get_authenticated_admin
@@ -171,6 +179,8 @@ def admin_approve_recharge(recharge_id):
 
     payload = request.get_json(silent=True) or {}
     admin_note = str(payload.get('admin_note', '')).strip()
+    if payload.get('confirm_receipt') is not True:
+        return jsonify({'error': 'Confirm the top-up payment was received before approving it.'}), 400
 
     recharge = RechargeRequest.query.get_or_404(recharge_id)
     if recharge.status != 'pending':
@@ -378,7 +388,13 @@ def deduct_wallet():
 
     payload = request.get_json(silent=True) or {}
     order_id = payload.get('order_id')
-    amount = float(payload.get('amount', 0) or 0)
+    try:
+        amount_value = Decimal(str(payload.get('amount', 0) or 0)).quantize(Decimal('0.01'))
+    except (InvalidOperation, TypeError, ValueError):
+        return jsonify({'error': 'Enter a valid payment amount.'}), 400
+    if not amount_value.is_finite():
+        return jsonify({'error': 'Enter a valid payment amount.'}), 400
+    amount = float(amount_value)
 
     if not order_id:
         return jsonify({'error': 'Order ID is required.'}), 400
@@ -388,11 +404,19 @@ def deduct_wallet():
     order = Order.query.filter_by(id=order_id).with_for_update().first()
     if not order:
         return jsonify({'error': 'Order not found.'}), 404
+    if normalize_kenyan_phone(order.customer_phone) != normalize_kenyan_phone(customer.phone):
+        return jsonify({'error': 'This order does not belong to the signed-in customer.'}), 403
+    if str(order.order_status or '').upper() in {'CANCELLED', 'CANCELED'}:
+        return jsonify({'error': 'A cancelled order cannot be paid from a prepaid account.'}), 400
 
     wallet = WalletAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
     if not wallet:
         return jsonify({'error': 'No wallet account found.'}), 404
 
+    amount_paid = sum(float(payment.amount or 0) for payment in order.payment_verifications)
+    amount_due = max(0.0, round(float(order.total or 0) - amount_paid, 2))
+    if amount > amount_due:
+        return jsonify({'error': f'Payment cannot exceed the remaining balance of KSh {amount_due:,.2f}.'}), 400
     if wallet.balance < amount:
         return jsonify({'error': f'Insufficient wallet balance. Available: KSh {wallet.balance:,.2f}'}), 400
 
@@ -421,6 +445,17 @@ def deduct_wallet():
         status='completed',
     )
     db.session.add(wallet_tx)
+    db.session.flush()
+    db.session.add(OrderPaymentVerification(
+        order_id=order.id,
+        payment_method='Prepaid Account',
+        payment_reference=f'WALLET-{wallet_tx.id}',
+        amount=amount,
+        verification_source='wallet_ledger',
+        note='Confirmed from the customer prepaid wallet ledger.',
+    ))
+    new_amount_paid = round(amount_paid + amount, 2)
+    order.payment_status = 'PAID' if new_amount_paid >= round(float(order.total or 0), 2) else 'PARTIALLY_PAID'
 
     points_earned = calculate_loyalty_points(amount)
     if points_earned > 0:
