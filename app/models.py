@@ -314,6 +314,7 @@ class Order(db.Model):
     idempotency_key = db.Column(db.String(100), index=True)
     customer_name = db.Column(db.String(200))
     customer_phone = db.Column(db.String(80), index=True)
+    customer_email = db.Column(db.String(200))
     delivery_area = db.Column(db.String(100), default='Nairobi')
     delivery_address = db.Column(db.String(200))
     delivery_zone = db.Column(db.String(200))
@@ -420,6 +421,7 @@ class DeliveryZone(db.Model):
     __tablename__ = 'delivery_zones'
 
     id = db.Column(db.Integer, primary_key=True)
+    code = db.Column(db.String(40), unique=True, nullable=True)
     name = db.Column(db.String(200), nullable=False, index=True)
     fee_kes = db.Column(db.Float, default=0.0, nullable=False)
     minimum_order_amount = db.Column(db.Float, default=0.0, nullable=False)
@@ -433,6 +435,7 @@ class DeliveryZone(db.Model):
     def to_dict(self):
         return {
             'id': self.id,
+            'code': self.code,
             'name': self.name,
             'fee_kes': float(self.fee_kes),
             'minimum_order_amount': float(self.minimum_order_amount or 0),
@@ -448,6 +451,7 @@ class DeliveryDestination(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     zone_id = db.Column(db.Integer, db.ForeignKey('delivery_zones.id'), nullable=False, index=True)
+    fee_kes = db.Column(db.Float, nullable=True)
     name = db.Column(db.String(200), nullable=False, index=True)
     type = db.Column(db.String(60), nullable=False, default='apartment')
     corridor = db.Column(db.String(80), default='')
@@ -462,6 +466,11 @@ class DeliveryDestination(db.Model):
         return {
             'id': self.id,
             'zone_id': self.zone_id,
+            'fee_kes': float(
+                self.fee_kes
+                if self.fee_kes is not None
+                else (self.zone.fee_kes if self.zone else 0)
+            ),
             'name': self.name,
             'type': self.type,
             'corridor': self.corridor,

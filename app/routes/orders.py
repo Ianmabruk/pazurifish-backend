@@ -1,6 +1,9 @@
 from datetime import datetime
+import re
+from uuid import uuid4
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import text, update
 from sqlalchemy.orm import joinedload
 
 from app.extensions import db
@@ -21,16 +24,6 @@ from app.routes.auth import get_authenticated_admin
 orders_bp = Blueprint('orders', __name__, url_prefix='/api')
 
 
-def next_order_number():
-    count = Order.query.count() + 1
-    return f"PF-{datetime.utcnow().strftime('%Y%m%d')}-{count:05d}"
-
-
-def next_tracking_number():
-    count = Order.query.count() + 1
-    return f"PAZ-{datetime.utcnow().strftime('%Y%m%d')}-{count:06d}"
-
-
 def next_receipt_number():
     count = Sale.query.count() + 1
     return f"POS-{datetime.utcnow().strftime('%Y%m%d')}-{count:05d}"
@@ -49,6 +42,13 @@ def create_order():
         return jsonify({'error': 'Order must include at least one item.'}), 400
 
     idempotency_key = str(payload.get('idempotency_key') or '').strip()
+    if len(idempotency_key) > 100:
+        return jsonify({'error': 'Idempotency key must be 100 characters or fewer.'}), 400
+    if idempotency_key and db.engine.dialect.name == 'postgresql':
+        db.session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('pazuri_order:' || :key)::bigint)"),
+            {'key': idempotency_key},
+        )
     if idempotency_key:
         existing = Order.query.filter_by(idempotency_key=idempotency_key).first()
         if existing:
@@ -56,8 +56,11 @@ def create_order():
 
     name = str(customer.get('name') or customer.get('full_name') or '').strip()
     phone = str(customer.get('phone') or customer.get('mobile') or '').strip()
-    if not name or not phone:
-        return jsonify({'error': 'Customer name and phone are required.'}), 400
+    email = str(customer.get('email') or '').strip()
+    if not name or not phone or not email:
+        return jsonify({'error': 'Customer name, phone, and email are required.'}), 400
+    if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
+        return jsonify({'error': 'Enter a valid email address.'}), 400
 
     subtotal = 0.0
     prepared_items = []
@@ -83,7 +86,7 @@ def create_order():
                 return jsonify({'error': 'The selected product variation is not available.'}), 400
             if quantity > variation.stock_quantity:
                 return jsonify({'error': f"Only {variation.stock_quantity} units of {variation.name} are available."}), 400
-        unit_price = float(variation.selling_price if variation is not None else item.get('price', product.selling_price))
+        unit_price = float(variation.selling_price if variation is not None else product.selling_price)
         line_total = unit_price * quantity
         subtotal += line_total
         prepared_items.append({
@@ -100,34 +103,40 @@ def create_order():
     destination_id = payload.get('destination_id')
     destination = None
     zone = None
-    delivery_fee = 0.0
-    if destination_id is not None:
-        try:
-            destination = db.session.get(DeliveryDestination, int(destination_id))
-        except (TypeError, ValueError):
-            destination = None
-        if destination is None or not destination.is_active:
-            destination = None
-    if destination is not None:
-        zone = destination.zone
-        delivery_fee = float(zone.fee_kes) if zone and zone.is_active else 0.0
+    if destination_id is None:
+        return jsonify({'error': 'Select a recognized delivery landmark.'}), 400
+    try:
+        destination = db.session.get(DeliveryDestination, int(destination_id))
+    except (TypeError, ValueError):
+        destination = None
+    if destination is None or not destination.is_active:
+        return jsonify({'error': 'Selected delivery landmark is not recognized or is unavailable.'}), 400
+    zone = destination.zone
+    if zone is None or not zone.is_active:
+        return jsonify({'error': 'Selected delivery landmark is not in an active delivery zone.'}), 400
+    delivery_fee = float(
+        destination.fee_kes if destination.fee_kes is not None else zone.fee_kes
+    )
 
-    delivery_zone = str(payload.get('delivery_zone') or (zone.name if zone else '') or '')
-    destination_name = str(payload.get('destination_name') or (destination.name if destination else '') or '')
-    destination_type = str(payload.get('destination_type') or (destination.type if destination else '') or '')
-    destination_address = str(payload.get('destination_address') or (destination.address if destination else '') or customer.get('address') or customer.get('delivery_address') or '')
+    delivery_zone = zone.name
+    destination_name = destination.name
+    destination_type = destination.type
+    destination_address = destination.address
     additional_location_details = str(payload.get('additional_location_details') or customer.get('instructions') or '')
-    dispatch_hub = str(payload.get('dispatch_hub') or (zone.dispatch_hub if zone else '') or '')
+    dispatch_hub = zone.dispatch_hub or ''
     delivery_area = str(payload.get('delivery_area') or customer.get('location') or (zone.name if zone else 'Nairobi') or 'Nairobi')
 
     total = round(subtotal + delivery_fee - discount, 2)
 
+    order_time = datetime.utcnow()
+    temporary_order_number = f'TMP-{uuid4().hex}'
     order = Order(
-        order_number=next_order_number(),
-        tracking_number=next_tracking_number(),
+        order_number=temporary_order_number,
+        tracking_number=temporary_order_number,
         idempotency_key=idempotency_key or None,
         customer_name=name,
         customer_phone=phone,
+        customer_email=email,
         delivery_area=delivery_area,
         delivery_address=destination_address,
         delivery_zone=delivery_zone,
@@ -144,9 +153,12 @@ def create_order():
         order_status='PENDING_CONFIRMATION',
         payment_status='PENDING',
         whatsapp_status='PENDING',
+        created_at=order_time,
     )
     db.session.add(order)
     db.session.flush()
+    order.order_number = f"PF-{order_time.strftime('%Y%m%d')}-{order.id:05d}"
+    order.tracking_number = f"PAZ-{order_time.strftime('%Y%m%d')}-{order.id:06d}"
     db.session.add(OrderStatusUpdate(
         order_id=order.id,
         status='PENDING_CONFIRMATION',
@@ -155,28 +167,59 @@ def create_order():
 
     for item in prepared_items:
         product = item['product']
+        quantity = item['quantity']
+        product_update = db.session.execute(
+            update(Product)
+            .where(
+                Product.id == product.id,
+                Product.is_available.is_(True),
+                Product.stock_quantity >= quantity,
+            )
+            .values(stock_quantity=Product.stock_quantity - quantity)
+            .returning(Product.stock_quantity)
+            .execution_options(synchronize_session=False)
+        )
+        stock_after = product_update.scalar_one_or_none()
+        if stock_after is None:
+            db.session.rollback()
+            return jsonify({'error': f"Stock for {product.name} changed. Please review your cart and try again."}), 409
+
+        variation = item['variation']
+        if variation is not None:
+            variation_update = db.session.execute(
+                update(ProductVariation)
+                .where(
+                    ProductVariation.id == variation.id,
+                    ProductVariation.product_id == product.id,
+                    ProductVariation.is_active.is_(True),
+                    ProductVariation.stock_quantity >= quantity,
+                )
+                .values(stock_quantity=ProductVariation.stock_quantity - quantity)
+                .returning(ProductVariation.stock_quantity)
+                .execution_options(synchronize_session=False)
+            )
+            if variation_update.scalar_one_or_none() is None:
+                db.session.rollback()
+                return jsonify({'error': f"Stock for {variation.name} changed. Please review your cart and try again."}), 409
+
         db.session.add(OrderItem(
             order_id=order.id,
             product_id=product.id,
             product_name=product.name,
-            quantity=item['quantity'],
+            quantity=quantity,
             unit_price=item['unit_price'],
             total_price=item['line_total'],
-            variation_id=item['variation'].id if item['variation'] else None,
-            variation_name=item['variation'].name if item['variation'] else None,
+            variation_id=variation.id if variation else None,
+            variation_name=variation.name if variation else None,
         ))
-        before_stock = product.stock_quantity
-        product.stock_quantity = max(0, before_stock - item['quantity'])
-        if item['variation']:
-            item['variation'].stock_quantity = max(0, item['variation'].stock_quantity - item['quantity'])
         db.session.add(StockMovement(
             product_id=product.id,
             product_sku=product.sku,
             product_name=product.name,
             movement_type='sale',
-            quantity_before=before_stock,
-            quantity_changed=-item['quantity'],
-            quantity_after=product.stock_quantity,
+            quantity_before=stock_after + quantity,
+            quantity_changed=-quantity,
+            quantity_after=stock_after,
             reason='online-order',
             reference_type='order',
             reference_id=str(order.id),

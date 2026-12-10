@@ -9,7 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
-from app.category_names import FISH_AND_CRAFT_KITCHEN, canonical_category_name
+from app.category_names import APPROVED_CATEGORY_NAMES, FISH_AND_CRAFT_KITCHEN, FISH_BUTCHERIES, canonical_category_name
 from app.extensions import db
 from app.media_uploads import ImageUploadError, upload_image_file
 from app.models import Category, Product, ProductVariation
@@ -99,6 +99,7 @@ def category_id_for_name(name: str):
     if exact_match is not None:
         return exact_match
     aliases = {
+        FISH_BUTCHERIES.lower(): ('fish butchery', 'fish butcheries', 'raw fish', 'raw fish butchery'),
         'others': ('others', 'other'),
         'other': ('others', 'other'),
         FISH_AND_CRAFT_KITCHEN.lower(): ('fish and craft kitchen', 'fish and kitchen', 'kitchen'),
@@ -115,6 +116,8 @@ def make_product(payload: dict) -> Product:
     unit = canonical_unit(payload.get('unit') or '')
     if not name or not category or not unit:
         raise ValueError('Product name, category, and unit are required.')
+    if category not in APPROVED_CATEGORY_NAMES:
+        raise ValueError('Choose one of the four approved product categories.')
     try:
         selling_price = float(payload.get('selling_price'))
         stock_value = payload.get('stock_quantity') or 0
@@ -230,7 +233,7 @@ def manage_product(product_id):
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
     product.category = canonical_category_name(payload.get('category', product.category))
-    if product.category not in {'Fish Butcheries', 'Fish and Craft Kitchen', 'Combos', 'Others'}:
+    if product.category not in APPROVED_CATEGORY_NAMES:
         raise ValueError('Invalid product category.')
     try:
         if 'selling_price' in payload:

@@ -63,6 +63,8 @@ def delivery_price():
         zone = db.session.get(DeliveryZone, zone_id)
         if zone is None or not zone.is_active:
             return jsonify({'error': 'Zone not found.'}), 404
+        if zone.code == 'zone-3':
+            return jsonify({'error': 'Select a delivery landmark to calculate the correct Zone 3 tier fee.'}), 400
     else:
         return jsonify({'error': 'destination_id or zone_id is required.'}), 400
 
@@ -72,7 +74,11 @@ def delivery_price():
     return jsonify({
         'zone_id': zone.id,
         'zone_name': zone.name,
-        'fee_kes': float(zone.fee_kes),
+        'fee_kes': float(
+            destination.fee_kes
+            if destination and destination.fee_kes is not None
+            else zone.fee_kes
+        ),
         'dispatch_hub': zone.dispatch_hub,
         'destination_id': destination.id if destination else None,
         'destination_name': destination.name if destination else None,

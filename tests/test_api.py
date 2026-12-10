@@ -15,7 +15,7 @@ os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
 from app import create_app, ensure_schema_compatibility, migrate_fish_kraft_category_name
-from app.category_names import reconcile_approved_categories
+from app.category_names import APPROVED_CATEGORY_NAMES, reconcile_approved_categories
 import app.business_reset as business_reset
 import app.routes.products as product_routes
 from app.config import Config
@@ -150,6 +150,46 @@ def test_category_reconciliation_archives_old_category_rows_without_deleting_the
         assert saved_product.category_id == others_category.id
 
 
+def test_category_reconciliation_maps_plural_fish_butchery_without_losing_products():
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        canonical_category = Category.query.filter_by(name='Fish Butchery').one()
+        legacy_category = Category(
+            name='Fish Butcheries',
+            slug='fish-butcheries-legacy',
+            is_active=True,
+            show_on_homepage=True,
+        )
+        db.session.add(legacy_category)
+        db.session.flush()
+        product = Product(
+            name='Legacy plural category product',
+            description='',
+            category='Fish Butcheries',
+            category_id=legacy_category.id,
+            selling_price=100,
+        )
+        db.session.add(product)
+        db.session.commit()
+        legacy_category_id = legacy_category.id
+        product_id = product.id
+        canonical_category_id = canonical_category.id
+
+        reconcile_approved_categories(db)
+
+        saved_product = db.session.get(Product, product_id)
+        archived_category = db.session.get(Category, legacy_category_id)
+        active_categories = Category.query.filter_by(is_active=True).order_by(Category.display_order).all()
+        assert saved_product is not None
+        assert saved_product.category == 'Fish Butchery'
+        assert saved_product.category_id == canonical_category_id
+        assert archived_category is not None
+        assert archived_category.is_active is False
+        assert [category.name for category in active_categories] == list(APPROVED_CATEGORY_NAMES)
+    assert [category['name'] for category in client.get('/api/categories').get_json()['categories']] == list(APPROVED_CATEGORY_NAMES)
+
+
 def test_product_deletion_preflights_are_public_but_mutations_require_auth():
     app = create_app()
     client = app.test_client()
@@ -244,16 +284,21 @@ def test_product_list_endpoint():
 def test_order_creation_calculates_subtotal_and_reference():
     app = create_app()
     client = app.test_client()
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Langata Apartments'
+    )
 
     response = client.post(
         '/api/orders',
         json={
             'items': [
-                {'product_id': 1, 'name': 'Fresh Whole Tilapia', 'price': 650, 'quantity': 2},
-                {'product_id': 2, 'name': 'Fresh Juice', 'price': 250, 'quantity': 1},
+                {'product_id': 1, 'name': 'Fresh Whole Tilapia', 'price': 1, 'quantity': 2},
+                {'product_id': 2, 'name': 'Fresh Juice', 'price': 1, 'quantity': 1},
             ],
             'delivery_area': 'Langata',
-            'customer': {'name': 'Jane', 'phone': '+254700000001'},
+            'destination_id': destination['id'],
+            'customer': {'name': 'Jane', 'phone': '+254700000001', 'email': 'jane@example.com'},
         },
     )
 
@@ -263,6 +308,118 @@ def test_order_creation_calculates_subtotal_and_reference():
     assert payload['delivery_area'] == 'Langata'
     assert 'order_number' in payload
     assert payload['status'] == 'PENDING_CONFIRMATION'
+    assert len(payload['items']) == 2
+
+
+def test_repeated_order_idempotency_key_does_not_decrement_stock_twice():
+    app = create_app()
+    client = app.test_client()
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Langata Apartments'
+    )
+    with app.app_context():
+        initial_stock = db.session.get(Product, 1).stock_quantity
+
+    payload = {
+        'idempotency_key': 'same-online-order',
+        'items': [{'product_id': 1, 'quantity': 1, 'price': 1}],
+        'destination_id': destination['id'],
+        'customer': {'name': 'Jane', 'phone': '+254700000001', 'email': 'jane@example.com'},
+    }
+    created = client.post('/api/orders', json=payload)
+    repeated = client.post('/api/orders', json=payload)
+
+    assert created.status_code == 201
+    assert repeated.status_code == 200
+    assert repeated.get_json()['duplicate'] is True
+    assert repeated.get_json()['order']['id'] == created.get_json()['order']['id']
+    with app.app_context():
+        assert Order.query.filter_by(idempotency_key='same-online-order').count() == 1
+        assert db.session.get(Product, 1).stock_quantity == initial_stock - 1
+
+
+def test_order_stock_conflict_rolls_back_prior_decrements():
+    app = create_app()
+    client = app.test_client()
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Langata Apartments'
+    )
+    with app.app_context():
+        product = db.session.get(Product, 1)
+        product.stock_quantity = 1
+        db.session.commit()
+
+    response = client.post('/api/orders', json={
+        'items': [
+            {'product_id': 1, 'quantity': 1},
+            {'product_id': 1, 'quantity': 1},
+        ],
+        'destination_id': destination['id'],
+        'customer': {'name': 'Jane', 'phone': '+254700000001', 'email': 'jane@example.com'},
+    })
+
+    assert response.status_code == 409
+    with app.app_context():
+        assert db.session.get(Product, 1).stock_quantity == 1
+        assert Order.query.count() == 0
+
+
+def test_zone_3_tier_fees_are_selected_from_recognized_landmark():
+    app = create_app()
+    client = app.test_client()
+    zones = client.get('/api/delivery/zones').get_json()['zones']
+    zone = next(zone for zone in zones if zone.get('code') == 'zone-3')
+    destinations = client.get(
+        f"/api/delivery/destinations?zone_id={zone['id']}"
+    ).get_json()['destinations']
+    by_name = {destination['name']: destination for destination in destinations}
+
+    expected_fees = {
+        'Pangani': 300,
+        'Garden City Mall': 300,
+        'Roysambu': 400,
+        'TRM - Thika Road Mall': 400,
+        'Kahawa West': 400,
+        'Ruiru Town': 500,
+        'Tatu City': 500,
+        'Juja Town': 500,
+    }
+    for name, expected_fee in expected_fees.items():
+        destination = by_name[name]
+        assert destination['fee_kes'] == expected_fee
+        price = client.get(f"/api/delivery/price?destination_id={destination['id']}")
+        assert price.status_code == 200
+        assert price.get_json()['fee_kes'] == expected_fee
+
+    assert client.get('/api/delivery/price?destination_id=999999').status_code == 404
+    assert client.get(f"/api/delivery/price?zone_id={zone['id']}").status_code == 400
+
+
+def test_order_uses_destination_fee_and_rejects_unrecognized_location():
+    app = create_app()
+    client = app.test_client()
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Roysambu'
+    )
+    payload = {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'destination_id': destination['id'],
+        'delivery_fee': 1,
+        'customer': {'name': 'Jane', 'phone': '+254700000001', 'email': 'jane@example.com'},
+    }
+
+    response = client.post('/api/orders', json=payload)
+    assert response.status_code == 201
+    assert response.get_json()['order']['delivery_fee'] == 400
+    assert response.get_json()['order']['total'] == response.get_json()['order']['subtotal'] + 400
+
+    payload['destination_id'] = 999999
+    invalid = client.post('/api/orders', json=payload)
+    assert invalid.status_code == 400
+    assert 'landmark' in invalid.get_json()['error'].lower()
 
 
 def test_hero_and_offer_endpoints_expose_content():
@@ -283,7 +440,7 @@ def test_shop_categories_have_at_least_three_purchasable_products_and_hero_rotat
     client = app.test_client()
 
     products = client.get('/api/products').get_json()['products']
-    for category in ('Fish Butcheries', 'Fish and Craft Kitchen', 'Combos', 'Others'):
+    for category in ('Fish Butchery', 'Fish and Craft Kitchen', 'Combos', 'Others'):
         category_products = [product for product in products if product['category'] == category]
         assert len(category_products) >= 1
         assert all(not product['demo_only'] for product in category_products)
@@ -339,6 +496,10 @@ def test_shop_categories_have_at_least_three_purchasable_products_and_hero_rotat
 def test_seeded_category_products_can_be_ordered():
     app = create_app()
     client = app.test_client()
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Langata Apartments'
+    )
     product = next(
         product for product in client.get('/api/products').get_json()['products']
         if product['category'] == 'Combos'
@@ -348,7 +509,8 @@ def test_seeded_category_products_can_be_ordered():
         '/api/orders',
         json={
             'items': [{'product_id': product['id'], 'quantity': 1}],
-            'customer': {'name': 'Jane Doe', 'phone': '+254700000001'},
+            'destination_id': destination['id'],
+            'customer': {'name': 'Jane Doe', 'phone': '+254700000001', 'email': 'jane@example.com'},
         },
     )
 
@@ -374,6 +536,44 @@ def test_admin_login_requires_valid_credentials():
     assert good_response.status_code == 200
     payload = good_response.get_json()
     assert 'token' in payload
+
+
+def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(full_name='Wallet Recharger', phone='254700000010')
+        db.session.add(customer)
+        db.session.flush()
+        wallet = WalletAccount(
+            customer_id=customer.id,
+            balance=25,
+            total_deposited=25,
+            total_spent=0,
+        )
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='RECHARGE-ONCE-TEST',
+        )
+        db.session.add_all([wallet, recharge])
+        db.session.commit()
+        recharge_id = recharge.id
+        wallet_id = wallet.id
+
+    url = f'/api/wallet/admin/recharges/{recharge_id}/approve'
+    approved = client.post(url, headers=headers, json={'admin_note': 'Verified'})
+    repeated = client.post(url, headers=headers, json={'admin_note': 'Verified again'})
+
+    assert approved.status_code == 200
+    assert repeated.status_code == 400
+    with app.app_context():
+        wallet = db.session.get(WalletAccount, wallet_id)
+        assert wallet.balance == 75
+        assert wallet.total_deposited == 75
+        assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == 1
+        assert db.session.get(RechargeRequest, recharge_id).status == 'approved'
 
 
 def test_latest_orders_requires_admin_and_reports_new_order_cursor(monkeypatch):
@@ -445,6 +645,10 @@ def test_product_detail_endpoint_uses_database_id():
 def test_order_reduces_stock_and_blocks_over_quantity():
     app = create_app()
     client = app.test_client()
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Langata Apartments'
+    )
 
     product_response = client.get('/api/products/1')
     product_before = product_response.get_json()['product']['stock_quantity']
@@ -453,7 +657,8 @@ def test_order_reduces_stock_and_blocks_over_quantity():
         '/api/orders',
         json={
             'items': [{'product_id': 1, 'quantity': 2, 'price': 650}],
-            'customer': {'name': 'Jane Doe', 'phone': '+254700000001'},
+            'destination_id': destination['id'],
+            'customer': {'name': 'Jane Doe', 'phone': '+254700000001', 'email': 'jane@example.com'},
         },
     )
     assert order_response.status_code == 201
@@ -465,7 +670,8 @@ def test_order_reduces_stock_and_blocks_over_quantity():
         '/api/orders',
         json={
             'items': [{'product_id': 1, 'quantity': 999, 'price': 650}],
-            'customer': {'name': 'Jane Doe', 'phone': '+254700000001'},
+            'destination_id': destination['id'],
+            'customer': {'name': 'Jane Doe', 'phone': '+254700000001', 'email': 'jane@example.com'},
         },
     )
     assert blocked_response.status_code == 400
@@ -833,6 +1039,54 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
         assert Product.query.filter_by(name='Product Without Image').first() is None
         assert Product.query.filter_by(name='Product With Failed Upload').first() is None
 
+
+def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    os.environ['ADMIN_PROVISION_TOKEN'] = 'category-product-provision-secret'
+    client.post(
+        '/api/auth/provision-admin',
+        headers={'X-Admin-Provision-Token': 'category-product-provision-secret'},
+        json={'email': 'ian@gmail.com', 'password': 'ChangeMe123!'},
+    )
+    login = client.post('/api/auth/login', json={
+        'email': 'ian@gmail.com',
+        'password': 'ChangeMe123!',
+    })
+    assert login.status_code == 200
+    headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+    monkeypatch.setattr(
+        product_routes,
+        'upload_image_file',
+        lambda image: f'https://example.test/{image.filename}',
+    )
+
+    for index, category_name in enumerate(APPROVED_CATEGORY_NAMES):
+        created = client.post('/api/admin/products', headers=headers, data={
+            'name': f'Category assignment sample {index}',
+            'category': category_name,
+            'selling_price': '100',
+            'unit': 'kg',
+            'stock_quantity': '2',
+            'image': (io.BytesIO(b'test image bytes'), f'category-{index}.png'),
+        }, content_type='multipart/form-data')
+        assert created.status_code == 201
+        product = created.get_json()['product']
+        with app.app_context():
+            category_id = Category.query.filter_by(name=category_name).one().id
+        assert product['category'] == category_name
+        assert product['category_id'] == category_id
+
+        updated = client.put(
+            f"/api/admin/products/{product['id']}",
+            headers=headers,
+            json={'category': category_name},
+        )
+        assert updated.status_code == 200
+        updated_product = updated.get_json()['product']
+        assert updated_product['category'] == category_name
+        assert updated_product['category_id'] == category_id
+
     invalid_image = client.post(
         '/api/admin/uploads',
         headers=headers,
@@ -877,10 +1131,15 @@ def test_admin_blog_draft_publish_edit_and_unpublish_workflow():
 def test_order_tracking_returns_sanitized_order_and_generated_tracking_number():
     app = create_app()
     client = app.test_client()
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Langata Apartments'
+    )
     created = client.post('/api/orders', json={
         'idempotency_key': 'frontend-tracking-test',
         'items': [{'product_id': 1, 'quantity': 1, 'price': 650}],
-        'customer': {'name': 'Private Customer', 'phone': '+254700000001'},
+        'destination_id': destination['id'],
+        'customer': {'name': 'Private Customer', 'phone': '+254700000001', 'email': 'private@example.com'},
     })
     assert created.status_code == 201
     order = created.get_json()['order']
@@ -1026,10 +1285,15 @@ def test_product_variation_is_saved_in_order_items():
         db.session.commit()
         variation_id = variation.id
         product_id = product.id
+    destination = next(
+        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
+        if destination['name'] == 'Langata Apartments'
+    )
 
     response = client.post('/api/orders', json={
         'items': [{'product_id': product_id, 'variation_id': variation_id, 'quantity': 2}],
-        'customer': {'name': 'Variation Customer', 'phone': '0712345678'},
+        'destination_id': destination['id'],
+        'customer': {'name': 'Variation Customer', 'phone': '0712345678', 'email': 'variation@example.com'},
     })
     assert response.status_code == 201
     order = response.get_json()['order']

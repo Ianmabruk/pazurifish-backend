@@ -20,6 +20,13 @@ from app.models import (
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation
 )
 from app.category_names import FISH_BUTCHERIES, FISH_AND_CRAFT_KITCHEN, reconcile_approved_categories
+from app.delivery_config import (
+    ZONE_3_BASE_FEE_KES,
+    ZONE_3_CODE,
+    ZONE_3_DISPATCH_HUB,
+    ZONE_3_NAME,
+    ZONE_3_TIERS,
+)
 
 from app.routes.admin import admin_bp, initialize_overview_baseline
 from app.routes.auth import auth_bp
@@ -229,6 +236,7 @@ def ensure_schema_compatibility():
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE orders ADD COLUMN idempotency_key VARCHAR(100)'))
         for column_name, ddl in {
+            'customer_email': 'ALTER TABLE orders ADD COLUMN customer_email VARCHAR(200)',
             'delivery_zone': 'ALTER TABLE orders ADD COLUMN delivery_zone VARCHAR(200)',
             'destination_name': 'ALTER TABLE orders ADD COLUMN destination_name VARCHAR(200)',
             'destination_type': 'ALTER TABLE orders ADD COLUMN destination_type VARCHAR(60)',
@@ -245,12 +253,22 @@ def ensure_schema_compatibility():
 
     if 'delivery_zones' in tables:
         zone_columns = {column['name'] for column in inspector.get_columns('delivery_zones')}
+        if 'code' not in zone_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE delivery_zones ADD COLUMN code VARCHAR(40)'))
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                'CREATE UNIQUE INDEX IF NOT EXISTS ix_delivery_zones_code ON delivery_zones (code)'
+            ))
         if 'minimum_order_amount' not in zone_columns:
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE delivery_zones ADD COLUMN minimum_order_amount FLOAT DEFAULT 0'))
 
     if 'delivery_destinations' in tables:
         dest_columns = {column['name'] for column in inspector.get_columns('delivery_destinations')}
+        if 'fee_kes' not in dest_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE delivery_destinations ADD COLUMN fee_kes FLOAT'))
         if 'corridor' not in dest_columns:
             with db.engine.begin() as conn:
                 conn.execute(text("ALTER TABLE delivery_destinations ADD COLUMN corridor VARCHAR(80) DEFAULT ''"))
@@ -373,6 +391,33 @@ def seed_delivery_locations(db):
     ]
     _upsert_destinations(db, zone2.id, zone2_destinations)
 
+    zone3 = DeliveryZone.query.filter_by(code=ZONE_3_CODE).first()
+    if zone3 is None:
+        zone3 = DeliveryZone.query.filter_by(name=ZONE_3_NAME).first()
+    if zone3 is None:
+        zone3 = DeliveryZone(
+            code=ZONE_3_CODE,
+            name=ZONE_3_NAME,
+            fee_kes=ZONE_3_BASE_FEE_KES,
+            dispatch_hub=ZONE_3_DISPATCH_HUB,
+            is_active=True,
+        )
+        db.session.add(zone3)
+        db.session.flush()
+    else:
+        zone3.code = ZONE_3_CODE
+        zone3.name = ZONE_3_NAME
+        zone3.fee_kes = ZONE_3_BASE_FEE_KES
+        zone3.dispatch_hub = ZONE_3_DISPATCH_HUB
+        zone3.is_active = True
+
+    zone3_destinations = [
+        (location, 'landmark', tier['name'], 'Thika Road Corridor', tier['fee_kes'])
+        for tier in ZONE_3_TIERS
+        for location in tier['locations']
+    ]
+    _upsert_destinations(db, zone3.id, zone3_destinations)
+
     db.session.commit()
 
 
@@ -386,11 +431,14 @@ def _upsert_destinations(db, zone_id, destinations):
         dest.name: dest
         for dest in DeliveryDestination.query.filter_by(zone_id=zone_id).all()
     }
-    for name, dtype, corridor, address in destinations:
+    for destination_data in destinations:
+        name, dtype, corridor, address = destination_data[:4]
+        fee_kes = destination_data[4] if len(destination_data) > 4 else None
         dest = existing.get(name)
         if dest is None:
             db.session.add(DeliveryDestination(
                 zone_id=zone_id,
+                fee_kes=fee_kes,
                 name=name,
                 type=dtype,
                 corridor=corridor,
@@ -398,6 +446,7 @@ def _upsert_destinations(db, zone_id, destinations):
                 is_active=True,
             ))
         else:
+            dest.fee_kes = fee_kes
             dest.type = dtype
             dest.corridor = corridor
             dest.address = address

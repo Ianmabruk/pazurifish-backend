@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_DOWN
 
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func
+from sqlalchemy import update
 
 from app.extensions import db
 from app.models import (
@@ -175,8 +176,29 @@ def admin_approve_recharge(recharge_id):
     if recharge.status != 'pending':
         return jsonify({'error': 'This recharge request has already been processed.'}), 400
 
+    now = datetime.utcnow()
+    claimed = db.session.execute(
+        update(RechargeRequest)
+        .where(
+            RechargeRequest.id == recharge_id,
+            RechargeRequest.status == 'pending',
+        )
+        .values(
+            status='approved',
+            admin_note=admin_note,
+            approved_by=admin.id,
+            approved_at=now,
+            updated_at=now,
+        )
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        return jsonify({'error': 'This recharge request has already been processed.'}), 400
+    db.session.refresh(recharge)
+
     customer = Customer.query.get(recharge.customer_id)
     if not customer:
+        db.session.rollback()
         return jsonify({'error': 'Customer not found.'}), 404
 
     wallet = WalletAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
@@ -185,14 +207,9 @@ def admin_approve_recharge(recharge_id):
         db.session.add(wallet)
         db.session.flush()
 
-    recharge.status = 'approved'
-    recharge.admin_note = admin_note
-    recharge.approved_by = admin.id
-    recharge.approved_at = datetime.utcnow()
-
     wallet.balance += recharge.amount
     wallet.total_deposited += recharge.amount
-    wallet.updated_at = datetime.utcnow()
+    wallet.updated_at = now
 
     wallet_tx = WalletTransaction(
         account_id=wallet.id,
@@ -224,10 +241,25 @@ def admin_reject_recharge(recharge_id):
     if recharge.status != 'pending':
         return jsonify({'error': 'This recharge request has already been processed.'}), 400
 
-    recharge.status = 'rejected'
-    recharge.admin_note = admin_note
-    recharge.approved_by = admin.id
-    recharge.approved_at = datetime.utcnow()
+    now = datetime.utcnow()
+    claimed = db.session.execute(
+        update(RechargeRequest)
+        .where(
+            RechargeRequest.id == recharge_id,
+            RechargeRequest.status == 'pending',
+        )
+        .values(
+            status='rejected',
+            admin_note=admin_note,
+            approved_by=admin.id,
+            approved_at=now,
+            updated_at=now,
+        )
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        return jsonify({'error': 'This recharge request has already been processed.'}), 400
+    db.session.refresh(recharge)
     db.session.commit()
 
     return jsonify({'recharge': recharge.to_dict()})

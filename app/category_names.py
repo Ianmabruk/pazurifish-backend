@@ -1,9 +1,9 @@
-FISH_BUTCHERIES = 'Fish Butcheries'
+FISH_BUTCHERIES = 'Fish Butchery'
 FISH_AND_CRAFT_KITCHEN = 'Fish and Craft Kitchen'
 
 def canonical_category_name(name: str) -> str:
     normalized = str(name or '').strip().lower()
-    if normalized in {'fish butchery', 'raw fish', 'raw fish butchery'}:
+    if normalized in {'fish butchery', 'fish butcheries', 'raw fish', 'raw fish butchery'}:
         return FISH_BUTCHERIES
     if normalized in {
         'fish and craft',
@@ -37,9 +37,18 @@ def reconcile_approved_categories(db):
     if Category.query.count() == 0 and Product.query.count() == 0:
         return
 
+    category_rows = Category.query.order_by(Category.id.asc()).all()
     approved = {}
     for display_order, name in enumerate(APPROVED_CATEGORY_NAMES):
-        category = Category.query.filter(db.func.lower(Category.name) == name.lower()).first()
+        candidates = [
+            row for row in category_rows
+            if canonical_category_name(row.name) == name
+        ]
+        category = next((row for row in candidates if row.name.lower() == name.lower()), None)
+        if category is None:
+            category = next((row for row in candidates if row.is_active), None)
+        if category is None and candidates:
+            category = candidates[0]
         if category is None:
             category = Category(
                 name=name,
@@ -51,16 +60,24 @@ def reconcile_approved_categories(db):
             )
             db.session.add(category)
             db.session.flush()
+            category_rows.append(category)
         else:
             category.name = name
             category.display_order = display_order
             category.is_active = True
             category.show_on_homepage = True
+            if not category.description:
+                category.description = next((row.description for row in candidates if row.description), '')
+            if not category.image_url:
+                category.image_url = next((row.image_url for row in candidates if row.image_url), '')
         approved[name] = category
 
+    categories_by_id = {category.id: category for category in category_rows}
     products = Product.query.all()
     for product in products:
         canonical_name = canonical_category_name(product.category)
+        if canonical_name not in approved and product.category_id in categories_by_id:
+            canonical_name = canonical_category_name(categories_by_id[product.category_id].name)
         if canonical_name not in approved:
             canonical_name = 'Others'
         product.category = canonical_name
@@ -73,14 +90,9 @@ def reconcile_approved_categories(db):
         elif unit in {'milliliter', 'milliliters', 'ml', 'per ml'}:
             product.unit = 'ml'
 
-    for category in Category.query.all():
-        if category.name not in approved:
-            replacement_name = canonical_category_name(category.name)
-            replacement_name = replacement_name if replacement_name in approved else 'Others'
-            Product.query.filter_by(category_id=category.id).update(
-                {Product.category_id: approved[replacement_name].id, Product.category: replacement_name},
-                synchronize_session=False,
-            )
+    approved_ids = {category.id for category in approved.values()}
+    for category in category_rows:
+        if category.id not in approved_ids:
             category.is_active = False
             category.show_on_homepage = False
 
