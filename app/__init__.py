@@ -468,13 +468,13 @@ def _upsert_destinations(db, zone_id, destinations):
 
 def migrate_fish_kraft_category_name():
     legacy_category = Category.query.filter(
-        db.func.lower(Category.name) == 'fish and kraft kitchen'
+        db.func.lower(Category.name) == 'fish and craft kitchen'
     ).first()
     canonical_category = Category.query.filter(
         db.func.lower(Category.name) == FISH_AND_CRAFT_KITCHEN.lower()
     ).first()
 
-    category = legacy_category or canonical_category
+    category = canonical_category or legacy_category
     if legacy_category and canonical_category and legacy_category.id != canonical_category.id:
         Product.query.filter_by(category_id=legacy_category.id).update(
             {Product.category_id: canonical_category.id},
@@ -489,6 +489,7 @@ def migrate_fish_kraft_category_name():
         Product.query.filter(
             Product.category_id.is_(None),
             db.func.lower(Product.category).in_({
+                'fish and craft kitchen',
                 'fish and kraft kitchen',
                 FISH_AND_CRAFT_KITCHEN.lower(),
             }),
@@ -499,6 +500,7 @@ def migrate_fish_kraft_category_name():
         Product.query.filter(
             (Product.category_id == category.id)
             | db.func.lower(Product.category).in_({
+                'fish and craft kitchen',
                 'fish and kraft kitchen',
                 FISH_AND_CRAFT_KITCHEN.lower(),
             })
@@ -509,6 +511,7 @@ def migrate_fish_kraft_category_name():
     else:
         Product.query.filter(
             db.func.lower(Product.category).in_({
+                'fish and craft kitchen',
                 'fish and kraft kitchen',
                 FISH_AND_CRAFT_KITCHEN.lower(),
             })

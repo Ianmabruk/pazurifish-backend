@@ -1,5 +1,5 @@
 FISH_BUTCHERIES = 'Fish Butchery'
-FISH_AND_CRAFT_KITCHEN = 'Fish and Craft Kitchen'
+FISH_AND_CRAFT_KITCHEN = 'Fish and Kraft Kitchen'
 
 def canonical_category_name(name: str) -> str:
     normalized = str(name or '').strip().lower()

@@ -78,10 +78,10 @@ def test_health_check():
 def test_fish_kraft_category_migration_preserves_category_id_and_product_references():
     app = create_app()
     with app.app_context():
-        canonical_category = Category.query.filter_by(name='Fish and Craft Kitchen').one()
+        canonical_category = Category.query.filter_by(name='Fish and Kraft Kitchen').one()
         legacy_category = Category(
-            name='Fish and Kraft Kitchen',
-            slug='fish-and-kraft-kitchen',
+            name='Fish and Craft Kitchen',
+            slug='fish-and-craft-kitchen',
             description='Existing category settings',
             display_order=7,
             is_active=True,
@@ -99,7 +99,7 @@ def test_fish_kraft_category_migration_preserves_category_id_and_product_referen
         duplicate_category_product = Product(
             name='Duplicate category product',
             description='',
-            category='Fish and Craft Kitchen',
+            category='Fish and Kraft Kitchen',
             category_id=canonical_category.id,
             selling_price=100,
         )
@@ -119,14 +119,14 @@ def test_fish_kraft_category_migration_preserves_category_id_and_product_referen
 
         saved_category = db.session.get(Category, legacy_category_id)
         assert saved_category is not None
-        assert saved_category.name == 'Fish and Kraft Kitchen'
+        assert saved_category.name == 'Fish and Craft Kitchen'
         assert saved_category.description == 'Existing category settings'
         assert saved_category.display_order == 7
         assert saved_category.is_active is False
         assert saved_category.show_on_homepage is False
-        assert db.session.get(Category, duplicate_category_id).name == 'Fish and Craft Kitchen'
+        assert db.session.get(Category, duplicate_category_id).name == 'Fish and Kraft Kitchen'
         saved_products = [db.session.get(Product, product_id) for product_id in product_ids]
-        assert all(product.category == 'Fish and Craft Kitchen' for product in saved_products)
+        assert all(product.category == 'Fish and Kraft Kitchen' for product in saved_products)
         assert all(product.category_id == duplicate_category_id for product in saved_products)
 
 def test_category_reconciliation_archives_old_category_rows_without_deleting_them():
