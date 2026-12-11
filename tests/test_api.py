@@ -1038,6 +1038,46 @@ def test_overview_reporting_baseline_persists_after_application_restart(monkeypa
         assert persisted_baseline.created_at == initial_timestamp
 
 
+def test_existing_catalog_is_not_reconciled_again_on_app_restart(tmp_path, monkeypatch):
+    database_path = tmp_path / 'existing-catalog.sqlite'
+    monkeypatch.setattr(Config, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{database_path}')
+
+    app = create_app()
+    with app.app_context():
+        kitchen = Category.query.filter_by(name='Fish and Kraft Kitchen').one()
+        kitchen.display_order = 41
+        kitchen.show_on_homepage = False
+        product = Product(
+            sku='TEST-LEGACY-KITCHEN-RESTART',
+            name='Legacy Kitchen Product',
+            description='Existing catalog record.',
+            category='Kitchen',
+            category_id=kitchen.id,
+            selling_price=900,
+            unit='per serving',
+            stock_quantity=5,
+            is_available=True,
+            serving_sizes='[]',
+        )
+        db.session.add(product)
+        db.session.commit()
+        product_id = product.id
+        kitchen_id = kitchen.id
+
+    restarted_app = create_app()
+    with restarted_app.app_context():
+        kitchen = db.session.get(Category, kitchen_id)
+        product = db.session.get(Product, product_id)
+        assert kitchen is not None
+        assert kitchen.name == 'Fish and Kraft Kitchen'
+        assert kitchen.display_order == 41
+        assert kitchen.show_on_homepage is False
+        assert product is not None
+        assert product.category == 'Kitchen'
+        assert product.category_id == kitchen_id
+        assert product.serving_sizes == '[]'
+
+
 def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
     app = create_app()
     client = app.test_client()
@@ -1072,12 +1112,14 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
         'is_available': 'true',
         'featured': 'true',
         'status': 'Active',
+        'selected_specifications': json.dumps(['Non-Spicy']),
         'serving_sizes': json.dumps(['2–3 People', '4–5 People']),
         'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'kitchen.png'),
     }, content_type='multipart/form-data')
     assert response.status_code == 201
     product = response.get_json()['product']
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
+    assert product['specifications'] == 'Non-Spicy'
     assert product['featured'] is True
     assert product['category'] == 'Fish and Kraft Kitchen'
 
@@ -1227,9 +1269,13 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
     )
 
     for index, category_name in enumerate(APPROVED_CATEGORY_NAMES):
+        with app.app_context():
+            category_id = Category.query.filter_by(name=category_name).one().id
         created = client.post('/api/admin/products', headers=headers, data={
             'name': f'Category assignment sample {index}',
             'category': category_name,
+            'category_id': str(category_id),
+            'selected_specifications': json.dumps(['Non-Spicy']) if category_name == 'Fish and Kraft Kitchen' else '[]',
             'selling_price': '100',
             'unit': 'kg',
             'stock_quantity': '2',
@@ -1237,20 +1283,75 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
         }, content_type='multipart/form-data')
         assert created.status_code == 201
         product = created.get_json()['product']
-        with app.app_context():
-            category_id = Category.query.filter_by(name=category_name).one().id
         assert product['category'] == category_name
         assert product['category_id'] == category_id
+        if category_name == 'Fish and Kraft Kitchen':
+            assert product['serving_sizes'] == []
+            assert product['specifications'] == 'Non-Spicy'
+        matching_category_products = client.get(
+            f'/api/products?category_id={category_id}&per_page=100',
+        ).get_json()['products']
+        assert any(item['id'] == product['id'] for item in matching_category_products)
 
+        update_payload = {'category': category_name, 'category_id': category_id}
+        if category_name == 'Fish and Kraft Kitchen':
+            update_payload['selected_specifications'] = ['Non-Spicy']
         updated = client.put(
             f"/api/admin/products/{product['id']}",
             headers=headers,
-            json={'category': category_name},
+            json=update_payload,
         )
         assert updated.status_code == 200
         updated_product = updated.get_json()['product']
         assert updated_product['category'] == category_name
         assert updated_product['category_id'] == category_id
+        if category_name == 'Fish and Kraft Kitchen':
+            assert updated_product['serving_sizes'] == []
+            assert updated_product['specifications'] == 'Non-Spicy'
+
+    with app.app_context():
+        kitchen_id = Category.query.filter_by(name='Fish and Kraft Kitchen').one().id
+        combos_id = Category.query.filter_by(name='Combos').one().id
+    kitchen_product = client.post('/api/admin/products', headers=headers, data={
+        'name': 'Kitchen reassignment regression',
+        'category': 'Fish and Kraft Kitchen',
+        'category_id': str(kitchen_id),
+        'selling_price': '100',
+        'unit': 'pcs',
+        'stock_quantity': '2',
+        'image': (io.BytesIO(b'test image bytes'), 'kitchen-reassignment.png'),
+    }, content_type='multipart/form-data')
+    assert kitchen_product.status_code == 201
+    kitchen_product_id = kitchen_product.get_json()['product']['id']
+    reassigned = client.put(
+        f'/api/admin/products/{kitchen_product_id}',
+        headers=headers,
+        json={'category': 'Combos', 'category_id': combos_id},
+    )
+    assert reassigned.status_code == 200
+    assert reassigned.get_json()['product']['category_id'] == combos_id
+    assert all(
+        item['id'] != kitchen_product_id
+        for item in client.get(f'/api/products?category_id={kitchen_id}').get_json()['products']
+    )
+    assert any(
+        item['id'] == kitchen_product_id
+        for item in client.get(f'/api/products?category_id={combos_id}').get_json()['products']
+    )
+
+    with app.app_context():
+        existing_product_count = Product.query.count()
+    invalid_category = client.post('/api/admin/products', headers=headers, data={
+        'name': 'Invalid category must not persist',
+        'category': 'Fish and Kraft Kitchen',
+        'category_id': '999999',
+        'selling_price': '100',
+        'unit': 'pcs',
+        'image': (io.BytesIO(b'test image bytes'), 'invalid-category.png'),
+    }, content_type='multipart/form-data')
+    assert invalid_category.status_code == 400
+    with app.app_context():
+        assert Product.query.count() == existing_product_count
 
     invalid_image = client.post(
         '/api/admin/uploads',

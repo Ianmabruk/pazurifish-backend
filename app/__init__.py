@@ -635,11 +635,6 @@ def create_app():
         from app.routes.auth import cleanup_expired_tokens
         cleanup_expired_tokens()
 
-        for kitchen_product in Product.query.filter(db.func.lower(Product.category) == 'kitchen').all():
-            if not kitchen_product.serving_sizes:
-                kitchen_product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
-        db.session.commit()
-
         catalog_seeding_enabled = os.getenv(
             'PAZURI_AUTO_SEED_CATALOG', 'false'
         ).strip().lower() in {'1', 'true', 'yes', 'on'}
@@ -659,6 +654,11 @@ def create_app():
         seed_initial_catalog_content = seed_marker is None and not has_existing_catalog_content
         if seed_marker is None:
             db.session.add(AdminSetting(key=seed_marker_key, value='true'))
+
+        if seed_initial_catalog_content:
+            for kitchen_product in Product.query.filter(db.func.lower(Product.category) == 'kitchen').all():
+                if not kitchen_product.serving_sizes:
+                    kitchen_product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
 
         if seed_initial_catalog_content and catalog_seeding_enabled and Product.query.count() == 0:
             default_products = [
@@ -938,8 +938,9 @@ def create_app():
                 show_on_homepage=True,
             ))
 
-        migrate_fish_kraft_category_name()
-        reconcile_approved_categories(db)
+        if seed_initial_catalog_content:
+            migrate_fish_kraft_category_name()
+            reconcile_approved_categories(db)
         db.session.commit()
 
         seed_delivery_locations(db)
