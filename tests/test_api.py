@@ -75,6 +75,139 @@ def test_health_check():
     assert response.get_json()['status'] == 'ok'
 
 
+def test_public_deals_uses_only_active_admin_offers_not_legacy_deals():
+    app = create_app()
+    client = app.test_client()
+    now = datetime.utcnow()
+    with app.app_context():
+        Offer.query.filter_by(display_location='deals').update(
+            {Offer.is_published: False},
+            synchronize_session=False,
+        )
+        legacy_deal = Deal(
+            title='Legacy deal must not appear',
+            original_price=1000,
+            deal_price=500,
+            is_active=True,
+            display_location='deals',
+        )
+        active_offer = Offer(
+            title='Admin saved deal source test',
+            description='This is the authorized admin deal.',
+            original_price=1000,
+            promo_price=800,
+            badge='Save 20%',
+            is_published=True,
+            display_location='deals',
+            start_date=now - timedelta(days=1),
+            expiry_date=now + timedelta(days=1),
+        )
+        inactive_offer = Offer(
+            title='Inactive admin deal test',
+            description='Must not appear.',
+            original_price=1000,
+            promo_price=800,
+            is_published=False,
+            display_location='deals',
+        )
+        expired_offer = Offer(
+            title='Expired admin deal test',
+            description='Must not appear.',
+            original_price=1000,
+            promo_price=800,
+            is_published=True,
+            display_location='deals',
+            expiry_date=now - timedelta(days=1),
+        )
+        wrong_location_offer = Offer(
+            title='Regular offer must not appear',
+            description='Must not appear in Deals of the Week.',
+            original_price=1000,
+            promo_price=800,
+            is_published=True,
+            display_location='offers',
+        )
+        invalid_price_offer = Offer(
+            title='Invalid price deal test',
+            description='Must not appear.',
+            original_price=500,
+            promo_price=700,
+            is_published=True,
+            display_location='deals',
+        )
+        db.session.add_all([
+            legacy_deal,
+            active_offer,
+            inactive_offer,
+            expired_offer,
+            wrong_location_offer,
+            invalid_price_offer,
+        ])
+        db.session.commit()
+        active_offer_id = active_offer.id
+
+    response = client.get('/api/deals')
+    assert response.status_code == 200
+    assert 'no-store' in response.headers['Cache-Control']
+    response_deals = response.get_json()['deals']
+    assert [deal['id'] for deal in response_deals] == [active_offer_id]
+    assert response_deals[0]['title'] == 'Admin saved deal source test'
+    assert response_deals[0]['product_ids'] == []
+
+    with app.app_context():
+        active_offer = db.session.get(Offer, active_offer_id)
+        active_offer.is_published = False
+        db.session.commit()
+
+    empty_response = client.get('/api/deals')
+    assert empty_response.status_code == 200
+    assert empty_response.get_json()['deals'] == []
+
+
+def test_admin_offer_create_edit_delete_syncs_public_deals(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        Offer.query.filter_by(display_location='deals').delete(synchronize_session=False)
+        db.session.commit()
+
+    assert client.get('/api/deals').get_json()['deals'] == []
+    created = client.post('/api/admin/offers', headers=headers, json={
+        'title': 'Admin-created deal',
+        'description': 'A test deal created through the admin endpoint.',
+        'image_url': 'https://example.com/deal-before.jpg',
+        'original_price': 1000,
+        'promo_price': 800,
+        'display_location': 'deals',
+        'is_published': True,
+    })
+    assert created.status_code == 201
+    offer_id = created.get_json()['offer']['id']
+
+    public_deals = client.get('/api/deals').get_json()['deals']
+    assert len(public_deals) == 1
+    assert public_deals[0]['title'] == 'Admin-created deal'
+    assert public_deals[0]['image_url'] == 'https://example.com/deal-before.jpg'
+    assert public_deals[0]['deal_price'] == 800
+
+    updated = client.put(f'/api/admin/offers/{offer_id}', headers=headers, json={
+        'title': 'Updated admin deal',
+        'image_url': 'https://example.com/deal-after.jpg',
+        'promo_price': 650,
+    })
+    assert updated.status_code == 200
+    refreshed_deals = client.get('/api/deals').get_json()['deals']
+    assert len(refreshed_deals) == 1
+    assert refreshed_deals[0]['title'] == 'Updated admin deal'
+    assert refreshed_deals[0]['image_url'] == 'https://example.com/deal-after.jpg'
+    assert refreshed_deals[0]['deal_price'] == 650
+
+    deleted = client.delete(f'/api/admin/offers/{offer_id}', headers=headers)
+    assert deleted.status_code == 200
+    assert client.get('/api/deals').get_json()['deals'] == []
+
+
 def test_fish_kraft_category_migration_preserves_category_id_and_product_references():
     app = create_app()
     with app.app_context():
@@ -92,7 +225,7 @@ def test_fish_kraft_category_migration_preserves_category_id_and_product_referen
         legacy_product = Product(
             name='Legacy category product',
             description='',
-            category='Fish and Craft Kitchen',
+            category='Fish and Kraft Kitchen',
             category_id=legacy_category.id,
             selling_price=100,
         )
@@ -106,7 +239,7 @@ def test_fish_kraft_category_migration_preserves_category_id_and_product_referen
         unlinked_legacy_product = Product(
             name='Unlinked legacy category product',
             description='',
-            category='Fish and Craft Kitchen',
+            category='Fish and Kraft Kitchen',
             selling_price=100,
         )
         db.session.add_all([legacy_product, duplicate_category_product, unlinked_legacy_product])
@@ -460,7 +593,7 @@ def test_shop_categories_have_at_least_three_purchasable_products_and_hero_rotat
     client = app.test_client()
 
     products = client.get('/api/products').get_json()['products']
-    for category in ('Fish Butchery', 'Fish and Craft Kitchen', 'Combos', 'Others'):
+    for category in ('Fish Butchery', 'Fish and Kraft Kitchen', 'Combos', 'Others'):
         category_products = [product for product in products if product['category'] == category]
         assert len(category_products) >= 1
         assert all(not product['demo_only'] for product in category_products)
@@ -932,7 +1065,7 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
         'sku': 'TEST-KITCHEN-1',
         'name': 'Test Family Meal',
         'description': 'A test kitchen menu item.',
-        'category': 'Fish and Craft Kitchen',
+        'category': 'Fish and Kraft Kitchen',
         'selling_price': '900',
         'unit': 'pcs',
         'stock_quantity': '5',
@@ -946,7 +1079,7 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
     product = response.get_json()['product']
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
     assert product['featured'] is True
-    assert product['category'] == 'Fish and Craft Kitchen'
+    assert product['category'] == 'Fish and Kraft Kitchen'
 
 
 def test_admin_product_creation_persists_without_description_and_generates_unique_sku(monkeypatch):
