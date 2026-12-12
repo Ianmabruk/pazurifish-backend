@@ -101,7 +101,6 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
     if require_payment_settings:
         required.update({
             'SUMSPAY_WALLET_NUMBER': wallet_number,
-            'SUMSPAY_WEBHOOK_SECRET': webhook_secret,
         })
     missing = [name for name, value in required.items() if not value]
     if missing:

@@ -35,6 +35,7 @@ import app.order_notifications as order_notifications
 import app.routes.orders as order_routes
 import app.routes.payments as payment_routes
 import app.routes.products as product_routes
+import app.routes.sumspay_webhook as webhook_routes
 from app.sumspay import (
     AccessTokenCache,
     SumsPayAuthError,
@@ -180,6 +181,15 @@ def test_sumspay_configuration_requires_all_backend_settings():
         load_sumspay_configuration({})
 
 
+def test_sumspay_payment_configuration_does_not_require_webhook_secret():
+    configuration = sumspay_test_configuration()
+    configuration.pop('SUMSPAY_WEBHOOK_SECRET')
+
+    loaded = load_sumspay_configuration(configuration)
+
+    assert loaded.webhook_secret == ''
+
+
 def test_sumspay_webhook_secret_is_required_and_whitespace_is_normalized():
     with pytest.raises(SumsPayConfigurationError, match='SUMSPAY_WEBHOOK_SECRET'):
         load_sumspay_webhook_secret({})
@@ -205,6 +215,45 @@ def test_sumspay_configuration_does_not_expose_secrets_in_repr():
     representation = repr(configuration)
     assert 'test-consumer-secret' not in representation
     assert 'test-webhook-secret' not in representation
+
+
+def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Configuration customer',
+            phone='254712345678',
+            auth_token='sumspay-configuration-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-CONFIGURATION-ERROR',
+            customer_phone='254712345678',
+            total=1200,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
+
+    def reject_payment(**_kwargs):
+        raise SumsPayConfigurationError(
+            'SumsPay configuration is incomplete. Missing: SUMSPAY_CONSUMER_KEY.'
+        )
+
+    monkeypatch.setattr(
+        payment_routes.sumspay_collections,
+        'initiate_payment',
+        reject_payment,
+    )
+    response = app.test_client().post(
+        '/api/payments/sumspay/stk-push',
+        json={'order_id': order_id, 'phone': '254712345678'},
+        headers={'Authorization': 'Bearer sumspay-configuration-test-token'},
+    )
+
+    assert response.status_code == 503
+    assert response.get_json() == {'error': 'SumsPay is not configured for payments.'}
+    assert 'SUMSPAY_CONSUMER_KEY' in caplog.text
+    assert 'test-consumer-secret' not in caplog.text
 
 
 def test_sumspay_access_token_cache_expires_at_configured_deadline():
@@ -514,7 +563,16 @@ def test_sumspay_webhook_rejects_invalid_signature(monkeypatch):
 
 
 def test_sumspay_webhook_missing_secret_fails_closed_and_logs_no_secret(caplog, monkeypatch):
-    monkeypatch.delenv('SUMSPAY_WEBHOOK_SECRET', raising=False)
+    def missing_secret():
+        raise SumsPayConfigurationError(
+            'SUMSPAY_WEBHOOK_SECRET is not configured.'
+        )
+
+    monkeypatch.setattr(
+        webhook_routes,
+        'load_sumspay_webhook_secret',
+        missing_secret,
+    )
     app = create_app()
     response = app.test_client().post(
         '/api/webhooks/sumspay2',

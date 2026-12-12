@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.extensions import db
@@ -98,7 +98,11 @@ def _initiate_attempt(payment, phone):
             collection_reference=payment.provider_reference,
             idempotency_key=payment.idempotency_key,
         )
-    except SumsPayConfigurationError:
+    except SumsPayConfigurationError as error:
+        current_app.logger.error(
+            'SumsPay payment configuration rejected: %s',
+            error,
+        )
         _provider_failure(
             payment, 'FAILED', 'CONFIGURATION_ERROR',
             'SumsPay payment configuration is incomplete.',
