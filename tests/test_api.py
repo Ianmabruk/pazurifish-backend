@@ -224,6 +224,13 @@ def test_sumspay_configuration_requires_explicit_environment_and_https_url():
     with pytest.raises(SumsPayConfigurationError, match='cannot be used in the production'):
         load_sumspay_configuration(configuration)
 
+    configuration = sumspay_test_configuration()
+    configuration.update({
+        'SUMSPAY_ENVIRONMENT': 'production',
+        'SUMSPAY_CONSUMER_KEY': 'sp_live_sk_live-test',
+    })
+    assert load_sumspay_configuration(configuration).environment == 'production'
+
 
 def test_sumspay_configuration_does_not_expose_secrets_in_repr():
     configuration = load_sumspay_configuration(sumspay_test_configuration())
