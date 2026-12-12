@@ -109,7 +109,11 @@ def _initiate_attempt(payment, phone):
         )
         db.session.commit()
         return jsonify({'error': 'SumsPay is not configured for payments.'}), 503
-    except SumsPayAuthError:
+    except SumsPayAuthError as error:
+        current_app.logger.error(
+            'SumsPay OAuth authentication failed: %s',
+            error,
+        )
         _provider_failure(
             payment, 'FAILED', 'AUTHENTICATION_FAILED',
             'SumsPay authentication failed.',

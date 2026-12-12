@@ -256,6 +256,47 @@ def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
     assert 'test-consumer-secret' not in caplog.text
 
 
+def test_sumspay_stk_authentication_error_logs_safe_detail(caplog, monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Authentication customer',
+            phone='254712345678',
+            auth_token='sumspay-authentication-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-AUTHENTICATION-ERROR',
+            customer_phone='254712345678',
+            total=1200,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
+
+    def reject_authentication(**_kwargs):
+        raise SumsPayAuthError(
+            'SumsPay rejected the token request (HTTP 401).'
+        )
+
+    monkeypatch.setattr(
+        payment_routes.sumspay_collections,
+        'initiate_payment',
+        reject_authentication,
+    )
+    response = app.test_client().post(
+        '/api/payments/sumspay/stk-push',
+        json={'order_id': order_id, 'phone': '254712345678'},
+        headers={'Authorization': 'Bearer sumspay-authentication-test-token'},
+    )
+
+    assert response.status_code == 502
+    assert response.get_json() == {
+        'error': 'SumsPay could not authenticate this payment request.',
+    }
+    assert 'HTTP 401' in caplog.text
+    assert 'test-consumer-secret' not in caplog.text
+
+
 def test_sumspay_access_token_cache_expires_at_configured_deadline():
     now = [100.0]
     cache = AccessTokenCache(clock=lambda: now[0])
