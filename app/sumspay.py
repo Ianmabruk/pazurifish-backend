@@ -120,6 +120,10 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
         raise SumsPayConfigurationError(
             'A test SumsPay key cannot be used in the production environment.'
         )
+    if not key_mode.startswith(('sp_live_', 'sp_test_')):
+        raise SumsPayConfigurationError(
+            'SUMSPAY_CONSUMER_KEY must be an SumsPay sp_live_ or sp_test_ key.'
+        )
 
     parsed_url = urlparse(base_url)
     if (

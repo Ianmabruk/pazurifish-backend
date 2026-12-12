@@ -169,7 +169,7 @@ def sumspay_test_configuration():
     return {
         'SUMSPAY_ENVIRONMENT': 'sandbox',
         'SUMSPAY_BASE_URL': 'https://sandbox.provider.example',
-        'SUMSPAY_CONSUMER_KEY': 'test-consumer-key',
+        'SUMSPAY_CONSUMER_KEY': 'sp_test_sk_test-consumer-key',
         'SUMSPAY_CONSUMER_SECRET': 'test-consumer-secret',
         'SUMSPAY_WALLET_NUMBER': '254700000000',
         'SUMSPAY_WEBHOOK_SECRET': 'test-webhook-secret',
@@ -207,6 +207,21 @@ def test_sumspay_configuration_requires_explicit_environment_and_https_url():
     configuration = sumspay_test_configuration()
     configuration['SUMSPAY_ENVIRONMENT'] = 'live-ish'
     with pytest.raises(SumsPayConfigurationError, match='sandbox or production'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_CONSUMER_KEY'] = 'unrecognized-test-key'
+    with pytest.raises(SumsPayConfigurationError, match='sp_live_ or sp_test_'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_CONSUMER_KEY'] = 'sp_live_sk_live-test'
+    with pytest.raises(SumsPayConfigurationError, match='cannot be used in the sandbox'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_ENVIRONMENT'] = 'production'
+    with pytest.raises(SumsPayConfigurationError, match='cannot be used in the production'):
         load_sumspay_configuration(configuration)
 
 
@@ -337,7 +352,10 @@ def test_sumspay_oauth_uses_documented_basic_auth_and_reuses_token(monkeypatch):
     assert len(session.calls) == 1
     url, options = session.calls[0]
     assert url == 'https://sandbox.provider.example/v1/oauth/token'
-    assert options['auth'] == ('test-consumer-key', 'test-consumer-secret')
+    assert options['auth'] == (
+        'sp_test_sk_test-consumer-key',
+        'test-consumer-secret',
+    )
     assert options['data'] == {'grant_type': 'client_credentials'}
     assert options['timeout'] == (5, 10)
     assert 'Idempotency-Key' not in options['headers']
