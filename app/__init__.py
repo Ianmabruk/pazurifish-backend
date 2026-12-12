@@ -9,6 +9,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
@@ -17,9 +18,15 @@ from app.extensions import db
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
-    StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation
+    StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation,
+    SumsPayPayment, SumsPayWebhookEvent,
 )
-from app.category_names import FISH_BUTCHERIES, FISH_AND_CRAFT_KITCHEN, reconcile_approved_categories
+from app.category_names import (
+    FISH_BUTCHERIES,
+    FISH_AND_CRAFT_KITCHEN,
+    migrate_category_display_names,
+    reconcile_approved_categories,
+)
 from app.delivery_config import (
     ZONE_3_BASE_FEE_KES,
     ZONE_3_CODE,
@@ -35,6 +42,7 @@ from app.routes.deals import deals_bp
 from app.routes.delivery import delivery_bp
 from app.routes.offers import offers_bp
 from app.routes.orders import orders_bp
+from app.routes.notifications import notifications_bp
 from app.routes.products import products_bp
 from app.routes.settings import settings_bp
 from app.routes.whatsapp import whatsapp_bp
@@ -44,6 +52,8 @@ from app.routes.customer_auth import customer_auth_bp
 from app.routes.loyalty import loyalty_bp
 from app.routes.legal import legal_bp
 from app.routes.wallet import wallet_bp
+from app.routes.payments import payments_bp
+from app.routes.sumspay_webhook import sumspay_webhook_bp
 
 
 def ensure_schema_compatibility():
@@ -474,7 +484,7 @@ def migrate_fish_kraft_category_name():
         db.func.lower(Category.name) == FISH_AND_CRAFT_KITCHEN.lower()
     ).first()
 
-    category = canonical_category or legacy_category
+    category = legacy_category or canonical_category
     if legacy_category and canonical_category and legacy_category.id != canonical_category.id:
         Product.query.filter_by(category_id=legacy_category.id).update(
             {Product.category_id: canonical_category.id},
@@ -489,8 +499,8 @@ def migrate_fish_kraft_category_name():
         Product.query.filter(
             Product.category_id.is_(None),
             db.func.lower(Product.category).in_({
-                'fish and craft kitchen',
                 'fish and kraft kitchen',
+                'fish and craft kitchen',
                 FISH_AND_CRAFT_KITCHEN.lower(),
             }),
         ).update(
@@ -500,8 +510,8 @@ def migrate_fish_kraft_category_name():
         Product.query.filter(
             (Product.category_id == category.id)
             | db.func.lower(Product.category).in_({
-                'fish and craft kitchen',
                 'fish and kraft kitchen',
+                'fish and craft kitchen',
                 FISH_AND_CRAFT_KITCHEN.lower(),
             })
         ).update(
@@ -511,7 +521,6 @@ def migrate_fish_kraft_category_name():
     else:
         Product.query.filter(
             db.func.lower(Product.category).in_({
-                'fish and craft kitchen',
                 'fish and kraft kitchen',
                 FISH_AND_CRAFT_KITCHEN.lower(),
             })
@@ -567,7 +576,7 @@ def create_app():
         default_limits=["200 per day", "50 per hour"],
         storage_uri="memory://",
     )
-    
+
     # Apply stricter limits to auth endpoints
     limiter.limit("5 per minute")(auth_bp)
     limiter.limit("10 per minute")(products_bp)
@@ -635,11 +644,6 @@ def create_app():
         from app.routes.auth import cleanup_expired_tokens
         cleanup_expired_tokens()
 
-        for kitchen_product in Product.query.filter(db.func.lower(Product.category) == 'kitchen').all():
-            if not kitchen_product.serving_sizes:
-                kitchen_product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
-        db.session.commit()
-
         catalog_seeding_enabled = os.getenv(
             'PAZURI_AUTO_SEED_CATALOG', 'false'
         ).strip().lower() in {'1', 'true', 'yes', 'on'}
@@ -659,6 +663,11 @@ def create_app():
         seed_initial_catalog_content = seed_marker is None and not has_existing_catalog_content
         if seed_marker is None:
             db.session.add(AdminSetting(key=seed_marker_key, value='true'))
+
+        if seed_initial_catalog_content:
+            for kitchen_product in Product.query.filter(db.func.lower(Product.category) == 'kitchen').all():
+                if not kitchen_product.serving_sizes:
+                    kitchen_product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
 
         if seed_initial_catalog_content and catalog_seeding_enabled and Product.query.count() == 0:
             default_products = [
@@ -921,11 +930,10 @@ def create_app():
 
         if seed_initial_catalog_content and Category.query.count() == 0:
             default_categories = [
-                Category(name='Fish Butchery', image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
+                Category(name=FISH_BUTCHERIES, image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
                 Category(name=FISH_AND_CRAFT_KITCHEN, image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
-                Category(name='Kitchen', image_url='https://images.unsplash.com/photo-1515516969-d4008cc6241a?auto=format&fit=crop&w=900&q=80', display_order=2, is_active=True, show_on_homepage=True),
-                Category(name='Combos', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=3, is_active=True, show_on_homepage=True),
-                Category(name='Others', image_url='/images/products/fresh-fish.jpg', display_order=4, is_active=True, show_on_homepage=True),
+                Category(name='Combos & Snacks', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=2, is_active=True, show_on_homepage=True),
+                Category(name='Others', image_url='/images/products/fresh-fish.jpg', display_order=3, is_active=True, show_on_homepage=True),
             ]
             db.session.add_all(default_categories)
 
@@ -933,13 +941,18 @@ def create_app():
             db.session.add(Category(
                 name='Others',
                 image_url='/images/products/fresh-fish.jpg',
-                display_order=4,
+                display_order=3,
                 is_active=True,
                 show_on_homepage=True,
             ))
 
-        migrate_fish_kraft_category_name()
-        reconcile_approved_categories(db)
+        if seed_initial_catalog_content:
+            migrate_fish_kraft_category_name()
+            reconcile_approved_categories(db)
+        if os.getenv('PAZURI_MIGRATE_CATEGORY_DISPLAY_NAMES', 'false').strip().lower() in {
+            '1', 'true', 'yes', 'on',
+        }:
+            migrate_category_display_names(db)
         db.session.commit()
 
         seed_delivery_locations(db)
@@ -1009,6 +1022,7 @@ def create_app():
     app.register_blueprint(products_bp)
     app.register_blueprint(auth_bp)
     app.register_blueprint(orders_bp)
+    app.register_blueprint(notifications_bp)
     app.register_blueprint(content_bp)
     app.register_blueprint(offers_bp)
     app.register_blueprint(admin_bp)
@@ -1022,6 +1036,8 @@ def create_app():
     app.register_blueprint(loyalty_bp)
     app.register_blueprint(legal_bp)
     app.register_blueprint(wallet_bp)
+    app.register_blueprint(payments_bp)
+    app.register_blueprint(sumspay_webhook_bp)
 
     @app.route('/api/health')
     def health():
@@ -1035,9 +1051,13 @@ def create_app():
                 'timestamp': datetime.utcnow().isoformat(),
                 'version': os.getenv('APP_VERSION', 'unknown')
             })
-        except Exception as e:
-            app.logger.error(f'Health check failed: {e}')
-            return jsonify({'status': 'degraded', 'primary': 'offline', 'error': str(e)}), 503
+        except SQLAlchemyError as error:
+            app.logger.warning('Database liveness check failed (%s).', type(error).__name__)
+            return jsonify({
+                'status': 'degraded',
+                'primary': 'offline',
+                'error': 'Database temporarily unavailable.',
+            }), 503
 
     @app.route('/api/health/ready')
     def health_ready():
@@ -1048,7 +1068,7 @@ def create_app():
             'admin_user': False,
         }
         errors = []
-        
+
         # Check database connection with retry
         max_retries = 3
         for attempt in range(max_retries):
@@ -1057,13 +1077,13 @@ def create_app():
                     connection.execute(text('SELECT 1'))
                 checks['database'] = True
                 break
-            except Exception as e:
+            except SQLAlchemyError as error:
                 if attempt == max_retries - 1:
-                    errors.append(f'Database: {str(e)}')
+                    errors.append(f'Database unavailable ({type(error).__name__}).')
                 else:
                     import time
                     time.sleep(0.5 * (attempt + 1))
-        
+
         if checks['database']:
             try:
                 inspector = inspect(db.engine)
@@ -1074,19 +1094,19 @@ def create_app():
                     checks['tables'] = True
                 else:
                     errors.append(f'Missing tables: {missing}')
-                
+
                 # Check at least one admin user exists
                 admin_count = AdminUser.query.count()
                 if admin_count > 0:
                     checks['admin_user'] = True
                 else:
                     errors.append('No admin users configured')
-            except Exception as e:
-                errors.append(f'Table check: {str(e)}')
-        
+            except SQLAlchemyError as error:
+                errors.append(f'Database table check failed ({type(error).__name__}).')
+
         all_healthy = all(checks.values())
         status_code = 200 if all_healthy else 503
-        
+
         return jsonify({
             'status': 'ok' if all_healthy else 'not_ready',
             'checks': checks,
@@ -1110,9 +1130,21 @@ def create_app():
             if missing:
                 return jsonify({'status': 'degraded', 'database': 'connected', 'missing_tables': missing}), 503
             return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present', 'timestamp': datetime.utcnow().isoformat()})
-        except Exception as e:
-            app.logger.error(f'Database health check failed: {e}')
-            return jsonify({'status': 'degraded', 'database': 'offline', 'error': str(e)}), 503
+        except SQLAlchemyError as error:
+            app.logger.warning('Database readiness check failed (%s).', type(error).__name__)
+            return jsonify({
+                'status': 'degraded',
+                'database': 'offline',
+                'error': 'Database temporarily unavailable.',
+            }), 503
+
+    @app.errorhandler(DBAPIError)
+    def handle_database_error(error):
+        if error.connection_invalidated:
+            app.logger.warning('Database connection invalidated; request was not retried.')
+            return jsonify({'error': 'Database temporarily unavailable.'}), 503
+        app.logger.error('Database operation failed (%s).', type(error).__name__)
+        return jsonify({'error': 'Database operation failed.'}), 500
 
     # Global error handlers
     @app.errorhandler(404)

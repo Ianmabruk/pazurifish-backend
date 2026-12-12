@@ -26,7 +26,7 @@ services:
       - key: FLASK_ENV
         value: production
       - key: CORS_ORIGINS
-        value: "http://localhost:5173,http://localhost:4173,http://localhost:4174,http://127.0.0.1:5173,http://127.0.0.1:4173,http://192.168.100.34:4173"
+        value: "https://pazurifish.com,https://www.pazurifish.com"
       - key: FRONTEND_URL
         value: "https://pazurifish.com"
       - key: CLOUDINARY_CLOUD_NAME
@@ -35,6 +35,20 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+      - key: SUMSPAY_BASE_URL
+        sync: false
+      - key: SUMSPAY_ENVIRONMENT
+        sync: false
+      - key: SUMSPAY_CONSUMER_KEY
+        sync: false
+      - key: SUMSPAY_CONSUMER_SECRET
+        sync: false
+      - key: SUMSPAY_WALLET_NUMBER
+        sync: false
+      - key: SUMSPAY_WEBHOOK_SECRET
+        sync: false
+      - key: SUMSPAY_WEBHOOK_URL
+        value: "https://pazurifish-backend.onrender.com/api/webhooks/sumspay2"
       - key: PYTHON_VERSION
         value: "3.11"
     pythonVersion: "3.11"

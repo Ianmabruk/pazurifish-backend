@@ -9,7 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
-from app.category_names import APPROVED_CATEGORY_NAMES, FISH_AND_CRAFT_KITCHEN, FISH_BUTCHERIES, canonical_category_name
+from app.category_names import APPROVED_CATEGORY_NAMES, canonical_category_name
 from app.extensions import db
 from app.media_uploads import ImageUploadError, upload_image_file
 from app.models import Category, Product, ProductVariation
@@ -91,28 +91,41 @@ def payload_bool(payload: dict, key: str, default: bool = False) -> bool:
     return bool(value)
 
 
-def category_id_for_name(name: str):
-    normalized = name.strip().lower()
-    exact_match = Category.query.filter(func.lower(Category.name) == normalized).order_by(Category.id.asc()).with_entities(Category.id).first()
-    if exact_match is not None:
-        exact_match = exact_match[0]
-    if exact_match is not None:
-        return exact_match
-    aliases = {
-        FISH_BUTCHERIES.lower(): ('fish butchery', 'fish butcheries', 'raw fish', 'raw fish butchery'),
-        'others': ('others', 'other'),
-        'other': ('others', 'other'),
-        FISH_AND_CRAFT_KITCHEN.lower(): ('fish and craft kitchen', 'fish and kitchen', 'kitchen'),
-        'fish and craft kitchen': ('fish and kitchen', 'kitchen'),
-    }
-    candidates = aliases.get(normalized, (normalized,))
-    match = Category.query.filter(func.lower(Category.name).in_(candidates)).order_by(Category.id.asc()).with_entities(Category.id).first()
-    return match[0] if match is not None else None
+def resolve_product_category(name: str, category_id=None) -> Category:
+    canonical_name = canonical_category_name(name)
+    if canonical_name not in APPROVED_CATEGORY_NAMES:
+        raise ValueError('Choose one of the four approved product categories.')
+
+    if category_id not in (None, ''):
+        if isinstance(category_id, bool):
+            raise ValueError('Select an existing product category.')
+        try:
+            category_id = int(category_id)
+        except (TypeError, ValueError):
+            raise ValueError('Select an existing product category.')
+        category = db.session.get(Category, category_id)
+        if (
+            category is None
+            or not category.is_active
+            or canonical_category_name(category.name) != canonical_name
+        ):
+            raise ValueError('The selected category is no longer available. Refresh the category list and try again.')
+        return category
+
+    matching_categories = [
+        category
+        for category in Category.query.filter_by(is_active=True).all()
+        if canonical_category_name(category.name) == canonical_name
+    ]
+    if len(matching_categories) != 1:
+        raise ValueError('The selected category is missing or ambiguous. Refresh the category list and try again.')
+    return matching_categories[0]
 
 
 def make_product(payload: dict) -> Product:
     name = str(payload.get('name') or '').strip()
     category = canonical_category_name(payload.get('category') or '')
+    category_record = resolve_product_category(category, payload.get('category_id'))
     unit = canonical_unit(payload.get('unit') or '')
     if not name or not category or not unit:
         raise ValueError('Product name, category, and unit are required.')
@@ -138,22 +151,30 @@ def make_product(payload: dict) -> Product:
     if discount_price is not None and (not math.isfinite(discount_price) or discount_price < 0):
         raise ValueError('Discount price cannot be negative.')
     status = str(payload.get('status') or 'Active')
-    serving_sizes = payload.get('selected_specifications', payload.get('serving_sizes', []))
+    serving_sizes = payload.get('serving_sizes', [])
     if isinstance(serving_sizes, str):
         try:
             serving_sizes = json.loads(serving_sizes)
         except ValueError:
             serving_sizes = []
+    selected_specifications = payload.get('selected_specifications', [])
+    if isinstance(selected_specifications, str):
+        try:
+            selected_specifications = json.loads(selected_specifications)
+        except ValueError:
+            selected_specifications = []
     specifications_text = str(payload.get('specifications') or '')
-    if not specifications_text and isinstance(serving_sizes, list):
-        specifications_text = ', '.join(str(item).strip() for item in serving_sizes if str(item).strip())
+    if not specifications_text and isinstance(selected_specifications, list):
+        specifications_text = ', '.join(
+            str(item).strip() for item in selected_specifications if str(item).strip()
+        )
     return Product(
         sku=generate_product_sku(),
         name=name,
         description=str(payload.get('description') or ''),
         specifications=specifications_text,
         category=category,
-        category_id=category_id_for_name(category),
+        category_id=category_record.id,
         selling_price=selling_price,
         cost_price=cost_price,
         unit=unit,
@@ -174,8 +195,18 @@ def get_products():
     per_page = min(max(request.args.get('per_page', 100, type=int), 1), 100)
     query = Product.query.filter_by(is_available=True).options(joinedload(Product.variations))
     category = request.args.get('category', '').strip()
+    category_id = request.args.get('category_id')
     search = request.args.get('search', '').strip()
-    if category:
+    if category_id is not None:
+        try:
+            category_id = int(category_id)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Category ID must be an integer.'}), 400
+        category_record = db.session.get(Category, category_id)
+        if category_record is None or not category_record.is_active:
+            return jsonify({'error': 'Category not found.'}), 404
+        query = query.filter(Product.category_id == category_record.id)
+    elif category:
         query = query.filter(db.func.lower(Product.category) == category.lower())
     if search:
         pattern = f'%{search.lower()}%'
@@ -232,9 +263,16 @@ def manage_product(product_id):
     product.name = payload.get('name', product.name)
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
-    product.category = canonical_category_name(payload.get('category', product.category))
-    if product.category not in APPROVED_CATEGORY_NAMES:
-        raise ValueError('Invalid product category.')
+    try:
+        category_record = resolve_product_category(
+            payload.get('category', product.category),
+            payload.get('category_id', product.category_id),
+        )
+    except ValueError as error:
+        db.session.rollback()
+        return jsonify({'error': str(error)}), 400
+    product.category = canonical_category_name(category_record.name)
+    product.category_id = category_record.id
     try:
         if 'selling_price' in payload:
             product.selling_price = float(payload['selling_price'])
@@ -308,10 +346,7 @@ def manage_product(product_id):
                 sizes = json.loads(sizes)
             except ValueError:
                 sizes = []
-        product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
         product.specifications = ', '.join(str(item).strip() for item in sizes if str(item).strip()) if isinstance(sizes, list) else ''
-    if 'category' in payload:
-        product.category_id = category_id_for_name(product.category)
     try:
         sync_product_variations(product, payload)
         db.session.commit()

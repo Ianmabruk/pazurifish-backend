@@ -2,10 +2,11 @@ from datetime import datetime
 import re
 from uuid import uuid4
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import text, update
 from sqlalchemy.orm import joinedload
 
+from app.business_hours import business_hours_status
 from app.extensions import db
 from app.models import (
     DeliveryDestination,
@@ -23,6 +24,7 @@ from app.models import (
     WalletTransaction,
 )
 from app.models import ProductVariation
+from app.order_notifications import notify_order_created
 from app.loyalty_redemptions import (
     LoyaltyRedemptionError,
     apply_points_to_order,
@@ -81,6 +83,18 @@ def create_order():
         existing = Order.query.filter_by(idempotency_key=idempotency_key).first()
         if existing:
             return jsonify({'order': existing.to_dict(), 'duplicate': True}), 200
+
+    hours_status = business_hours_status()
+    if not hours_status['can_order']:
+        return jsonify({
+            'error': (
+                'Thank you for choosing Pazuri Fish. Our shop is currently closed. '
+                'Please come back during our opening hours to place your order.'
+                if not hours_status['is_open']
+                else 'Online ordering is temporarily paused.'
+            ),
+            'business_hours': hours_status,
+        }), 423
 
     name = str(customer.get('name') or customer.get('full_name') or '').strip()
     phone = str(customer.get('phone') or customer.get('mobile') or '').strip()
@@ -341,6 +355,15 @@ def create_order():
         order.payment_status = 'PAID' if wallet_payment >= round(float(order.total), 2) else 'PARTIALLY_PAID'
 
     db.session.commit()
+    try:
+        notify_order_created(order)
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception(
+            'order_notification_dispatch_failed order_id=%s order_number=%s',
+            order.id,
+            order.order_number,
+        )
     return jsonify({'order': Order.query.get(order.id).to_dict()}), 201
 
 

@@ -3,10 +3,11 @@ import secrets
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
-from app.models import Customer, LegalAcceptance, LoyaltyAccount, LoyaltySettings
+from app.models import Customer, LegalAcceptance, LoyaltyAccount, LoyaltySettings, Order
 from app.phone_numbers import normalize_kenyan_phone
 from app.routes.legal import PRIVACY_VERSION, TERMS_VERSION, _session_hash
 
@@ -28,6 +29,7 @@ def register_customer():
     payload = request.get_json(silent=True) or {}
     full_name = (payload.get('full_name') or payload.get('name') or '').strip()
     phone = normalize_kenyan_phone(payload.get('phone') or '')
+    email = str(payload.get('email') or '').strip()
     pin = (payload.get('pin') or '').strip()
     confirm_pin = (payload.get('confirm_pin') or '').strip()
 
@@ -35,6 +37,8 @@ def register_customer():
         return jsonify({'error': 'full_name, phone, and pin are required'}), 400
     if not phone:
         return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+    if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
+        return jsonify({'error': 'Enter a valid email address.'}), 400
 
     if not validate_pin(pin):
         return jsonify({'error': 'PIN must be exactly 4 digits'}), 400
@@ -92,7 +96,7 @@ def register_customer():
         customer = Customer(
             full_name=full_name,
             phone=phone,
-            email=payload.get('email') or None,
+            email=email or None,
             pin_hash=pin_hash,
             auth_token=token,
         )
@@ -222,6 +226,41 @@ def get_customer():
         'customer': customer.to_dict(),
         'loyalty': loyalty_account.to_dict() if loyalty_account else None,
     }), 200
+
+
+@customer_auth_bp.get('/orders')
+def get_customer_orders():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+    customer = get_customer_from_token(token)
+    if customer is None or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    phone = normalize_kenyan_phone(customer.phone)
+    phone_variants = [phone, f'+{phone}', f'0{phone[3:]}'] if phone else []
+    orders = Order.query.filter(
+        Order.customer_phone.in_(phone_variants),
+    ).options(
+        joinedload(Order.items),
+    ).order_by(Order.created_at.desc()).limit(50).all() if phone_variants else []
+
+    return jsonify({'orders': [{
+        'id': order.id,
+        'order_number': order.order_number,
+        'tracking_number': order.tracking_number or order.order_number,
+        'created_at': order.created_at.isoformat() if order.created_at else None,
+        'order_status': order.order_status,
+        'payment_status': order.payment_status,
+        'total': float(order.total or 0),
+        'items': [{
+            'product_name': item.product_name,
+            'quantity': int(item.quantity),
+            'unit_price': float(item.unit_price or 0),
+            'total_price': float(item.total_price or 0),
+        } for item in order.items],
+    } for order in orders]}), 200
 
 
 @customer_auth_bp.post('/logout')
