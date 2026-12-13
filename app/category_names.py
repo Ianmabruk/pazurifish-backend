@@ -1,19 +1,30 @@
-FISH_BUTCHERIES = 'Fish Butchery'
-FISH_AND_CRAFT_KITCHEN = 'Fish and Kraft Kitchen'
+FISH_BUTCHERIES = 'Raw Fish Butchery'
+FISH_AND_CRAFT_KITCHEN = 'Cooked Fish & Kraft Kitchen'
+COMBOS_AND_SNACKS = 'Combos & Snacks'
 
 def canonical_category_name(name: str) -> str:
     normalized = str(name or '').strip().lower()
-    if normalized in {'fish butchery', 'fish butcheries', 'raw fish', 'raw fish butchery'}:
+    if normalized in {
+        'fish butchery',
+        'fish butcheries',
+        'raw fish',
+        'raw fish butchery',
+    }:
         return FISH_BUTCHERIES
     if normalized in {
         'fish and craft',
         'fish & craft',
         'fish and craft kitchen',
+        'fish & craft kitchen',
         'fish and kraft kitchen',
+        'fish & kraft kitchen',
+        'cooked fish and kraft kitchen',
+        'cooked fish & kraft kitchen',
+        'kitchen',
     }:
         return FISH_AND_CRAFT_KITCHEN
-    if normalized == 'combos':
-        return 'Combos'
+    if normalized in {'combos', 'combos and snacks', 'combos & snacks'}:
+        return COMBOS_AND_SNACKS
     if normalized in {'others', 'other', 'drinks', 'miscellaneous', 'accessories', 'merchandise'}:
         return 'Others'
     return str(name or '').strip()
@@ -26,7 +37,7 @@ def canonical_category_record_name(name: str) -> str:
 APPROVED_CATEGORY_NAMES = (
     FISH_BUTCHERIES,
     FISH_AND_CRAFT_KITCHEN,
-    'Combos',
+    COMBOS_AND_SNACKS,
     'Others',
 )
 
@@ -95,5 +106,31 @@ def reconcile_approved_categories(db):
         if category.id not in approved_ids:
             category.is_active = False
             category.show_on_homepage = False
+
+    db.session.commit()
+
+
+def migrate_category_display_names(db):
+    """Rename unambiguous legacy labels without changing category relationships."""
+    from app.models import Category, Product
+
+    category_rows = Category.query.order_by(Category.id.asc()).all()
+    targets = {}
+    for row in category_rows:
+        canonical_name = canonical_category_name(row.name)
+        if canonical_name in APPROVED_CATEGORY_NAMES:
+            targets.setdefault(canonical_name, []).append(row)
+
+    for canonical_name, candidates in targets.items():
+        if len(candidates) != 1:
+            continue
+        category = candidates[0]
+        category.name = canonical_name
+        Product.query.filter_by(category_id=category.id).filter(
+            Product.category != canonical_name,
+        ).update(
+            {Product.category: canonical_name},
+            synchronize_session=False,
+        )
 
     db.session.commit()

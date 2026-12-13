@@ -1,28 +1,57 @@
 import gzip
+import hashlib
+import hmac
 import io
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 from types import ModuleType
 from unittest.mock import Mock
 from uuid import uuid4
 
 from flask import abort
+import pytest
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import OperationalError
+from zoneinfo import ZoneInfo
+
+import requests
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
 from app import create_app, ensure_schema_compatibility, migrate_fish_kraft_category_name
-from app.category_names import APPROVED_CATEGORY_NAMES, reconcile_approved_categories
+from app.business_hours import DEFAULT_BUSINESS_HOURS, business_hours_status
+from app.category_names import (
+    APPROVED_CATEGORY_NAMES,
+    migrate_category_display_names,
+    reconcile_approved_categories,
+)
 import app.business_reset as business_reset
+import app.order_notifications as order_notifications
+import app.routes.orders as order_routes
+import app.routes.payments as payment_routes
 import app.routes.products as product_routes
-from app.config import Config
+import app.routes.sumspay_webhook as webhook_routes
+from app.sumspay import (
+    AccessTokenCache,
+    SumsPayAuthError,
+    SumsPayHTTPError,
+    SumsPayOAuthClient,
+    SumsPayConfigurationError,
+    SumsPayCollectionsService,
+    load_sumspay_webhook_secret,
+    load_sumspay_configuration,
+    verify_sumspay_webhook_signature,
+)
+from app.config import Config, _normalize_database_url, _postgres_engine_options
 from app.extensions import db
 from app.models import (
     AdminSetting,
+    AdminPushSubscription,
     BlogArticle,
     BusinessResetBackupChunk,
     BusinessResetRun,
@@ -38,6 +67,7 @@ from app.models import (
     Offer,
     Order,
     OrderItem,
+    OrderNotificationDelivery,
     OrderPaymentVerification,
     OrderStatusUpdate,
     OverviewBaseline,
@@ -48,6 +78,9 @@ from app.models import (
     Sale,
     SaleItem,
     StockMovement,
+    SumsPayPayment,
+    SumsPayPaymentAttempt,
+    SumsPayWebhookEvent,
     WalletAccount,
     WalletTransaction,
     WhatsAppMessage,
@@ -55,6 +88,13 @@ from app.models import (
 
 
 def create_order(client, payload, headers=None):
+    with client.application.app_context():
+        setting = AdminSetting.query.filter_by(key='shop_status_override').first()
+        if setting is None:
+            setting = AdminSetting(key='shop_status_override')
+            db.session.add(setting)
+        setting.value = 'OPEN'
+        db.session.commit()
     session_id = payload.setdefault('session_id', f'test-session-{uuid4()}')
     payload.setdefault('privacy_acknowledged', True)
     payload.setdefault('food_safety_acknowledged', True)
@@ -73,6 +113,1078 @@ def test_health_check():
     response = client.get('/api/health')
     assert response.status_code == 200
     assert response.get_json()['status'] == 'ok'
+
+
+def test_postgres_config_requires_tls_and_bounds_connections():
+    database_url = _normalize_database_url(
+        'postgres://test-user:test-password@db.example:5432/pazuri'
+    )
+    assert database_url.startswith('postgresql+psycopg://')
+    assert 'sslmode=require' in database_url
+
+    verified_url = _normalize_database_url(
+        'postgresql://test-user:test-password@db.example:5432/pazuri?sslmode=verify-full'
+    )
+    assert 'sslmode=verify-full' in verified_url
+    with pytest.raises(ValueError, match='must require SSL'):
+        _normalize_database_url(
+            'postgresql://test-user:test-password@db.example:5432/pazuri?sslmode=disable'
+        )
+
+    options = _postgres_engine_options(database_url)
+    assert options['pool_pre_ping'] is True
+    assert options['pool_recycle'] == 300
+    assert options['pool_size'] == 2
+    assert options['max_overflow'] == 3
+    assert options['pool_timeout'] == 30
+    assert options['connect_args'] == {
+        'connect_timeout': 10,
+        'keepalives': 1,
+        'keepalives_idle': 60,
+        'keepalives_interval': 15,
+        'keepalives_count': 3,
+    }
+
+
+def test_invalidated_database_errors_return_sanitized_503():
+    app = create_app()
+    def broken_connection():
+        raise OperationalError(
+            'SELECT 1',
+            {},
+            RuntimeError('sslv3 alert bad record mac DO_NOT_LEAK'),
+            connection_invalidated=True,
+        )
+
+    app.add_url_rule('/api/test-database-disconnect', view_func=broken_connection)
+
+    response = app.test_client().get('/api/test-database-disconnect')
+
+    assert response.status_code == 503
+    assert response.get_json() == {'error': 'Database temporarily unavailable.'}
+    assert 'DO_NOT_LEAK' not in response.get_data(as_text=True)
+
+
+def sumspay_test_configuration():
+    return {
+        'SUMSPAY_ENVIRONMENT': 'sandbox',
+        'SUMSPAY_BASE_URL': 'https://sandbox.provider.example',
+        'SUMSPAY_CONSUMER_KEY': 'sp_test_sk_test-consumer-key',
+        'SUMSPAY_CONSUMER_SECRET': 'test-consumer-secret',
+        'SUMSPAY_WALLET_NUMBER': '254700000000',
+        'SUMSPAY_WEBHOOK_SECRET': 'test-webhook-secret',
+    }
+
+
+def test_sumspay_configuration_requires_all_backend_settings():
+    with pytest.raises(SumsPayConfigurationError, match='SUMSPAY_WALLET_NUMBER'):
+        load_sumspay_configuration({})
+
+
+def test_sumspay_payment_configuration_does_not_require_webhook_secret():
+    configuration = sumspay_test_configuration()
+    configuration.pop('SUMSPAY_WEBHOOK_SECRET')
+
+    loaded = load_sumspay_configuration(configuration)
+
+    assert loaded.webhook_secret == ''
+
+
+def test_sumspay_webhook_secret_is_required_and_whitespace_is_normalized():
+    with pytest.raises(SumsPayConfigurationError, match='SUMSPAY_WEBHOOK_SECRET'):
+        load_sumspay_webhook_secret({})
+    assert load_sumspay_webhook_secret({
+        'SUMSPAY_WEBHOOK_SECRET': '  test-only-secret \n',
+    }) == 'test-only-secret'
+
+
+def test_sumspay_configuration_requires_explicit_environment_and_https_url():
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_BASE_URL'] = 'http://provider.example'
+    with pytest.raises(SumsPayConfigurationError, match='HTTPS'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_ENVIRONMENT'] = 'live-ish'
+    with pytest.raises(SumsPayConfigurationError, match='sandbox or production'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_CONSUMER_KEY'] = 'unrecognized-test-key'
+    with pytest.raises(SumsPayConfigurationError, match='sp_live_ or sp_test_'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_CONSUMER_KEY'] = 'sp_live_sk_live-test'
+    with pytest.raises(SumsPayConfigurationError, match='cannot be used in the sandbox'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_ENVIRONMENT'] = 'production'
+    with pytest.raises(SumsPayConfigurationError, match='cannot be used in the production'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration.update({
+        'SUMSPAY_ENVIRONMENT': 'production',
+        'SUMSPAY_CONSUMER_KEY': 'sp_live_sk_live-test',
+    })
+    assert load_sumspay_configuration(configuration).environment == 'production'
+
+
+def test_sumspay_configuration_does_not_expose_secrets_in_repr():
+    configuration = load_sumspay_configuration(sumspay_test_configuration())
+    representation = repr(configuration)
+    assert 'test-consumer-secret' not in representation
+    assert 'test-webhook-secret' not in representation
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Configuration customer',
+            phone='254712345678',
+            auth_token='sumspay-configuration-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-CONFIGURATION-ERROR',
+            customer_phone='254712345678',
+            total=1200,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
+
+    def reject_payment(**_kwargs):
+        raise SumsPayConfigurationError(
+            'SumsPay configuration is incomplete. Missing: SUMSPAY_CONSUMER_KEY.'
+        )
+
+    monkeypatch.setattr(
+        payment_routes.sumspay_collections,
+        'initiate_payment',
+        reject_payment,
+    )
+    response = app.test_client().post(
+        '/api/payments/sumspay/stk-push',
+        json={'order_id': order_id, 'phone': '254712345678'},
+        headers={'Authorization': 'Bearer sumspay-configuration-test-token'},
+    )
+
+    assert response.status_code == 503
+    assert response.get_json() == {'error': 'SumsPay is not configured for payments.'}
+    assert 'SUMSPAY_CONSUMER_KEY' in caplog.text
+    assert 'test-consumer-secret' not in caplog.text
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_stk_authentication_error_logs_safe_detail(caplog, monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Authentication customer',
+            phone='254712345678',
+            auth_token='sumspay-authentication-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-AUTHENTICATION-ERROR',
+            customer_phone='254712345678',
+            total=1200,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
+
+    def reject_authentication(**_kwargs):
+        raise SumsPayAuthError(
+            'SumsPay rejected the token request (HTTP 401).'
+        )
+
+    monkeypatch.setattr(
+        payment_routes.sumspay_collections,
+        'initiate_payment',
+        reject_authentication,
+    )
+    response = app.test_client().post(
+        '/api/payments/sumspay/stk-push',
+        json={'order_id': order_id, 'phone': '254712345678'},
+        headers={'Authorization': 'Bearer sumspay-authentication-test-token'},
+    )
+
+    assert response.status_code == 502
+    assert response.get_json() == {
+        'error': 'SumsPay could not authenticate this payment request.',
+    }
+    assert 'HTTP 401' in caplog.text
+    assert 'test-consumer-secret' not in caplog.text
+
+
+def test_sumspay_access_token_cache_expires_at_configured_deadline():
+    now = [100.0]
+    cache = AccessTokenCache(clock=lambda: now[0])
+    cache.store('opaque-access-token', 200.0)
+    assert cache.get() == 'opaque-access-token'
+
+    now[0] = 200.0
+    assert cache.get() is None
+
+
+def test_sumspay_oauth_uses_documented_basic_auth_and_reuses_token(monkeypatch):
+    for name, value in sumspay_test_configuration().items():
+        monkeypatch.setenv(name, value)
+    now = [100.0]
+
+    class TokenResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                'access_token': 'opaque-access-token',
+                'token_type': 'Bearer',
+                'expires_in': 3600,
+            }
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return TokenResponse()
+
+    session = Session()
+    oauth = SumsPayOAuthClient(session=session, clock=lambda: now[0])
+    assert oauth.get_access_token() == 'opaque-access-token'
+    assert oauth.get_access_token() == 'opaque-access-token'
+    assert len(session.calls) == 1
+    url, options = session.calls[0]
+    assert url == 'https://sandbox.provider.example/v1/oauth/token'
+    assert options['auth'] == (
+        'sp_test_sk_test-consumer-key',
+        'test-consumer-secret',
+    )
+    assert options['data'] == {'grant_type': 'client_credentials'}
+    assert options['timeout'] == (5, 10)
+    assert 'Idempotency-Key' not in options['headers']
+
+    now[0] = 3650.0
+    assert oauth.get_access_token() == 'opaque-access-token'
+    assert len(session.calls) == 2
+
+
+def test_sumspay_oauth_handles_invalid_credentials_and_timeout(monkeypatch):
+    for name, value in sumspay_test_configuration().items():
+        monkeypatch.setenv(name, value)
+
+    class RejectedResponse:
+        status_code = 401
+
+    class RejectedSession:
+        def post(self, *args, **kwargs):
+            return RejectedResponse()
+
+    with pytest.raises(SumsPayAuthError, match='rejected'):
+        SumsPayOAuthClient(session=RejectedSession()).get_access_token()
+
+    class TimeoutSession:
+        def post(self, *args, **kwargs):
+            raise requests.Timeout()
+
+    with pytest.raises(SumsPayHTTPError, match='timed out') as error:
+        SumsPayOAuthClient(session=TimeoutSession()).get_access_token()
+    assert error.value.status_code == 503
+
+
+def test_sumspay_oauth_exposes_safe_rate_limit_and_address_errors(monkeypatch):
+    for name, value in sumspay_test_configuration().items():
+        monkeypatch.setenv(name, value)
+
+    class StatusResponse:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    class StatusSession:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+        def post(self, *args, **kwargs):
+            return StatusResponse(self.status_code)
+
+    with pytest.raises(SumsPayAuthError, match='HTTP 403'):
+        SumsPayOAuthClient(session=StatusSession(403)).get_access_token()
+    with pytest.raises(SumsPayHTTPError, match='rate limited') as error:
+        SumsPayOAuthClient(session=StatusSession(429)).get_access_token()
+    assert error.value.status_code == 429
+
+
+def test_sumspay_collections_use_documented_payload_and_status_url(monkeypatch):
+    for name, value in sumspay_test_configuration().items():
+        monkeypatch.setenv(name, value)
+
+    class Response:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    class OAuth:
+        def validate_configuration(self):
+            return load_sumspay_configuration()
+
+        def get_access_token(self):
+            return 'test-access-token'
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append(('GET', url, kwargs))
+            if url.endswith('/v1/payment_networks'):
+                return Response(200, {
+                    'networks': [{
+                        'payment_method': 'MPESA_KEN',
+                        'network': 'mpesa',
+                        'currency': 'KES',
+                        'default': True,
+                        'enabled': True,
+                    }],
+                    'prefixes': [{'from': '0700', 'to': '0729', 'network': 'mpesa'}],
+                })
+            return Response(200, {
+                'id': 'collection-id',
+                'status': 'confirmed',
+                'amount': 150000,
+                'confirmed_amount': 150000,
+                'currency': 'KES',
+            })
+
+        def post(self, url, **kwargs):
+            self.calls.append(('POST', url, kwargs))
+            return Response(201, {
+                'id': 'collection-id',
+                'status': 'pending',
+                'amount': 150000,
+                'currency': 'KES',
+                'collection_reference': 'ORDER-10-1',
+                'wallet_account': '254700000000',
+            })
+
+    session = Session()
+    service = SumsPayCollectionsService(
+        oauth_client=OAuth(),
+        session=session,
+        sleeper=lambda _delay: None,
+    )
+    created = service.initiate_payment(
+        amount_minor=150000,
+        phone='254712345678',
+        source_ref='5b0c1e0e-3d1a-4a52-9a52-0c3f3f1f6a11',
+        collection_reference='ORDER-10-1',
+        idempotency_key='attempt-key',
+    )
+    polled = service.get_payment_status(created['id'])
+
+    create_call = next(call for call in session.calls if call[0] == 'POST')
+    assert create_call[1] == 'https://sandbox.provider.example/v1/collections'
+    assert create_call[2]['headers']['Authorization'] == 'Bearer test-access-token'
+    assert create_call[2]['headers']['Idempotency-Key'] == 'attempt-key'
+    assert create_call[2]['json'] == {
+        'amount': 150000,
+        'currency': 'KES',
+        'payer_phone': '254712345678',
+        'source': 'eshop',
+        'payment_method': 'MPESA_KEN',
+        'source_ref': '5b0c1e0e-3d1a-4a52-9a52-0c3f3f1f6a11',
+        'collection_reference': 'ORDER-10-1',
+    }
+    assert set(create_call[2]['json']) == {
+        'amount', 'currency', 'payer_phone', 'source', 'payment_method',
+        'source_ref', 'collection_reference',
+    }
+    assert polled['status'] == 'confirmed'
+
+
+def test_sumspay_collections_reject_disabled_or_unsupported_network(monkeypatch):
+    for name, value in sumspay_test_configuration().items():
+        monkeypatch.setenv(name, value)
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                'networks': [{
+                    'payment_method': 'MPESA_KEN',
+                    'network': 'mpesa',
+                    'currency': 'KES',
+                    'enabled': False,
+                }],
+                'prefixes': [],
+            }
+
+    class OAuth:
+        def validate_configuration(self):
+            return load_sumspay_configuration()
+
+        def get_access_token(self):
+            return 'test-access-token'
+
+    class Session:
+        def get(self, *args, **kwargs):
+            return Response()
+
+    service = SumsPayCollectionsService(OAuth(), session=Session())
+    with pytest.raises(SumsPayHTTPError) as error:
+        service.initiate_payment(
+            amount_minor=150000,
+            phone='254712345678',
+            source_ref=str(uuid4()),
+            collection_reference='ORDER-11-1',
+            idempotency_key='attempt-key',
+        )
+    assert error.value.status_code == 422
+
+
+def test_sumspay_collection_timeout_retries_with_same_idempotency_key(monkeypatch):
+    for name, value in sumspay_test_configuration().items():
+        monkeypatch.setenv(name, value)
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                'networks': [{
+                    'payment_method': 'MPESA_KEN',
+                    'network': 'mpesa',
+                    'currency': 'KES',
+                    'enabled': True,
+                }],
+                'prefixes': [{'from': '0700', 'to': '0729', 'network': 'mpesa'}],
+            }
+
+    class OAuth:
+        def validate_configuration(self):
+            return load_sumspay_configuration()
+
+        def get_access_token(self):
+            return 'test-access-token'
+
+    class Session:
+        def __init__(self):
+            self.posts = []
+
+        def get(self, *args, **kwargs):
+            return Response()
+
+        def post(self, url, **kwargs):
+            self.posts.append((url, kwargs))
+            raise requests.Timeout()
+
+    session = Session()
+    service = SumsPayCollectionsService(
+        OAuth(), session=session, sleeper=lambda _delay: None,
+    )
+    with pytest.raises(SumsPayHTTPError) as error:
+        service.initiate_payment(
+            amount_minor=150000,
+            phone='254712345678',
+            source_ref=str(uuid4()),
+            collection_reference='ORDER-12-1',
+            idempotency_key='same-attempt-key',
+        )
+    assert error.value.status_code == 503
+    assert len(session.posts) == 2
+    assert session.posts[0][1]['headers']['Idempotency-Key'] == 'same-attempt-key'
+    assert session.posts[0][1]['json'] == session.posts[1][1]['json']
+
+
+def _signed_sumspay_webhook(payload, secret='test-webhook-secret'):
+    raw_body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    timestamp = str(int(time.time()))
+    signed_content = timestamp.encode('ascii') + b'.' + raw_body
+    signature = hmac.new(
+        secret.encode('utf-8'), signed_content, hashlib.sha256
+    ).hexdigest()
+    return raw_body, f't={timestamp},v1={signature}'
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_webhook_rejects_invalid_signature(monkeypatch):
+    monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
+    app = create_app()
+    raw_body, _ = _signed_sumspay_webhook({'id': 'evt-invalid', 'type': 'collection.confirmed'})
+    response = app.test_client().post(
+        '/api/webhooks/sumspay', data=raw_body,
+        headers={'SumsPay-Signature': f't={int(time.time())},v1=' + ('0' * 64)},
+        content_type='application/json',
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == {'error': 'Invalid SumsPay webhook signature.'}
+    with app.app_context():
+        assert SumsPayWebhookEvent.query.count() == 0
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_webhook_missing_secret_fails_closed_and_logs_no_secret(caplog, monkeypatch):
+    def missing_secret():
+        raise SumsPayConfigurationError(
+            'SUMSPAY_WEBHOOK_SECRET is not configured.'
+        )
+
+    monkeypatch.setattr(
+        webhook_routes,
+        'load_sumspay_webhook_secret',
+        missing_secret,
+    )
+    app = create_app()
+    response = app.test_client().post(
+        '/api/webhooks/sumspay2',
+        data=b'{}',
+        headers={'SumsPay-Signature': 't=1,v1=invalid'},
+        content_type='application/json',
+    )
+
+    assert response.status_code == 503
+    assert response.get_json() == {
+        'error': 'SumsPay webhook verification is not configured.',
+    }
+    assert 'SUMSPAY_WEBHOOK_SECRET is missing' in caplog.text
+    assert 'test-only-secret' not in caplog.text
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_webhook_rejects_wrong_secret_missing_header_and_modified_body(monkeypatch):
+    monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'configured-test-secret')
+    app = create_app()
+    client = app.test_client()
+    payload = {
+        'id': 'event-signature-validation',
+        'type': 'collection.confirmed',
+        'data': {
+            'collection_id': 'collection-signature-validation',
+            'amount': 1000,
+            'currency': 'KES',
+        },
+    }
+    raw_body, wrong_secret_signature = _signed_sumspay_webhook(
+        payload,
+        secret='different-test-secret',
+    )
+    wrong_secret = client.post(
+        '/api/webhooks/sumspay2',
+        data=raw_body,
+        headers={'SumsPay-Signature': wrong_secret_signature},
+        content_type='application/json',
+    )
+    missing_header = client.post(
+        '/api/webhooks/sumspay2',
+        data=raw_body,
+        content_type='application/json',
+    )
+    valid_raw_body, valid_signature = _signed_sumspay_webhook(
+        {**payload, 'id': 'event-modified-body'},
+        secret='configured-test-secret',
+    )
+    modified_body = valid_raw_body.replace(b'"amount":1000', b'"amount":1100')
+    tampered = client.post(
+        '/api/webhooks/sumspay2',
+        data=modified_body,
+        headers={'SumsPay-Signature': valid_signature},
+        content_type='application/json',
+    )
+
+    assert wrong_secret.status_code == 400
+    assert missing_header.status_code == 400
+    assert tampered.status_code == 400
+    with app.app_context():
+        assert SumsPayWebhookEvent.query.count() == 0
+
+
+def test_sumspay_webhook_signature_accepts_rotation_signatures_and_rejects_stale():
+    secret = 'whsec_test-secret'
+    now = int(time.time())
+    raw_body = b'{"id":"evt_1"}'
+    content = str(now).encode('ascii') + b'.' + raw_body
+    good = hmac.new(secret.encode(), content, hashlib.sha256).hexdigest()
+    bad = '0' * 64
+
+    assert verify_sumspay_webhook_signature(
+        raw_body, f't={now},v1={bad},v1={good}', secret, now
+    )
+    assert not verify_sumspay_webhook_signature(
+        raw_body, f't={now - 301},v1={good}', secret, now
+    )
+    assert not verify_sumspay_webhook_signature(
+        raw_body, f't={now},v1={good}', 'whsec_wrong', now
+    )
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_webhook_processes_success_idempotently(monkeypatch):
+    monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
+    app = create_app()
+    with app.app_context():
+        order = Order(
+            order_number='SUMSPAY-WEBHOOK-ORDER',
+            customer_phone='254700000000',
+            total=1200,
+        )
+        db.session.add(order)
+        db.session.flush()
+        payment = SumsPayPayment(
+            order_id=order.id,
+            provider_payment_id='collection-verified-1',
+            amount=1200,
+            phone_masked='254****0000',
+            idempotency_key='sumspay-webhook-test-key',
+        )
+        db.session.add(payment)
+        db.session.commit()
+        order_id = order.id
+
+    raw_body, signature = _signed_sumspay_webhook({
+        'id': 'event-confirmed-1',
+        'type': 'collection.confirmed',
+        'created_at': '2026-12-07T09:41:13Z',
+        'data': {
+            'collection_id': 'collection-verified-1',
+            'amount': 120000,
+            'currency': 'KES',
+            'mpesa_code': 'SAB1C2D3E4',
+            'payer_phone': '***678',
+        },
+    })
+    client = app.test_client()
+    headers = {'SumsPay-Signature': signature}
+    first = client.post('/api/webhooks/sumspay2', data=raw_body, headers=headers)
+    second = client.post('/api/webhooks/sumspay', data=raw_body, headers=headers)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.get_json() == {'received': True}
+    assert second.get_json() == {'received': True}
+    with app.app_context():
+        payment = SumsPayPayment.query.filter_by(order_id=order_id).one()
+        order = db.session.get(Order, order_id)
+        assert payment.internal_status == 'SUCCESS'
+        assert order.payment_status == 'PAID'
+        assert OrderPaymentVerification.query.filter_by(
+            order_id=order_id, verification_source='sumspay_webhook'
+        ).count() == 1
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_webhook_handles_failed_late_success_expiry_and_reversal(monkeypatch):
+    monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
+    app = create_app()
+    with app.app_context():
+        order = Order(
+            order_number='SUMSPAY-ORDER-OUT-OF-ORDER',
+            customer_phone='254700000000',
+            total=1500,
+        )
+        db.session.add(order)
+        db.session.flush()
+        db.session.add(SumsPayPayment(
+            order_id=order.id,
+            provider_payment_id='collection-out-of-order',
+            amount=1500,
+            phone_masked='254****0000',
+            idempotency_key='sumspay-out-of-order-key',
+        ))
+        db.session.commit()
+        order_id = order.id
+
+    client = app.test_client()
+
+    def deliver(event_id, event_type, data=None):
+        body, signature = _signed_sumspay_webhook({
+            'id': event_id,
+            'type': event_type,
+            'data': data or {'collection_id': 'collection-out-of-order'},
+        })
+        return client.post(
+            '/api/webhooks/sumspay',
+            data=body,
+            headers={'SumsPay-Signature': signature},
+        )
+
+    assert deliver('event-failed-1', 'collection.failed', {
+        'collection_id': 'collection-out-of-order',
+        'failure_reason': 'Customer declined',
+        'failure_code': 'DECLINED',
+    }).status_code == 200
+    with app.app_context():
+        assert db.session.get(Order, order_id).payment_status == 'PENDING'
+    assert deliver('event-expired-1', 'collection.expired').status_code == 200
+    assert deliver('event-confirmed-late', 'collection.confirmed', {
+        'collection_id': 'collection-out-of-order',
+        'amount': 150000,
+        'currency': 'KES',
+        'mpesa_code': 'LATE123',
+    }).status_code == 200
+    assert deliver('event-expired-after-success', 'collection.expired').status_code == 200
+    assert deliver('event-reversed', 'collection.reversed').status_code == 200
+    assert deliver('event-confirmed-after-reversal', 'collection.confirmed', {
+        'collection_id': 'collection-out-of-order',
+        'amount': 150000,
+        'currency': 'KES',
+        'mpesa_code': 'LATE123',
+    }).status_code == 200
+
+    with app.app_context():
+        payment = SumsPayPayment.query.filter_by(order_id=order_id).one()
+        order = db.session.get(Order, order_id)
+        assert payment.internal_status == 'REVERSED'
+        assert order.payment_status == 'PENDING'
+        assert round(sum(p.amount for p in order.payment_verifications), 2) == 0
+        assert SumsPayWebhookEvent.query.filter_by(
+            event_id='event-expired-1'
+        ).one().processing_status == 'IGNORED_OUT_OF_ORDER'
+        assert SumsPayWebhookEvent.query.filter_by(
+            event_id='event-confirmed-after-reversal'
+        ).one().processing_status == 'IGNORED_OUT_OF_ORDER'
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_webhook_rolls_back_when_database_commit_fails(monkeypatch):
+    monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
+    app = create_app()
+    with app.app_context():
+        order = Order(
+            order_number='SUMSPAY-WEBHOOK-DB-FAILURE',
+            customer_phone='254700000000',
+            total=1000,
+        )
+        db.session.add(order)
+        db.session.flush()
+        db.session.add(SumsPayPayment(
+            order_id=order.id,
+            provider_payment_id='unknown-collection',
+            amount=1000,
+            phone_masked='254****0000',
+            idempotency_key='sumspay-db-failure-test-key',
+        ))
+        db.session.commit()
+    raw_body, signature = _signed_sumspay_webhook({
+        'id': 'event-db-failure',
+        'type': 'collection.failed',
+        'data': {'collection_id': 'unknown-collection'},
+    })
+
+    def fail_commit():
+        raise OperationalError(
+            'COMMIT', {}, RuntimeError('database unavailable')
+        )
+
+    monkeypatch.setattr(db.session, 'commit', fail_commit)
+    response = app.test_client().post(
+        '/api/webhooks/sumspay',
+        data=raw_body,
+        headers={'SumsPay-Signature': signature},
+    )
+
+    assert response.status_code == 503
+    with app.app_context():
+        assert SumsPayWebhookEvent.query.filter_by(
+            event_id='event-db-failure'
+        ).first() is None
+        assert SumsPayPayment.query.filter_by(
+            provider_payment_id='unknown-collection'
+        ).one().internal_status == 'CREATED'
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_status_requires_customer_authentication():
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Payment status customer',
+            phone='254700000000',
+            auth_token='sumspay-status-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-STATUS-TEST',
+            customer_phone='254700000000',
+            total=1200,
+        )
+        db.session.add_all([customer, order])
+        db.session.flush()
+        db.session.add(SumsPayPayment(
+            order_id=order.id,
+            amount=1200,
+            phone_masked='254****0000',
+            idempotency_key='sumspay-status-test-key',
+        ))
+        db.session.commit()
+        order_id = order.id
+
+    client = app.test_client()
+    url = f'/api/payments/sumspay/orders/{order_id}/status'
+    assert client.get(url).status_code == 401
+
+    customer_headers = {
+        'Authorization': 'Bearer sumspay-status-test-token',
+    }
+    own_order = client.get(url, headers=customer_headers)
+    assert own_order.status_code == 200
+    assert own_order.get_json()['payment']['internal_status'] == 'CREATED'
+    for _ in range(2):
+        duplicate_attempt = client.post(
+            '/api/payments/sumspay/stk-push',
+            json={'order_id': order_id, 'phone': '254700000000'},
+            headers=customer_headers,
+        )
+        assert duplicate_attempt.status_code == 409
+    with app.app_context():
+        assert SumsPayPayment.query.filter_by(order_id=order_id).count() == 1
+
+    customer = Customer(
+        full_name='Different customer',
+        phone='254711111111',
+        auth_token='different-customer-token',
+    )
+    with app.app_context():
+        db.session.add(customer)
+        db.session.commit()
+    another_order = client.get(url, headers={
+        'Authorization': 'Bearer different-customer-token',
+    })
+    assert another_order.status_code == 403
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_stk_push_is_idempotent_per_active_order(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='STK customer',
+            phone='254712345678',
+            auth_token='sumspay-stk-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-STK-IDEMPOTENT',
+            customer_phone='254712345678',
+            total=1500,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
+
+    class Collections:
+        def __init__(self):
+            self.calls = []
+
+        def initiate_payment(self, **kwargs):
+            self.calls.append(kwargs)
+            return {
+                'id': 'collection-stk-idempotent',
+                'status': 'pending',
+                'amount': kwargs['amount_minor'],
+                'currency': 'KES',
+                'collection_reference': kwargs['collection_reference'],
+            }
+
+    collections = Collections()
+    monkeypatch.setattr(payment_routes, 'sumspay_collections', collections)
+    headers = {'Authorization': 'Bearer sumspay-stk-test-token'}
+    client = app.test_client()
+    url = '/api/payments/sumspay/stk-push'
+    first = client.post(url, json={
+        'order_id': order_id,
+        'phone': '254712345678',
+    }, headers=headers)
+    second = client.post(url, json={
+        'order_id': order_id,
+        'phone': '254712345678',
+    }, headers=headers)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.get_json()['payment']['internal_status'] == 'PENDING'
+    assert second.get_json()['payment']['provider_payment_id'] == 'collection-stk-idempotent'
+    assert len(collections.calls) == 1
+    assert len(collections.calls[0]['idempotency_key']) <= 64
+    with app.app_context():
+        attempt = SumsPayPaymentAttempt.query.filter_by(order_id=order_id).one()
+        order = db.session.get(Order, order_id)
+        assert attempt.provider_reference == f'ORDER-{order_id}-1'
+        assert attempt.amount == 1500
+        assert order.payment_status == 'PENDING'
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_failed_attempt_retries_with_a_new_collection_reference(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Retry customer',
+            phone='254712345678',
+            auth_token='sumspay-retry-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-RETRY-ORDER',
+            customer_phone='254712345678',
+            total=1500,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
+
+    class Collections:
+        def __init__(self):
+            self.references = []
+
+        def initiate_payment(self, **kwargs):
+            self.references.append(kwargs['collection_reference'])
+            return {
+                'id': f'collection-{len(self.references)}',
+                'status': 'failed',
+                'amount': kwargs['amount_minor'],
+                'currency': 'KES',
+                'collection_reference': kwargs['collection_reference'],
+            }
+
+    collections = Collections()
+    monkeypatch.setattr(payment_routes, 'sumspay_collections', collections)
+    client = app.test_client()
+    headers = {'Authorization': 'Bearer sumspay-retry-test-token'}
+    request_data = {'order_id': order_id, 'phone': '254712345678'}
+    first = client.post(
+        '/api/payments/sumspay/stk-push', json=request_data, headers=headers,
+    )
+    second = client.post(
+        '/api/payments/sumspay/stk-push', json=request_data, headers=headers,
+    )
+
+    assert first.status_code == 200
+    assert first.get_json()['payment']['internal_status'] == 'FAILED'
+    assert second.status_code == 200
+    assert second.get_json()['payment']['internal_status'] == 'FAILED'
+    assert collections.references == [
+        f'ORDER-{order_id}-1',
+        f'ORDER-{order_id}-2',
+    ]
+    with app.app_context():
+        assert OrderPaymentVerification.query.filter_by(order_id=order_id).count() == 0
+        assert SumsPayPaymentAttempt.query.filter_by(order_id=order_id).count() == 2
+        assert db.session.get(Order, order_id).payment_status == 'PENDING'
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_amount_mismatch_never_marks_order_paid(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Mismatch customer',
+            phone='254712345678',
+            auth_token='sumspay-mismatch-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-MISMATCH-ORDER',
+            customer_phone='254712345678',
+            total=1500,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
+
+    class Collections:
+        def initiate_payment(self, **kwargs):
+            return {
+                'id': 'collection-amount-mismatch',
+                'status': 'confirmed',
+                'amount': kwargs['amount_minor'] - 100,
+                'confirmed_amount': kwargs['amount_minor'] - 100,
+                'currency': 'KES',
+                'collection_reference': kwargs['collection_reference'],
+            }
+
+    monkeypatch.setattr(payment_routes, 'sumspay_collections', Collections())
+    response = app.test_client().post(
+        '/api/payments/sumspay/stk-push',
+        json={'order_id': order_id, 'phone': '254712345678'},
+        headers={'Authorization': 'Bearer sumspay-mismatch-test-token'},
+    )
+
+    assert response.status_code == 202
+    assert response.get_json()['payment']['internal_status'] == 'REVIEW'
+    with app.app_context():
+        assert db.session.get(Order, order_id).payment_status == 'PENDING'
+        assert OrderPaymentVerification.query.filter_by(order_id=order_id).count() == 0
+
+
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
+def test_sumspay_status_polls_owner_order_and_reconciles_verified_amount(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Polling customer',
+            phone='254712345678',
+            auth_token='sumspay-poll-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-POLL-CONFIRM',
+            customer_phone='254712345678',
+            total=1500,
+        )
+        db.session.add_all([customer, order])
+        db.session.flush()
+        payment = SumsPayPaymentAttempt(
+            order_id=order.id,
+            provider_payment_id='collection-poll-confirm',
+            provider_reference=f'ORDER-{order.id}-1',
+            source_ref=str(uuid4()),
+            idempotency_key=str(uuid4()),
+            amount=1500,
+            phone_masked='254****678',
+            internal_status='PENDING',
+        )
+        db.session.add(payment)
+        db.session.commit()
+        order_id = order.id
+
+    class Collections:
+        def __init__(self):
+            self.calls = 0
+
+        def get_payment_status(self, collection_id):
+            self.calls += 1
+            assert collection_id == 'collection-poll-confirm'
+            return {
+                'id': collection_id,
+                'status': 'confirmed',
+                'amount': 150000,
+                'confirmed_amount': 150000,
+                'currency': 'KES',
+                'mpesa_code': 'SAB1C2D3E4',
+            }
+
+    collections = Collections()
+    monkeypatch.setattr(payment_routes, 'sumspay_collections', collections)
+    client = app.test_client()
+    headers = {'Authorization': 'Bearer sumspay-poll-test-token'}
+    url = f'/api/payments/sumspay/orders/{order_id}/status'
+    first = client.get(url, headers=headers)
+    second = client.get(url, headers=headers)
+
+    assert first.status_code == 200
+    assert first.get_json()['payment']['internal_status'] == 'SUCCESS'
+    assert first.get_json()['order_payment_status'] == 'PAID'
+    assert second.status_code == 200
+    assert collections.calls == 1
+    with app.app_context():
+        assert OrderPaymentVerification.query.filter_by(
+            order_id=order_id,
+            verification_source='sumspay_webhook',
+        ).count() == 1
 
 
 def test_public_deals_uses_only_active_admin_offers_not_legacy_deals():
@@ -211,7 +1323,7 @@ def test_admin_offer_create_edit_delete_syncs_public_deals(monkeypatch):
 def test_fish_kraft_category_migration_preserves_category_id_and_product_references():
     app = create_app()
     with app.app_context():
-        canonical_category = Category.query.filter_by(name='Fish and Kraft Kitchen').one()
+        canonical_category = Category.query.filter_by(name='Cooked Fish & Kraft Kitchen').one()
         legacy_category = Category(
             name='Fish and Craft Kitchen',
             slug='fish-and-craft-kitchen',
@@ -225,21 +1337,21 @@ def test_fish_kraft_category_migration_preserves_category_id_and_product_referen
         legacy_product = Product(
             name='Legacy category product',
             description='',
-            category='Fish and Kraft Kitchen',
+            category='Cooked Fish & Kraft Kitchen',
             category_id=legacy_category.id,
             selling_price=100,
         )
         duplicate_category_product = Product(
             name='Duplicate category product',
             description='',
-            category='Fish and Kraft Kitchen',
+            category='Cooked Fish & Kraft Kitchen',
             category_id=canonical_category.id,
             selling_price=100,
         )
         unlinked_legacy_product = Product(
             name='Unlinked legacy category product',
             description='',
-            category='Fish and Kraft Kitchen',
+            category='Cooked Fish & Kraft Kitchen',
             selling_price=100,
         )
         db.session.add_all([legacy_product, duplicate_category_product, unlinked_legacy_product])
@@ -257,9 +1369,9 @@ def test_fish_kraft_category_migration_preserves_category_id_and_product_referen
         assert saved_category.display_order == 7
         assert saved_category.is_active is False
         assert saved_category.show_on_homepage is False
-        assert db.session.get(Category, duplicate_category_id).name == 'Fish and Kraft Kitchen'
+        assert db.session.get(Category, duplicate_category_id).name == 'Cooked Fish & Kraft Kitchen'
         saved_products = [db.session.get(Product, product_id) for product_id in product_ids]
-        assert all(product.category == 'Fish and Kraft Kitchen' for product in saved_products)
+        assert all(product.category == 'Cooked Fish & Kraft Kitchen' for product in saved_products)
         assert all(product.category_id == duplicate_category_id for product in saved_products)
 
 def test_category_reconciliation_archives_old_category_rows_without_deleting_them():
@@ -302,7 +1414,7 @@ def test_category_reconciliation_maps_plural_fish_butchery_without_losing_produc
     app = create_app()
     client = app.test_client()
     with app.app_context():
-        canonical_category = Category.query.filter_by(name='Fish Butchery').one()
+        canonical_category = Category.query.filter_by(name='Raw Fish Butchery').one()
         legacy_category = Category(
             name='Fish Butcheries',
             slug='fish-butcheries-legacy',
@@ -330,7 +1442,7 @@ def test_category_reconciliation_maps_plural_fish_butchery_without_losing_produc
         archived_category = db.session.get(Category, legacy_category_id)
         active_categories = Category.query.filter_by(is_active=True).order_by(Category.display_order).all()
         assert saved_product is not None
-        assert saved_product.category == 'Fish Butchery'
+        assert saved_product.category == 'Raw Fish Butchery'
         assert saved_product.category_id == canonical_category_id
         assert archived_category is not None
         assert archived_category.is_active is False
@@ -461,7 +1573,62 @@ def test_order_creation_calculates_subtotal_and_reference():
     assert payload['building_location_details'] == 'Apt 24, Floor 3'
     assert 'order_number' in payload
     assert payload['status'] == 'PENDING_CONFIRMATION'
+    assert payload['payment_status'] == 'PENDING'
     assert len(payload['items']) == 2
+
+
+def test_pickup_order_needs_no_destination_and_supports_optional_instructions():
+    app = create_app()
+    client = app.test_client()
+    pickup = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'customer': {'name': 'Jane Doe', 'phone': '0712345678'},
+    })
+
+    assert pickup.status_code == 201
+    pickup_order = pickup.get_json()['order']
+    assert pickup_order['delivery_fee'] == 0
+    assert pickup_order['additional_location_details'] == ''
+    assert pickup_order['payment_status'] == 'PENDING'
+    tracked = client.get(f"/api/orders/tracking/{pickup_order['tracking_number']}")
+    assert tracked.status_code == 200
+    assert tracked.get_json()['order']['status'] == 'PENDING_CONFIRMATION'
+
+    instructed = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'additional_location_details': 'Please call when I arrive at the store.',
+        'customer': {'name': 'Jane Doe', 'phone': '0712345678'},
+    })
+    assert instructed.status_code == 201
+    assert instructed.get_json()['order']['additional_location_details'] == (
+        'Please call when I arrive at the store.'
+    )
+
+
+def test_order_rejects_legacy_wallet_payment_request_without_creating_paid_order():
+    app = create_app()
+    client = app.test_client()
+    response = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'use_prepaid_balance': True,
+        'customer': {'name': 'Jane Doe', 'phone': '0712345678'},
+    })
+
+    assert response.status_code == 400
+    assert 'unavailable' in response.get_json()['error'].lower()
+    with app.app_context():
+        assert Order.query.count() == 0
+
+
+def test_sumspay_payment_requires_auth_and_webhook_requires_secret(monkeypatch):
+    monkeypatch.delenv('SUMSPAY_WEBHOOK_SECRET', raising=False)
+    client = create_app().test_client()
+
+    payment = client.post('/api/payments/sumspay/stk-push', json={})
+    webhook = client.post('/api/webhooks/sumspay2', json={})
+
+    assert payment.status_code == 401
+    assert webhook.status_code == 503
 
 
 def test_repeated_order_idempotency_key_does_not_decrement_stock_twice():
@@ -593,7 +1760,7 @@ def test_shop_categories_have_at_least_three_purchasable_products_and_hero_rotat
     client = app.test_client()
 
     products = client.get('/api/products').get_json()['products']
-    for category in ('Fish Butchery', 'Fish and Kraft Kitchen', 'Combos', 'Others'):
+    for category in ('Raw Fish Butchery', 'Cooked Fish & Kraft Kitchen', 'Combos & Snacks', 'Others'):
         category_products = [product for product in products if product['category'] == category]
         assert len(category_products) >= 1
         assert all(not product['demo_only'] for product in category_products)
@@ -655,7 +1822,7 @@ def test_seeded_category_products_can_be_ordered():
     )
     product = next(
         product for product in client.get('/api/products').get_json()['products']
-        if product['category'] == 'Combos'
+        if product['category'] == 'Combos & Snacks'
     )
 
     response = create_order(
@@ -1044,7 +2211,7 @@ def test_existing_catalog_is_not_reconciled_again_on_app_restart(tmp_path, monke
 
     app = create_app()
     with app.app_context():
-        kitchen = Category.query.filter_by(name='Fish and Kraft Kitchen').one()
+        kitchen = Category.query.filter_by(name='Cooked Fish & Kraft Kitchen').one()
         kitchen.display_order = 41
         kitchen.show_on_homepage = False
         product = Product(
@@ -1069,7 +2236,7 @@ def test_existing_catalog_is_not_reconciled_again_on_app_restart(tmp_path, monke
         kitchen = db.session.get(Category, kitchen_id)
         product = db.session.get(Product, product_id)
         assert kitchen is not None
-        assert kitchen.name == 'Fish and Kraft Kitchen'
+        assert kitchen.name == 'Cooked Fish & Kraft Kitchen'
         assert kitchen.display_order == 41
         assert kitchen.show_on_homepage is False
         assert product is not None
@@ -1121,7 +2288,7 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
     assert product['specifications'] == 'Non-Spicy'
     assert product['featured'] is True
-    assert product['category'] == 'Fish and Kraft Kitchen'
+    assert product['category'] == 'Cooked Fish & Kraft Kitchen'
 
 
 def test_admin_product_creation_persists_without_description_and_generates_unique_sku(monkeypatch):
@@ -1275,7 +2442,7 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
             'name': f'Category assignment sample {index}',
             'category': category_name,
             'category_id': str(category_id),
-            'selected_specifications': json.dumps(['Non-Spicy']) if category_name == 'Fish and Kraft Kitchen' else '[]',
+            'selected_specifications': json.dumps(['Non-Spicy']) if category_name == 'Cooked Fish & Kraft Kitchen' else '[]',
             'selling_price': '100',
             'unit': 'kg',
             'stock_quantity': '2',
@@ -1285,7 +2452,7 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
         product = created.get_json()['product']
         assert product['category'] == category_name
         assert product['category_id'] == category_id
-        if category_name == 'Fish and Kraft Kitchen':
+        if category_name == 'Cooked Fish & Kraft Kitchen':
             assert product['serving_sizes'] == []
             assert product['specifications'] == 'Non-Spicy'
         matching_category_products = client.get(
@@ -1294,7 +2461,7 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
         assert any(item['id'] == product['id'] for item in matching_category_products)
 
         update_payload = {'category': category_name, 'category_id': category_id}
-        if category_name == 'Fish and Kraft Kitchen':
+        if category_name == 'Cooked Fish & Kraft Kitchen':
             update_payload['selected_specifications'] = ['Non-Spicy']
         updated = client.put(
             f"/api/admin/products/{product['id']}",
@@ -1305,16 +2472,16 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
         updated_product = updated.get_json()['product']
         assert updated_product['category'] == category_name
         assert updated_product['category_id'] == category_id
-        if category_name == 'Fish and Kraft Kitchen':
+        if category_name == 'Cooked Fish & Kraft Kitchen':
             assert updated_product['serving_sizes'] == []
             assert updated_product['specifications'] == 'Non-Spicy'
 
     with app.app_context():
-        kitchen_id = Category.query.filter_by(name='Fish and Kraft Kitchen').one().id
-        combos_id = Category.query.filter_by(name='Combos').one().id
+        kitchen_id = Category.query.filter_by(name='Cooked Fish & Kraft Kitchen').one().id
+        combos_id = Category.query.filter_by(name='Combos & Snacks').one().id
     kitchen_product = client.post('/api/admin/products', headers=headers, data={
         'name': 'Kitchen reassignment regression',
-        'category': 'Fish and Kraft Kitchen',
+        'category': 'Cooked Fish & Kraft Kitchen',
         'category_id': str(kitchen_id),
         'selling_price': '100',
         'unit': 'pcs',
@@ -1326,7 +2493,7 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
     reassigned = client.put(
         f'/api/admin/products/{kitchen_product_id}',
         headers=headers,
-        json={'category': 'Combos', 'category_id': combos_id},
+        json={'category': 'Combos & Snacks', 'category_id': combos_id},
     )
     assert reassigned.status_code == 200
     assert reassigned.get_json()['product']['category_id'] == combos_id
@@ -1343,7 +2510,7 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
         existing_product_count = Product.query.count()
     invalid_category = client.post('/api/admin/products', headers=headers, data={
         'name': 'Invalid category must not persist',
-        'category': 'Fish and Kraft Kitchen',
+        'category': 'Cooked Fish & Kraft Kitchen',
         'category_id': '999999',
         'selling_price': '100',
         'unit': 'pcs',
@@ -1659,6 +2826,215 @@ def test_admin_category_delete_reassigns_products_from_json_body(monkeypatch):
         reassigned = db.session.get(Product, product_id)
         assert reassigned.category_id == target_id
         assert reassigned.category == 'Delete target category'
+
+
+def test_category_crud_preserves_product_data_and_deleted_categories_stay_deleted(monkeypatch, tmp_path):
+    database_path = tmp_path / 'category-crud.sqlite'
+    monkeypatch.setattr(Config, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{database_path}')
+    monkeypatch.setenv('PAZURI_AUTO_SEED_CATALOG', 'false')
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+
+    existing_categories = client.get('/api/admin/categories', headers=headers)
+    assert existing_categories.status_code == 200
+    category = next(
+        item for item in existing_categories.get_json()['categories']
+        if item['name'] == 'Raw Fish Butchery'
+    )
+    category_id = category['id']
+
+    with app.app_context():
+        db.session.get(Category, category_id).name = 'Fish Butchery'
+        db.session.commit()
+
+    duplicate = client.post('/api/admin/categories', headers=headers, json={
+        'name': 'Raw Fish Butchery',
+        'description': 'Fresh fish selection',
+        'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/raw-fish.jpg',
+        'display_order': 1,
+    })
+    assert duplicate.status_code == 400
+
+    with app.app_context():
+        product = Product(
+            sku=f'CATEGORY-CRUD-{uuid4().hex[:8].upper()}',
+            name='Category CRUD product',
+            description='Keep this product record intact.',
+            category='Fish Butchery',
+            category_id=category_id,
+            selling_price=750,
+            stock_quantity=8,
+            image_url='https://res.cloudinary.com/pazuri-test/image/upload/product.jpg',
+        )
+        db.session.add(product)
+        db.session.commit()
+        product_id = product.id
+        existing_category = db.session.get(Category, category_id)
+        original_category_description = existing_category.description
+        original_category_image_url = existing_category.image_url
+
+    invalid_image_update = client.put(
+        f'/api/admin/categories/{category_id}',
+        headers=headers,
+        json={
+            'description': 'This update must not be partially applied.',
+            'image_url': '/tmp/category-preview.png',
+        },
+    )
+    assert invalid_image_update.status_code == 400
+    with app.app_context():
+        unchanged_category = db.session.get(Category, category_id)
+        assert unchanged_category.description == original_category_description
+        assert unchanged_category.image_url == original_category_image_url
+
+    updated = client.put(f'/api/admin/categories/{category_id}', headers=headers, json={
+        'name': 'Raw Fish Butchery',
+        'description': 'Updated raw fish category',
+        'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/cooked-fish.jpg',
+        'display_order': 2,
+    })
+    assert updated.status_code == 200
+    assert updated.get_json()['category']['id'] == category_id
+    assert updated.get_json()['category']['slug'] == 'raw-fish-butchery'
+    with app.app_context():
+        saved_product = db.session.get(Product, product_id)
+        assert saved_product.category_id == category_id
+        assert saved_product.category == 'Raw Fish Butchery'
+        assert saved_product.description == 'Keep this product record intact.'
+        assert saved_product.selling_price == 750
+        assert saved_product.stock_quantity == 8
+        assert saved_product.image_url.endswith('/product.jpg')
+
+    target_id = next(
+        item['id'] for item in existing_categories.get_json()['categories']
+        if item['name'] == 'Others'
+    )
+    rejected_delete = client.delete(f'/api/admin/categories/{category_id}', headers=headers)
+    assert rejected_delete.status_code == 409
+    deleted = client.delete(
+        f'/api/admin/categories/{category_id}',
+        headers=headers,
+        json={'reassign_to': target_id},
+    )
+    assert deleted.status_code == 200
+    with app.app_context():
+        assert db.session.get(Category, category_id) is None
+        reassigned = db.session.get(Product, product_id)
+        assert reassigned.category_id == target_id
+        assert reassigned.category == 'Others'
+        assert reassigned.description == 'Keep this product record intact.'
+        assert reassigned.selling_price == 750
+        assert reassigned.stock_quantity == 8
+        assert reassigned.image_url.endswith('/product.jpg')
+
+    restarted_client = create_app().test_client()
+    assert all(
+        item['name'] != 'Raw Fish Butchery'
+        for item in restarted_client.get('/api/categories').get_json()['categories']
+    )
+
+
+def test_legacy_category_name_migration_preserves_existing_ids_and_products(monkeypatch, tmp_path):
+    database_path = tmp_path / 'category-name-migration.sqlite'
+    monkeypatch.setattr(Config, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{database_path}')
+    monkeypatch.setenv('PAZURI_AUTO_SEED_CATALOG', 'false')
+    app = create_app()
+    with app.app_context():
+        category = Category.query.filter_by(name='Raw Fish Butchery').first()
+        assert category is not None
+        category.name = 'Fish Butchery'
+        category.image_url = 'category.jpg'
+        product = Product(
+            sku=f'CATEGORY-MIGRATION-{uuid4().hex[:8].upper()}',
+            name='Migration preservation product',
+            description='Existing description',
+            category='Fish Butchery',
+            category_id=category.id,
+            selling_price=425,
+            stock_quantity=6,
+            image_url='product.jpg',
+        )
+        db.session.add(product)
+        db.session.commit()
+        category_id = category.id
+        product_id = product.id
+
+        migrate_category_display_names(db)
+
+        migrated_category = db.session.get(Category, category_id)
+        migrated_product = db.session.get(Product, product_id)
+        assert migrated_category.name == 'Raw Fish Butchery'
+        assert migrated_category.image_url == 'category.jpg'
+        assert migrated_product.category_id == category_id
+        assert migrated_product.category == 'Raw Fish Butchery'
+        assert migrated_product.description == 'Existing description'
+        assert migrated_product.selling_price == 425
+        assert migrated_product.stock_quantity == 6
+        assert migrated_product.image_url == 'product.jpg'
+
+
+def test_legacy_category_migration_skips_ambiguous_category_ids(monkeypatch, tmp_path):
+    database_path = tmp_path / 'ambiguous-category-migration.sqlite'
+    monkeypatch.setattr(Config, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{database_path}')
+    monkeypatch.setenv('PAZURI_AUTO_SEED_CATALOG', 'false')
+    app = create_app()
+    with app.app_context():
+        existing_category = Category.query.filter_by(name='Raw Fish Butchery').first()
+        assert existing_category is not None
+        legacy_category = Category(
+            name='Fish Butchery',
+            slug='fish-butchery-legacy',
+            image_url='legacy-category.jpg',
+        )
+        db.session.add(legacy_category)
+        db.session.flush()
+        product = Product(
+            sku=f'CATEGORY-AMBIGUOUS-{uuid4().hex[:8].upper()}',
+            name='Ambiguous category product',
+            description='Keep the existing category relationship.',
+            category='Fish Butchery',
+            category_id=legacy_category.id,
+            selling_price=325,
+            stock_quantity=2,
+            image_url='legacy-product.jpg',
+        )
+        db.session.add(product)
+        db.session.commit()
+        existing_category_id = existing_category.id
+        legacy_category_id = legacy_category.id
+        product_id = product.id
+
+        migrate_category_display_names(db)
+
+        assert db.session.get(Category, existing_category_id).name == 'Raw Fish Butchery'
+        assert db.session.get(Category, legacy_category_id).name == 'Fish Butchery'
+        preserved_product = db.session.get(Product, product_id)
+        assert preserved_product.category_id == legacy_category_id
+        assert preserved_product.category == 'Fish Butchery'
+
+
+def test_category_name_startup_migration_requires_explicit_opt_in(monkeypatch, tmp_path):
+    database_path = tmp_path / 'category-migration-opt-in.sqlite'
+    monkeypatch.setattr(Config, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{database_path}')
+    monkeypatch.setenv('PAZURI_AUTO_SEED_CATALOG', 'false')
+    monkeypatch.delenv('PAZURI_MIGRATE_CATEGORY_DISPLAY_NAMES', raising=False)
+    app = create_app()
+    with app.app_context():
+        category = Category.query.filter_by(name='Raw Fish Butchery').first()
+        assert category is not None
+        category.name = 'Fish Butchery'
+        db.session.commit()
+        category_id = category.id
+
+    restarted_app = create_app()
+    with restarted_app.app_context():
+        assert db.session.get(Category, category_id).name == 'Fish Butchery'
+
+    monkeypatch.setenv('PAZURI_MIGRATE_CATEGORY_DISPLAY_NAMES', 'true')
+    migrated_app = create_app()
+    with migrated_app.app_context():
+        assert db.session.get(Category, category_id).name == 'Raw Fish Butchery'
 
 
 def test_admin_offer_and_deal_deletes_return_success_only_after_commit(monkeypatch):
@@ -2423,3 +3799,213 @@ def test_media_cleanup_rechecks_content_references_before_cloudinary_delete(monk
         assert db.session.get(ProductMediaCleanupJob, referenced_job_id).status == 'pending'
         assert db.session.get(ProductMediaCleanupJob, referenced_job_id).last_error == 'Image is still referenced by product or site content.'
         assert db.session.get(ProductMediaCleanupJob, unreferenced_job_id).status == 'completed'
+
+
+def test_business_hours_opening_and_closing_boundaries_use_nairobi_time():
+    config = {
+        'schedule': DEFAULT_BUSINESS_HOURS,
+        'ordering_enabled': True,
+        'manual_status': 'AUTO',
+    }
+    nairobi = ZoneInfo('Africa/Nairobi')
+
+    assert business_hours_status(datetime(2026, 12, 14, 9, 0, tzinfo=nairobi), config)['can_order'] is True
+    assert business_hours_status(datetime(2026, 12, 14, 8, 59, tzinfo=nairobi), config)['can_order'] is False
+    assert business_hours_status(datetime(2026, 12, 14, 20, 59, tzinfo=nairobi), config)['can_order'] is True
+    monday_close = business_hours_status(datetime(2026, 12, 14, 21, 0, tzinfo=nairobi), config)
+    assert monday_close['can_order'] is False
+    assert monday_close['next_open_at'] == '2026-12-15T09:00:00+03:00'
+
+    assert business_hours_status(datetime(2026, 12, 19, 20, 59, tzinfo=nairobi), config)['can_order'] is True
+    assert business_hours_status(datetime(2026, 12, 20, 10, 0, tzinfo=nairobi), config)['can_order'] is True
+    sunday_close = business_hours_status(datetime(2026, 12, 20, 20, 0, tzinfo=nairobi), config)
+    assert sunday_close['can_order'] is False
+    assert sunday_close['next_open_at'] == '2026-12-21T09:00:00+03:00'
+
+
+def test_manual_business_hours_overrides_and_disabled_ordering():
+    now = datetime(2026, 12, 14, 22, 0, tzinfo=ZoneInfo('Africa/Nairobi'))
+    schedule_config = {'schedule': DEFAULT_BUSINESS_HOURS, 'ordering_enabled': True}
+
+    assert business_hours_status(now, {**schedule_config, 'manual_status': 'OPEN'})['can_order'] is True
+    manual_closed = business_hours_status(
+        datetime(2026, 12, 14, 10, 0, tzinfo=ZoneInfo('Africa/Nairobi')),
+        {**schedule_config, 'manual_status': 'CLOSED'},
+    )
+    assert manual_closed['can_order'] is False
+    assert business_hours_status(now, {
+        **schedule_config,
+        'manual_status': 'OPEN',
+        'ordering_enabled': False,
+    })['can_order'] is False
+
+
+def test_closed_shop_rejects_online_order_before_creating_records(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    monkeypatch.setattr(order_routes, 'business_hours_status', lambda: {
+        'is_open': False,
+        'can_order': False,
+        'next_open_at': '2026-12-15T09:00:00+03:00',
+    })
+
+    response = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'customer': {'name': 'Jane Doe', 'phone': '+254700000001'},
+    })
+
+    assert response.status_code == 423
+    assert response.get_json()['business_hours']['can_order'] is False
+    with app.app_context():
+        assert Order.query.count() == 0
+
+
+def test_admin_can_update_weekly_business_hours_and_manual_shop_status(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    schedule = {day: dict(hours) for day, hours in DEFAULT_BUSINESS_HOURS.items()}
+    schedule['monday'] = {'open': '10:00', 'close': '18:00'}
+
+    updated = client.put('/api/admin/settings', headers=headers, json={
+        'business_hours': schedule,
+        'ordering_enabled': False,
+        'shop_status_override': 'OPEN',
+    })
+    assert updated.status_code == 200
+    status = client.get('/api/business-hours').get_json()['business_hours']
+    assert status['schedule']['monday'] == {'open': '10:00', 'close': '18:00'}
+    assert status['manual_status'] == 'OPEN'
+    assert status['is_open'] is True
+    assert status['can_order'] is False
+
+    invalid = client.put('/api/admin/settings', headers=headers, json={
+        'business_hours': {**schedule, 'monday': {'open': '20:00', 'close': '09:00'}},
+    })
+    assert invalid.status_code == 400
+    assert 'Closing time' in invalid.get_json()['error']
+
+
+def test_customer_order_history_is_authenticated_and_scoped_to_account():
+    app = create_app()
+    client = app.test_client()
+    token = f'customer-orders-{uuid4()}'
+    phone = '+254711111113'
+    with app.app_context():
+        db.session.add(Customer(
+            full_name='Order History Customer',
+            phone=phone,
+            auth_token=token,
+            is_active=True,
+        ))
+        db.session.add_all([
+            Order(order_number='PF-ACCOUNT-1', customer_phone=phone, total=150, payment_status='PENDING'),
+            Order(order_number='PF-OTHER-1', customer_phone='+254722222224', total=300, payment_status='PAID'),
+        ])
+        db.session.commit()
+
+    unauthorized = client.get('/api/customer/orders')
+    assert unauthorized.status_code == 401
+
+    response = client.get('/api/customer/orders', headers={'Authorization': f'Bearer {token}'})
+    assert response.status_code == 200
+    orders = response.get_json()['orders']
+    assert [order['order_number'] for order in orders] == ['PF-ACCOUNT-1']
+    assert 'customer_phone' not in orders[0]
+
+
+def test_notification_failure_does_not_fail_accepted_order(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        product = Product(
+            sku=f'NOTICE-{uuid4().hex[:8].upper()}',
+            name='Notification isolation test product',
+            description='Test only',
+            category='Fish Butchery',
+            selling_price=50,
+            stock_quantity=10,
+            is_available=True,
+        )
+        db.session.add(product)
+        db.session.commit()
+        product_id = product.id
+    def fail_notifications(_order):
+        raise RuntimeError('provider unavailable')
+
+    monkeypatch.setattr(order_routes, 'business_hours_status', lambda: {
+        'is_open': True,
+        'can_order': True,
+        'next_open_at': None,
+    })
+    monkeypatch.setattr(order_routes, 'notify_order_created', fail_notifications)
+    response = create_order(client, {
+        'items': [{'product_id': product_id, 'quantity': 1}],
+        'customer': {'name': 'Notification Test', 'phone': '0711111114'},
+    })
+
+    assert response.status_code == 201
+    assert response.get_json()['order']['payment_status'] == 'PENDING'
+    with app.app_context():
+        assert Order.query.filter_by(customer_phone='254711111114').count() == 1
+
+
+def test_order_notification_delivery_is_idempotent(monkeypatch):
+    app = create_app()
+    sent = []
+    monkeypatch.setenv('ORDER_NOTIFICATION_EMAIL', 'orders@example.com')
+    monkeypatch.setattr(order_notifications, '_send_email', lambda order, _payload: sent.append(order.order_number))
+    with app.app_context():
+        order = Order(
+            order_number='PF-NOTIFICATION-1',
+            customer_phone='+254711111115',
+            total=1250,
+            payment_status='PENDING',
+        )
+        db.session.add(order)
+        db.session.commit()
+        order_id = order.id
+        order_notifications.notify_order_created(order)
+        order_notifications.notify_order_created(db.session.get(Order, order_id))
+        assert sent == ['PF-NOTIFICATION-1']
+        delivery = OrderNotificationDelivery.query.filter_by(order_id=order_id, channel='email').one()
+        assert delivery.status == 'sent'
+        assert delivery.event_key == f'order:{order_id}:email'
+        assert OrderNotificationDelivery.query.filter_by(
+            event_key=f'order:{order_id}:unconfigured',
+        ).one_or_none() is None
+
+
+def test_notification_devices_require_admin_auth_and_keep_subscription_keys_private(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    unauthorized = client.get('/api/admin/notifications/devices')
+    assert unauthorized.status_code == 401
+
+    headers = _authorized_admin_headers(client, monkeypatch)
+    invalid = client.post('/api/admin/notifications/devices', headers=headers, json={
+        'subscription': {
+            'endpoint': f'http://push.example.test/{uuid4()}',
+            'keys': {'p256dh': 'public-key', 'auth': 'auth-secret'},
+        },
+    })
+    assert invalid.status_code == 400
+
+    response = client.post('/api/admin/notifications/devices', headers=headers, json={
+        'device_label': 'Test administrator device',
+        'subscription': {
+            'endpoint': f'https://push.example.test/{uuid4()}',
+            'keys': {'p256dh': 'public-key', 'auth': 'auth-secret'},
+        },
+    })
+    assert response.status_code == 201
+    device_id = response.get_json()['device']['id']
+    devices = client.get('/api/admin/notifications/devices', headers=headers).get_json()['devices']
+    assert len(devices) == 1
+    assert devices[0]['device_label'] == 'Test administrator device'
+    assert 'endpoint' not in devices[0]
+    assert 'p256dh_key' not in devices[0]
+    assert 'auth_key' not in devices[0]
+
+    deleted = client.delete(f'/api/admin/notifications/devices/{device_id}', headers=headers)
+    assert deleted.status_code == 200

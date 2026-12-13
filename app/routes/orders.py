@@ -1,11 +1,11 @@
 from datetime import datetime
-import re
 from uuid import uuid4
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import text, update
 from sqlalchemy.orm import joinedload
 
+from app.business_hours import business_hours_status
 from app.extensions import db
 from app.models import (
     DeliveryDestination,
@@ -13,25 +13,17 @@ from app.models import (
     LegalAcceptance,
     Order,
     OrderItem,
-    OrderPaymentVerification,
     OrderStatusUpdate,
     Product,
     Sale,
     SaleItem,
     StockMovement,
-    WalletAccount,
-    WalletTransaction,
 )
 from app.models import ProductVariation
-from app.loyalty_redemptions import (
-    LoyaltyRedemptionError,
-    apply_points_to_order,
-    customer_from_request,
-)
+from app.order_notifications import notify_order_created
 from app.routes.auth import get_authenticated_admin
 from app.routes.legal import (
     PRIVACY_VERSION,
-    TERMS_VERSION,
     _session_hash,
 )
 from app.phone_numbers import normalize_kenyan_phone
@@ -59,13 +51,6 @@ def create_order():
     session_hash = _session_hash(payload.get('session_id'))
     if session_hash is None:
         return jsonify({'error': 'A valid browser session identifier is required.'}), 400
-    terms_accepted = LegalAcceptance.query.filter_by(
-        session_hash=session_hash,
-        consent_type='terms',
-        policy_version=TERMS_VERSION,
-    ).first()
-    if terms_accepted is None:
-        return jsonify({'error': 'Accept the current Terms and Conditions before placing an order.'}), 428
     if payload.get('privacy_acknowledged') is not True:
         return jsonify({'error': 'Confirm the Privacy Policy before placing an order.'}), 400
 
@@ -82,36 +67,31 @@ def create_order():
         if existing:
             return jsonify({'order': existing.to_dict(), 'duplicate': True}), 200
 
+    hours_status = business_hours_status()
+    if not hours_status['can_order']:
+        return jsonify({
+            'error': (
+                'Thank you for choosing Pazuri Fish. Our shop is currently closed. '
+                'Please come back during our opening hours to place your order.'
+                if not hours_status['is_open']
+                else 'Online ordering is temporarily paused.'
+            ),
+            'business_hours': hours_status,
+        }), 423
+
     name = str(customer.get('name') or customer.get('full_name') or '').strip()
     phone = str(customer.get('phone') or customer.get('mobile') or '').strip()
-    email = str(customer.get('email') or '').strip()
     if not name or not phone:
         return jsonify({'error': 'Customer name and phone are required.'}), 400
-    if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
-        return jsonify({'error': 'Enter a valid email address.'}), 400
-
-    raw_points = payload.get('loyalty_points', 0)
-    if isinstance(raw_points, bool):
-        return jsonify({'error': 'Loyalty points must be a non-negative integer.'}), 400
-    try:
-        loyalty_points = int(raw_points or 0)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Loyalty points must be a non-negative integer.'}), 400
-    if loyalty_points < 0 or str(raw_points or 0).strip() != str(loyalty_points):
-        return jsonify({'error': 'Loyalty points must be a non-negative integer.'}), 400
-
-    use_prepaid_balance = payload.get('use_prepaid_balance', False)
-    if not isinstance(use_prepaid_balance, bool):
-        return jsonify({'error': 'use_prepaid_balance must be a boolean.'}), 400
-    rewards_customer = None
-    if loyalty_points > 0 or use_prepaid_balance:
-        rewards_customer = customer_from_request()
-        if (
-            rewards_customer is None
-            or not rewards_customer.is_active
-            or normalize_kenyan_phone(rewards_customer.phone) != normalize_kenyan_phone(phone)
-        ):
-            return jsonify({'error': 'Sign in with the customer account linked to this mobile number to use rewards or prepaid funds.'}), 401
+    if len(name) < 2 or not any(character.isalpha() for character in name):
+        return jsonify({'error': 'Enter a meaningful full name.'}), 400
+    phone = normalize_kenyan_phone(phone)
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+    if payload.get('use_prepaid_balance') or payload.get('loyalty_points'):
+        return jsonify({
+            'error': 'Rewards and prepaid payments are unavailable in checkout. New orders remain unpaid until confirmed.',
+        }), 400
 
     subtotal = 0.0
     prepared_items = []
@@ -154,33 +134,42 @@ def create_order():
     destination_id = payload.get('destination_id')
     destination = None
     zone = None
-    if destination_id is None:
-        return jsonify({'error': 'Select a recognized delivery landmark.'}), 400
-    try:
-        destination = db.session.get(DeliveryDestination, int(destination_id))
-    except (TypeError, ValueError):
-        destination = None
-    if destination is None or not destination.is_active:
-        return jsonify({'error': 'Selected delivery landmark is not recognized or is unavailable.'}), 400
-    zone = destination.zone
-    if zone is None or not zone.is_active:
-        return jsonify({'error': 'Selected delivery landmark is not in an active delivery zone.'}), 400
-    delivery_fee = float(
-        destination.fee_kes if destination.fee_kes is not None else zone.fee_kes
-    )
+    if destination_id is not None:
+        try:
+            destination = db.session.get(DeliveryDestination, int(destination_id))
+        except (TypeError, ValueError):
+            destination = None
+        if destination is None or not destination.is_active:
+            return jsonify({'error': 'Selected delivery landmark is not recognized or is unavailable.'}), 400
+        zone = destination.zone
+        if zone is None or not zone.is_active:
+            return jsonify({'error': 'Selected delivery landmark is not in an active delivery zone.'}), 400
+        delivery_fee = float(
+            destination.fee_kes if destination.fee_kes is not None else zone.fee_kes
+        )
+        delivery_zone = zone.name
+        destination_name = destination.name
+        destination_type = destination.type
+        destination_address = destination.address
+        dispatch_hub = zone.dispatch_hub or ''
+        delivery_area = str(payload.get('delivery_area') or customer.get('location') or zone.name)
+    else:
+        delivery_fee = 0.0
+        delivery_zone = ''
+        destination_name = ''
+        destination_type = ''
+        destination_address = ''
+        dispatch_hub = ''
+        delivery_area = ''
 
-    delivery_zone = zone.name
-    destination_name = destination.name
-    destination_type = destination.type
-    destination_address = destination.address
-    additional_location_details = str(payload.get('additional_location_details') or customer.get('instructions') or '')
+    additional_location_details = str(payload.get('additional_location_details') or customer.get('instructions') or '').strip()
     building_location_details = str(
         payload.get('building_location_details')
         or customer.get('building_location_details')
         or ''
     ).strip()
-    dispatch_hub = zone.dispatch_hub or ''
-    delivery_area = str(payload.get('delivery_area') or customer.get('location') or (zone.name if zone else 'Nairobi') or 'Nairobi')
+    if destination is not None:
+        additional_location_details = additional_location_details or destination.name
 
     total = round(subtotal + delivery_fee - discount, 2)
 
@@ -192,7 +181,7 @@ def create_order():
         idempotency_key=idempotency_key or None,
         customer_name=name,
         customer_phone=phone,
-        customer_email=email,
+        customer_email='',
         delivery_area=delivery_area,
         delivery_address=destination_address,
         delivery_zone=delivery_zone,
@@ -235,13 +224,6 @@ def create_order():
             policy_version='1.0',
         ),
     ])
-
-    if loyalty_points:
-        try:
-            apply_points_to_order(rewards_customer, order, loyalty_points)
-        except LoyaltyRedemptionError as error:
-            db.session.rollback()
-            return jsonify({'error': str(error)}), 400
 
     for item in prepared_items:
         product = item['product']
@@ -304,44 +286,17 @@ def create_order():
             user_id='customer',
         ))
 
-    if use_prepaid_balance:
-        wallet = WalletAccount.query.filter_by(
-            customer_id=rewards_customer.id,
-        ).with_for_update().first()
-        if wallet is None or float(wallet.balance or 0) <= 0:
-            db.session.rollback()
-            return jsonify({'error': 'No available prepaid balance was found.'}), 400
-        wallet_payment = min(round(float(wallet.balance), 2), round(float(order.total), 2))
-        if wallet_payment <= 0:
-            db.session.rollback()
-            return jsonify({'error': 'There is no amount remaining to pay from your prepaid account.'}), 400
-        wallet.balance = round(float(wallet.balance) - wallet_payment, 2)
-        wallet.total_spent = round(float(wallet.total_spent or 0) + wallet_payment, 2)
-        wallet.updated_at = datetime.utcnow()
-        wallet_transaction = WalletTransaction(
-            account_id=wallet.id,
-            transaction_type='purchase_deduction',
-            amount=-wallet_payment,
-            balance_after=wallet.balance,
-            reference_type='order',
-            reference_id=str(order.id),
-            description=f'Prepaid payment for order {order.order_number}',
-            status='completed',
-        )
-        db.session.add(wallet_transaction)
-        db.session.flush()
-        db.session.add(OrderPaymentVerification(
-            order_id=order.id,
-            payment_method='Prepaid Account',
-            payment_reference=f'WALLET-{wallet_transaction.id}',
-            amount=wallet_payment,
-            verification_source='wallet_ledger',
-            note='Confirmed from the customer prepaid wallet ledger.',
-        ))
-        order.payment_status = 'PAID' if wallet_payment >= round(float(order.total), 2) else 'PARTIALLY_PAID'
-
     db.session.commit()
-    return jsonify({'order': Order.query.get(order.id).to_dict()}), 201
+    order_response = Order.query.get(order.id).to_dict()
+    try:
+        notify_order_created(order)
+    except Exception:
+        current_app.logger.exception(
+            'order_notification_dispatch_failed order_id=%s order_number=%s',
+            order.id,
+            order.order_number,
+        )
+    return jsonify({'order': order_response}), 201
 
 
 @orders_bp.post('/pos/sales')

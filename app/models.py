@@ -4,6 +4,7 @@ from datetime import datetime
 
 from app.extensions import db
 from flask import current_app, has_app_context
+from sqlalchemy import text
 
 
 def get_cdn_url(path: str) -> str:
@@ -492,6 +493,127 @@ class OrderPaymentVerification(db.Model):
         return data
 
 
+class SumsPayPayment(db.Model):
+    __tablename__ = 'sumspay_payments'
+
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=False, unique=True, index=True)
+    provider_payment_id = db.Column(db.String(200), unique=True, index=True)
+    provider_reference = db.Column(db.String(200), unique=True, index=True)
+    idempotency_key = db.Column(db.String(100), unique=True, index=True)
+    amount = db.Column(db.Float, nullable=False)
+    currency = db.Column(db.String(10), nullable=False, default='KES')
+    phone_masked = db.Column(db.String(40), nullable=False)
+    internal_status = db.Column(db.String(20), nullable=False, default='CREATED', index=True)
+    provider_status = db.Column(db.String(80))
+    mpesa_receipt_code = db.Column(db.String(100))
+    failure_code = db.Column(db.String(80))
+    failure_description = db.Column(db.String(500))
+    last_poll_at = db.Column(db.DateTime)
+    provider_response = db.Column(db.JSON)
+    confirmed_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    order = db.relationship('Order', backref=db.backref('sumspay_payment', uselist=False))
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'order_id': self.order_id,
+            'provider_payment_id': self.provider_payment_id,
+            'provider_reference': self.provider_reference,
+            'amount': float(self.amount),
+            'currency': self.currency,
+            'phone_masked': self.phone_masked,
+            'internal_status': self.internal_status,
+            'provider_status': self.provider_status,
+            'mpesa_receipt_code': self.mpesa_receipt_code,
+            'failure_code': self.failure_code,
+            'failure_description': self.failure_description,
+            'last_poll_at': self.last_poll_at.isoformat() if self.last_poll_at else None,
+            'confirmed_at': self.confirmed_at.isoformat() if self.confirmed_at else None,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class SumsPayPaymentAttempt(db.Model):
+    __tablename__ = 'sumspay_payment_attempts'
+
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=False, index=True)
+    provider_payment_id = db.Column(db.String(200), unique=True, index=True)
+    provider_reference = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    source_ref = db.Column(db.String(36), nullable=False)
+    idempotency_key = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    amount = db.Column(db.Float, nullable=False)
+    currency = db.Column(db.String(10), nullable=False, default='KES')
+    phone_masked = db.Column(db.String(40), nullable=False)
+    internal_status = db.Column(db.String(20), nullable=False, default='CREATED', index=True)
+    provider_status = db.Column(db.String(80))
+    mpesa_receipt_code = db.Column(db.String(100))
+    failure_code = db.Column(db.String(80))
+    failure_description = db.Column(db.String(500))
+    last_poll_at = db.Column(db.DateTime)
+    provider_response = db.Column(db.JSON)
+    confirmed_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    order = db.relationship(
+        'Order',
+        backref=db.backref('sumspay_payment_attempts', lazy=True),
+    )
+
+    __table_args__ = (
+        db.Index(
+            'uq_sumspay_active_attempt_per_order',
+            'order_id',
+            unique=True,
+            postgresql_where=text(
+                "internal_status IN ('CREATED', 'PROCESSING', 'PENDING', 'SUCCESS', 'REVIEW')"
+            ),
+            sqlite_where=text(
+                "internal_status IN ('CREATED', 'PROCESSING', 'PENDING', 'SUCCESS', 'REVIEW')"
+            ),
+        ),
+    )
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'order_id': self.order_id,
+            'provider_payment_id': self.provider_payment_id,
+            'provider_reference': self.provider_reference,
+            'amount': float(self.amount),
+            'currency': self.currency,
+            'phone_masked': self.phone_masked,
+            'internal_status': self.internal_status,
+            'provider_status': self.provider_status,
+            'mpesa_receipt_code': self.mpesa_receipt_code,
+            'failure_code': self.failure_code,
+            'failure_description': self.failure_description,
+            'last_poll_at': self.last_poll_at.isoformat() if self.last_poll_at else None,
+            'confirmed_at': self.confirmed_at.isoformat() if self.confirmed_at else None,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class SumsPayWebhookEvent(db.Model):
+    __tablename__ = 'sumspay_webhook_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_id = db.Column(db.String(200), unique=True, nullable=False, index=True)
+    provider_payment_id = db.Column(db.String(200), index=True)
+    event_type = db.Column(db.String(100))
+    processing_status = db.Column(db.String(20), nullable=False, default='RECEIVED')
+    received_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    processed_at = db.Column(db.DateTime)
+    safe_error_description = db.Column(db.String(500))
+
+
 class DeliveryZone(db.Model):
     __tablename__ = 'delivery_zones'
 
@@ -745,6 +867,35 @@ class AdminSetting(db.Model):
     key = db.Column(db.String(100), unique=True, nullable=False)
     value = db.Column(db.Text, default='')
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AdminPushSubscription(db.Model):
+    __tablename__ = 'admin_push_subscriptions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    admin_id = db.Column(db.Integer, nullable=False, index=True)
+    endpoint = db.Column(db.Text, nullable=False, unique=True)
+    p256dh_key = db.Column(db.Text, nullable=False)
+    auth_key = db.Column(db.Text, nullable=False)
+    device_label = db.Column(db.String(200), default='Administrator device')
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    last_used_at = db.Column(db.DateTime)
+
+
+class OrderNotificationDelivery(db.Model):
+    __tablename__ = 'order_notification_deliveries'
+
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, nullable=False, index=True)
+    order_number = db.Column(db.String(80), nullable=False, index=True)
+    channel = db.Column(db.String(40), nullable=False, index=True)
+    recipient = db.Column(db.String(255), nullable=False)
+    event_key = db.Column(db.String(255), nullable=False, unique=True)
+    status = db.Column(db.String(20), nullable=False, default='pending', index=True)
+    error_message = db.Column(db.Text, default='')
+    attempt_count = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    sent_at = db.Column(db.DateTime)
 
 
 class AdminToken(db.Model):

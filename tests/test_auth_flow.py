@@ -1,6 +1,10 @@
 import os
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
+TEST_ADMIN_EMAIL = 'noah@gmail.com'
+TEST_ADMIN_PASSWORD = 'Test-only-password-123!'
+os.environ['INITIAL_ADMIN_EMAIL'] = TEST_ADMIN_EMAIL
+os.environ['INITIAL_ADMIN_PASSWORD'] = TEST_ADMIN_PASSWORD
 
 from app import create_app
 from app.extensions import db
@@ -64,10 +68,9 @@ def test_admin_registration_rejects_unauthorized_email_and_short_password():
 
 def test_admin_valid_login_returns_token():
     app, client = _client()
-    # noah@gmail.com is a seeded admin with password pazuri@2026
     login = client.post('/api/auth/login', json={
-        'email': 'noah@gmail.com',
-        'password': 'pazuri@2026',
+        'email': TEST_ADMIN_EMAIL,
+        'password': TEST_ADMIN_PASSWORD,
     })
     assert login.status_code == 200
     payload = login.get_json()
@@ -78,7 +81,7 @@ def test_admin_valid_login_returns_token():
 def test_admin_login_rejects_invalid_password_and_unknown_email():
     app, client = _client()
     bad_password = client.post('/api/auth/login', json={
-        'email': 'noah@gmail.com',
+        'email': TEST_ADMIN_EMAIL,
         'password': 'WrongPassword123!',
     })
     assert bad_password.status_code == 401
@@ -89,19 +92,19 @@ def test_admin_login_rejects_invalid_password_and_unknown_email():
     })
     assert unknown_email.status_code == 403
 
-    missing = client.post('/api/auth/login', json={'email': 'noah@gmail.com'})
+    missing = client.post('/api/auth/login', json={'email': TEST_ADMIN_EMAIL})
     assert missing.status_code == 400
 
 
 def test_admin_token_refresh_issues_new_token():
     app, client = _client()
     first = client.post('/api/auth/login', json={
-        'email': 'noah@gmail.com',
-        'password': 'pazuri@2026',
+        'email': TEST_ADMIN_EMAIL,
+        'password': TEST_ADMIN_PASSWORD,
     }).get_json()['token']
     second = client.post('/api/auth/login', json={
-        'email': 'noah@gmail.com',
-        'password': 'pazuri@2026',
+        'email': TEST_ADMIN_EMAIL,
+        'password': TEST_ADMIN_PASSWORD,
     }).get_json()['token']
     assert first != second
 
@@ -112,12 +115,12 @@ def test_admin_token_refresh_issues_new_token():
 def test_concurrent_admin_logins_are_both_valid():
     app, client = _client()
     token_a = client.post('/api/auth/login', json={
-        'email': 'noah@gmail.com',
-        'password': 'pazuri@2026',
+        'email': TEST_ADMIN_EMAIL,
+        'password': TEST_ADMIN_PASSWORD,
     }).get_json()['token']
     token_b = client.post('/api/auth/login', json={
-        'email': 'noah@gmail.com',
-        'password': 'pazuri@2026',
+        'email': TEST_ADMIN_EMAIL,
+        'password': TEST_ADMIN_PASSWORD,
     }).get_json()['token']
 
     headers_a = {'Authorization': f'Bearer {token_a}'}
