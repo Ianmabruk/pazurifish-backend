@@ -1620,14 +1620,15 @@ def test_order_rejects_legacy_wallet_payment_request_without_creating_paid_order
         assert Order.query.count() == 0
 
 
-def test_sumspay_payment_and_webhook_routes_are_disabled():
+def test_sumspay_payment_requires_auth_and_webhook_requires_secret(monkeypatch):
+    monkeypatch.delenv('SUMSPAY_WEBHOOK_SECRET', raising=False)
     client = create_app().test_client()
 
     payment = client.post('/api/payments/sumspay/stk-push', json={})
     webhook = client.post('/api/webhooks/sumspay2', json={})
 
-    assert payment.status_code == 404
-    assert webhook.status_code == 404
+    assert payment.status_code == 401
+    assert webhook.status_code == 503
 
 
 def test_repeated_order_idempotency_key_does_not_decrement_stock_twice():

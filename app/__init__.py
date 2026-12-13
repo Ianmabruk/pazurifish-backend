@@ -993,30 +993,9 @@ def create_app():
         db.session.add(admin)
         db.session.commit()
 
-    # Create all three admin accounts if they don't exist
-    def ensure_all_admins():
-        from werkzeug.security import generate_password_hash
-        default_admins = [
-            ('ien@gmail.com', 'pazuri@2026', 'Ian'),
-            ('dickson@gmail.com', 'pazuri@2026', 'Dickson'),
-            ('noah@gmail.com', 'pazuri@2026', 'Noah'),
-        ]
-        for email, password, name in default_admins:
-            existing = AdminUser.query.filter_by(email=email).first()
-            if not existing:
-                admin = AdminUser(
-                    email=email,
-                    full_name=name,
-                    role='administrator',
-                    password_hash=generate_password_hash(password),
-                )
-                db.session.add(admin)
-        db.session.commit()
-
     # Call bootstrap within app context
     with app.app_context():
         bootstrap_admin()
-        ensure_all_admins()
 
     app.register_blueprint(products_bp)
     app.register_blueprint(auth_bp)
