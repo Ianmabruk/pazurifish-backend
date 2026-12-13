@@ -50,11 +50,25 @@ def _record_result(delivery, error=None):
 
 def _public_order_payload(order):
     payment_status = str(order.payment_status or 'PENDING').upper()
+    item_summary = ', '.join(
+        f'{item.quantity} x {item.product_name}'
+        for item in order.items[:5]
+    )
+    if len(order.items) > 5:
+        item_summary += f', and {len(order.items) - 5} more'
     return {
         'title': 'New Pazuri Fish order',
-        'body': f'Order {order.order_number} received · KSh {float(order.total or 0):,.0f} · Payment {payment_status.lower()}.',
+        'body': (
+            f'{order.customer_name} · {order.customer_phone} · '
+            f'{item_summary} · KSh {float(order.total or 0):,.0f}'
+        )[:240],
         'url': f'/admin?order={order.order_number}',
         'order_number': order.order_number,
+        'customer_name': order.customer_name,
+        'customer_phone': order.customer_phone,
+        'items': item_summary,
+        'location_instructions': order.additional_location_details or '',
+        'created_at': order.created_at.isoformat() if order.created_at else None,
         'total': float(order.total or 0),
         'payment_status': payment_status,
     }
@@ -106,10 +120,20 @@ def _send_email(order, payload):
     message['Subject'] = f"New Pazuri Fish order {order.order_number}"
     message['From'] = os.getenv('MAIL_FROM', username).strip()
     message['To'] = recipient
+    item_lines = '\n'.join(
+        f"- {item.quantity} x {item.product_name} — KSh {float(item.total_price or 0):,.2f}"
+        for item in order.items
+    )
     message.set_content(
         f"New order received: {order.order_number}\n"
+        f"Customer: {order.customer_name}\n"
+        f"Mobile: {order.customer_phone}\n"
+        f"Items:\n{item_lines or '- No item details available'}\n"
         f"Total: KSh {float(order.total or 0):,.0f}\n"
+        f"Order status: {str(order.order_status or 'PENDING_CONFIRMATION').upper()}\n"
         f"Payment status: {str(order.payment_status or 'PENDING').upper()}\n"
+        f"Location / instructions: {order.additional_location_details or 'Not provided'}\n"
+        f"Order date: {order.created_at.isoformat() if order.created_at else 'Not available'}\n"
     )
 
     port = int(os.getenv('MAIL_PORT', '587'))

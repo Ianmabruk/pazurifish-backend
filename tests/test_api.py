@@ -239,6 +239,7 @@ def test_sumspay_configuration_does_not_expose_secrets_in_repr():
     assert 'test-webhook-secret' not in representation
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
     app = create_app()
     with app.app_context():
@@ -278,6 +279,7 @@ def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
     assert 'test-consumer-secret' not in caplog.text
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_stk_authentication_error_logs_safe_detail(caplog, monkeypatch):
     app = create_app()
     with app.app_context():
@@ -612,6 +614,7 @@ def _signed_sumspay_webhook(payload, secret='test-webhook-secret'):
     return raw_body, f't={timestamp},v1={signature}'
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_rejects_invalid_signature(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -628,6 +631,7 @@ def test_sumspay_webhook_rejects_invalid_signature(monkeypatch):
         assert SumsPayWebhookEvent.query.count() == 0
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_missing_secret_fails_closed_and_logs_no_secret(caplog, monkeypatch):
     def missing_secret():
         raise SumsPayConfigurationError(
@@ -655,6 +659,7 @@ def test_sumspay_webhook_missing_secret_fails_closed_and_logs_no_secret(caplog, 
     assert 'test-only-secret' not in caplog.text
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_rejects_wrong_secret_missing_header_and_modified_body(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'configured-test-secret')
     app = create_app()
@@ -721,6 +726,7 @@ def test_sumspay_webhook_signature_accepts_rotation_signatures_and_rejects_stale
     )
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_processes_success_idempotently(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -774,6 +780,7 @@ def test_sumspay_webhook_processes_success_idempotently(monkeypatch):
         ).count() == 1
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_handles_failed_late_success_expiry_and_reversal(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -846,6 +853,7 @@ def test_sumspay_webhook_handles_failed_late_success_expiry_and_reversal(monkeyp
         ).one().processing_status == 'IGNORED_OUT_OF_ORDER'
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_rolls_back_when_database_commit_fails(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -893,6 +901,7 @@ def test_sumspay_webhook_rolls_back_when_database_commit_fails(monkeypatch):
         ).one().internal_status == 'CREATED'
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_status_requires_customer_authentication():
     app = create_app()
     with app.app_context():
@@ -951,6 +960,7 @@ def test_sumspay_status_requires_customer_authentication():
     assert another_order.status_code == 403
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_stk_push_is_idempotent_per_active_order(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1010,6 +1020,7 @@ def test_sumspay_stk_push_is_idempotent_per_active_order(monkeypatch):
         assert order.payment_status == 'PENDING'
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_failed_attempt_retries_with_a_new_collection_reference(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1067,6 +1078,7 @@ def test_sumspay_failed_attempt_retries_with_a_new_collection_reference(monkeypa
         assert db.session.get(Order, order_id).payment_status == 'PENDING'
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_amount_mismatch_never_marks_order_paid(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1109,6 +1121,7 @@ def test_sumspay_amount_mismatch_never_marks_order_paid(monkeypatch):
         assert OrderPaymentVerification.query.filter_by(order_id=order_id).count() == 0
 
 
+@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_status_polls_owner_order_and_reconciles_verified_amount(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1560,7 +1573,61 @@ def test_order_creation_calculates_subtotal_and_reference():
     assert payload['building_location_details'] == 'Apt 24, Floor 3'
     assert 'order_number' in payload
     assert payload['status'] == 'PENDING_CONFIRMATION'
+    assert payload['payment_status'] == 'PENDING'
     assert len(payload['items']) == 2
+
+
+def test_pickup_order_needs_no_destination_and_supports_optional_instructions():
+    app = create_app()
+    client = app.test_client()
+    pickup = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'customer': {'name': 'Jane Doe', 'phone': '0712345678'},
+    })
+
+    assert pickup.status_code == 201
+    pickup_order = pickup.get_json()['order']
+    assert pickup_order['delivery_fee'] == 0
+    assert pickup_order['additional_location_details'] == ''
+    assert pickup_order['payment_status'] == 'PENDING'
+    tracked = client.get(f"/api/orders/tracking/{pickup_order['tracking_number']}")
+    assert tracked.status_code == 200
+    assert tracked.get_json()['order']['status'] == 'PENDING_CONFIRMATION'
+
+    instructed = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'additional_location_details': 'Please call when I arrive at the store.',
+        'customer': {'name': 'Jane Doe', 'phone': '0712345678'},
+    })
+    assert instructed.status_code == 201
+    assert instructed.get_json()['order']['additional_location_details'] == (
+        'Please call when I arrive at the store.'
+    )
+
+
+def test_order_rejects_legacy_wallet_payment_request_without_creating_paid_order():
+    app = create_app()
+    client = app.test_client()
+    response = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'use_prepaid_balance': True,
+        'customer': {'name': 'Jane Doe', 'phone': '0712345678'},
+    })
+
+    assert response.status_code == 400
+    assert 'unavailable' in response.get_json()['error'].lower()
+    with app.app_context():
+        assert Order.query.count() == 0
+
+
+def test_sumspay_payment_and_webhook_routes_are_disabled():
+    client = create_app().test_client()
+
+    payment = client.post('/api/payments/sumspay/stk-push', json={})
+    webhook = client.post('/api/webhooks/sumspay2', json={})
+
+    assert payment.status_code == 404
+    assert webhook.status_code == 404
 
 
 def test_repeated_order_idempotency_key_does_not_decrement_stock_twice():
@@ -3871,20 +3938,15 @@ def test_notification_failure_does_not_fail_accepted_order(monkeypatch):
         'next_open_at': None,
     })
     monkeypatch.setattr(order_routes, 'notify_order_created', fail_notifications)
-    destination = next(
-        destination for destination in client.get('/api/delivery/destinations').get_json()['destinations']
-        if destination['name'] == 'Langata Apartments'
-    )
-
     response = create_order(client, {
         'items': [{'product_id': product_id, 'quantity': 1}],
-        'destination_id': destination['id'],
-        'customer': {'name': 'Notification Test', 'phone': '+254711111114'},
+        'customer': {'name': 'Notification Test', 'phone': '0711111114'},
     })
 
     assert response.status_code == 201
+    assert response.get_json()['order']['payment_status'] == 'PENDING'
     with app.app_context():
-        assert Order.query.filter_by(customer_phone='+254711111114').count() == 1
+        assert Order.query.filter_by(customer_phone='254711111114').count() == 1
 
 
 def test_order_notification_delivery_is_idempotent(monkeypatch):
