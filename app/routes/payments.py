@@ -336,4 +336,60 @@ def sumspay_order_status(order_id):
             except SQLAlchemyError:
                 db.session.rollback()
                 return jsonify({'error': 'Database temporarily unavailable.'}), 503
+
+
+@payments_bp.post('/initiate')
+def initiate_sumspay_collection():
+    """Initiate a SumsPay collection for a new order.
+
+    This endpoint does not require customer authentication.
+    The customer must not need an account or login to place an order.
+    Expected JSON payload: { "order_id": 1, "phone": "254712345678" }
+    """
+    import json
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'error': 'A valid payment request is required.'}), 400
+    order_id = payload.get('order_id')
+    phone = payload.get('phone') or ''
+
+    if not order_id or not isinstance(order_id, int) or order_id < 1:
+        return jsonify({'error': 'A valid order ID is required.'}), 400
+
+    from app.models import Order
+    order = Order.query.get(order_id)
+    if order is None:
+        return jsonify({'error': 'Order not found.'}), 404
+
+    # Validate phone number - customer must not need an account
+    payer_phone = normalize_kenyan_phone(phone or order.customer_phone)
+    if not payer_phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+
+    # At this point, initiate the SumsPay collection
+    # Use the existing collection initiation logic
+    from app.sumspay import sumspay_collections_initiate_payment
+    from app.sumspay_payment_state import apply_sumspay_collection_status
+
+    try:
+        result = sumspay_collections_initiate_payment(order, payer_phone)
+        outcome = apply_sumspay_collection_status(order, result)
+        if outcome == 'AMOUNT_MISMATCH':
+            return jsonify({
+                'error': 'SumsPay confirmed a collection that needs manual amount reconciliation.',
+                'amount_mismatch': True,
+            }), 202
+        db.session.commit()
+        return jsonify({
+            'collection_id': result.get('id'),
+            'status': result.get('status'),
+            'amount': result.get('amount'),
+            'currency': result.get('currency'),
+            'collection_reference': result.get('collection_reference'),
+        }), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': f'SumsPay initiation failed: {str(e)}'}), 500
+
     return _payment_response(payment, order), 200
