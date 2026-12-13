@@ -81,6 +81,21 @@ def _latest_attempt(order_id, *, lock=False):
     return query.first()
 
 
+def _next_collection_reference(order_id):
+    attempt_number = 1
+    while True:
+        reference = f'ORDER-{order_id}-{attempt_number}'
+        attempt_exists = SumsPayPaymentAttempt.query.filter_by(
+            provider_reference=reference
+        ).first()
+        legacy_exists = SumsPayPayment.query.filter_by(
+            provider_reference=reference
+        ).first()
+        if not attempt_exists and not legacy_exists:
+            return reference
+        attempt_number += 1
+
+
 def _provider_failure(payment, status, code, message):
     payment.internal_status = status
     payment.provider_status = code
@@ -243,18 +258,7 @@ def sumspay_stk_push():
         }), 400
 
     source_ref = latest.source_ref if latest else str(uuid4())
-    reference_attempt = 1
-    collection_reference = f'ORDER-{order.id}-{reference_attempt}'
-    while (
-        SumsPayPaymentAttempt.query.filter_by(
-            provider_reference=collection_reference
-        ).first()
-        or SumsPayPayment.query.filter_by(
-            provider_reference=collection_reference
-        ).first()
-    ):
-        reference_attempt += 1
-        collection_reference = f'ORDER-{order.id}-{reference_attempt}'
+    collection_reference = _next_collection_reference(order.id)
     payment = SumsPayPaymentAttempt(
         order_id=order.id,
         provider_reference=collection_reference,
@@ -336,4 +340,100 @@ def sumspay_order_status(order_id):
             except SQLAlchemyError:
                 db.session.rollback()
                 return jsonify({'error': 'Database temporarily unavailable.'}), 503
-    return _payment_response(payment, order), 200
+
+
+@payments_bp.post('/initiate')
+def initiate_sumspay_collection():
+    """Initiate a SumsPay collection for a guest checkout order."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'error': 'A valid payment request is required.'}), 400
+    order_id = payload.get('order_id')
+    if isinstance(order_id, bool) or not isinstance(order_id, int) or order_id < 1:
+        return jsonify({'error': 'A valid order ID is required.'}), 400
+
+    order = Order.query.filter_by(id=order_id).with_for_update().first()
+    if order is None:
+        return jsonify({'error': 'Order not found.'}), 404
+
+    payer_phone = normalize_kenyan_phone(
+        payload.get('phone') or order.customer_phone
+    )
+    if not payer_phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+
+    if str(order.order_status or '').upper() in {'CANCELLED', 'CANCELED'}:
+        return jsonify({'error': 'A cancelled order cannot be paid.'}), 400
+    if str(order.payment_status or '').upper() == 'PAID':
+        return jsonify({'error': 'This order is already paid.'}), 409
+
+    latest = _latest_attempt(order.id, lock=True)
+    if latest and latest.internal_status == 'EXPIRED':
+        return jsonify({
+            'error': 'This payment expired and could still be confirmed late. Contact support before starting another payment.',
+            'payment': latest.to_dict(),
+        }), 409
+    if latest and latest.internal_status in ACTIVE_STATUSES:
+        expected_phone = f'{payer_phone[:3]}****{payer_phone[-3:]}'
+        if latest.phone_masked != expected_phone:
+            return jsonify({
+                'error': 'An active payment attempt already exists for a different phone number.',
+                'payment': latest.to_dict(),
+            }), 409
+        if latest.internal_status == 'REVIEW':
+            return jsonify({
+                'error': 'This payment requires support review before another attempt.',
+                'payment': latest.to_dict(),
+            }), 409
+        if latest.internal_status == 'SUCCESS' or latest.provider_payment_id:
+            return _payment_response(latest, order), 200
+        if latest.provider_status == 'RECONCILIATION_REQUIRED':
+            return _payment_response(
+                latest,
+                order,
+                'Payment outcome is unknown. Do not retry until this collection is reconciled.',
+            ), 202
+        if latest.provider_status != 'OUTCOME_UNKNOWN' and latest.internal_status != 'PROCESSING':
+            return _payment_response(latest, order), 202
+        return _initiate_attempt(latest, payer_phone)
+
+    legacy = SumsPayPayment.query.filter_by(order_id=order.id).first()
+    if legacy and legacy.internal_status in ACTIVE_STATUSES:
+        return jsonify({
+            'error': 'An existing SumsPay payment attempt is still active for this order.',
+            'payment': legacy.to_dict(),
+        }), 409
+
+    amount_due = _payment_amount_due(order)
+    amount_minor = _amount_in_minor_units(amount_due)
+    if amount_minor is None:
+        return jsonify({
+            'error': 'The remaining order balance must be a whole KES amount of at least KSh 1 for M-Pesa.',
+        }), 400
+
+    source_ref = latest.source_ref if latest else str(uuid4())
+    payment = SumsPayPaymentAttempt(
+        order_id=order.id,
+        provider_reference=_next_collection_reference(order.id),
+        source_ref=source_ref,
+        idempotency_key=str(uuid4()),
+        amount=amount_due,
+        currency='KES',
+        phone_masked=f'{payer_phone[:3]}****{payer_phone[-3:]}',
+        internal_status='PROCESSING',
+        provider_status='CREATING',
+    )
+    try:
+        db.session.add(payment)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing = _latest_attempt(order.id)
+        if existing and existing.internal_status in ACTIVE_STATUSES:
+            return _payment_response(existing, order), 202
+        return jsonify({'error': 'Payment attempt could not be created.'}), 503
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({'error': 'Database temporarily unavailable.'}), 503
+
+    return _initiate_attempt(payment, payer_phone)
