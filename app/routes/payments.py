@@ -18,6 +18,7 @@ from app.sumspay import (
     SumsPayAuthError,
     SumsPayConfigurationError,
     SumsPayHTTPError,
+    sumspay_collections_initiate_payment,
     sumspay_collections,
 )
 from app.sumspay_payment_state import apply_sumspay_collection_status

@@ -490,6 +490,21 @@ sumspay_oauth = SumsPayOAuthClient()
 sumspay_collections = SumsPayCollectionsService(sumspay_oauth)
 
 
+def sumspay_collections_initiate_payment(*, amount_minor, phone, source_ref, collection_reference, idempotency_key):
+    """Initiate a SumsPay collection payment.
+
+    Wrapper around :meth:`SumsPayCollectionsService.initiate_payment` for
+    convenient import as ``from app.sumspay import sumspay_collections_initiate_payment``.
+    """
+    return sumspay_collections.initiate_payment(
+        amount_minor=amount_minor,
+        phone=phone,
+        source_ref=source_ref,
+        collection_reference=collection_reference,
+        idempotency_key=idempotency_key,
+    )
+
+
 def verify_sumspay_webhook_signature(raw_body, signature_header, secret, now=None):
     if not isinstance(raw_body, bytes) or not raw_body:
         return False
