@@ -960,6 +960,86 @@ def test_sumspay_status_requires_customer_authentication():
     assert another_order.status_code == 403
 
 
+def test_guest_sumspay_initiate_uses_payment_service_and_reuses_active_attempt(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        order = Order(
+            order_number='SUMSPAY-GUEST-INITIATE',
+            customer_phone='254712345678',
+            total=1500,
+            order_status='PENDING_CONFIRMATION',
+            payment_status='PENDING',
+        )
+        db.session.add(order)
+        db.session.commit()
+        order_id = order.id
+
+    class Collections:
+        def __init__(self):
+            self.calls = []
+
+        def initiate_payment(self, **kwargs):
+            self.calls.append(kwargs)
+            return {
+                'id': 'guest-collection-id',
+                'status': 'pending',
+                'amount': kwargs['amount_minor'],
+                'currency': 'KES',
+                'collection_reference': kwargs['collection_reference'],
+            }
+
+    collections = Collections()
+    monkeypatch.setattr(payment_routes, 'sumspay_collections', collections)
+    client = app.test_client()
+    payload = {'order_id': order_id, 'phone': '254712345678'}
+
+    first = client.post('/api/payments/sumspay/initiate', json=payload)
+    second = client.post('/api/payments/sumspay/initiate', json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.get_json()['payment']['internal_status'] == 'PENDING'
+    assert second.get_json()['payment']['provider_payment_id'] == 'guest-collection-id'
+    assert len(collections.calls) == 1
+    assert collections.calls[0]['amount_minor'] == 150000
+    with app.app_context():
+        attempt = SumsPayPaymentAttempt.query.filter_by(order_id=order_id).one()
+        assert attempt.provider_reference == f'ORDER-{order_id}-1'
+        assert attempt.amount == 1500
+
+
+def test_guest_sumspay_initiate_returns_configuration_error_without_500(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        order = Order(
+            order_number='SUMSPAY-GUEST-CONFIGURATION-ERROR',
+            customer_phone='254712345678',
+            total=1500,
+        )
+        db.session.add(order)
+        db.session.commit()
+        order_id = order.id
+
+    def reject_payment(**_kwargs):
+        raise SumsPayConfigurationError('SumsPay is not configured.')
+
+    monkeypatch.setattr(
+        payment_routes.sumspay_collections,
+        'initiate_payment',
+        reject_payment,
+    )
+    response = app.test_client().post(
+        '/api/payments/sumspay/initiate',
+        json={'order_id': order_id, 'phone': '254712345678'},
+    )
+
+    assert response.status_code == 503
+    assert response.get_json() == {'error': 'SumsPay is not configured for payments.'}
+    with app.app_context():
+        attempt = SumsPayPaymentAttempt.query.filter_by(order_id=order_id).one()
+        assert attempt.failure_code == 'CONFIGURATION_ERROR'
+
+
 @pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_stk_push_is_idempotent_per_active_order(monkeypatch):
     app = create_app()
