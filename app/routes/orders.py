@@ -27,6 +27,7 @@ from app.routes.legal import (
     _session_hash,
 )
 from app.phone_numbers import normalize_kenyan_phone
+from app.delivery_service import calculate_delivery_zone, get_shop_coordinates
 
 orders_bp = Blueprint('orders', __name__, url_prefix='/api')
 
@@ -131,10 +132,78 @@ def create_order():
     discount = 0.0
 
     # --- Delivery location and fee (calculated server-side, never trusted from client) ---
+    # Support both legacy destination_id and new GPS coordinates
     destination_id = payload.get('destination_id')
+    customer_lat = payload.get('latitude')
+    customer_lon = payload.get('longitude')
+    
     destination = None
     zone = None
-    if destination_id is not None:
+    delivery_fee = 0.0
+    delivery_zone = ''
+    destination_name = ''
+    destination_type = ''
+    destination_address = ''
+    dispatch_hub = ''
+    delivery_area = ''
+    customer_distance_km = None
+    customer_distance_miles = None
+    customer_zone_number = None
+    shop_latitude = None
+    shop_longitude = None
+    
+    if customer_lat is not None and customer_lon is not None:
+        # GPS-based delivery fee calculation
+        try:
+            customer_lat = float(customer_lat)
+            customer_lon = float(customer_lon)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Invalid coordinates provided.'}), 400
+        
+        if not (-90 <= customer_lat <= 90) or not (-180 <= customer_lon <= 180):
+            return jsonify({'error': 'Invalid coordinates.'}), 400
+        
+        delivery_result = calculate_delivery_zone(
+            customer_lat, 
+            customer_lon,
+            destination_name=str(payload.get('destination_name') or '').strip(),
+            destination_address=str(payload.get('destination_address') or customer.get('instructions') or '').strip(),
+            use_driving_distance=True
+        )
+        
+        if not delivery_result.within_max_radius:
+            return jsonify({
+                'error': f'Delivery location is outside the current delivery area (max {delivery_result.max_radius_miles} miles from shop).',
+                'distance_miles': delivery_result.distance_miles,
+                'max_radius_miles': delivery_result.max_radius_miles,
+            }), 400
+        
+        delivery_fee = float(delivery_result.delivery_fee)
+        delivery_zone = f"Zone {delivery_result.zone_number}"
+        customer_distance_km = delivery_result.distance_km
+        customer_distance_miles = delivery_result.distance_miles
+        customer_zone_number = delivery_result.zone_number
+        shop_latitude = delivery_result.shop_coordinates.latitude
+        shop_longitude = delivery_result.shop_coordinates.longitude
+        
+        # Use customer-provided destination name and address from frontend
+        destination_name = str(payload.get('destination_name') or '').strip()
+        destination_address = str(payload.get('destination_address') or '').strip()
+        
+        # Fallback to additional_location_details or instructions if not provided
+        if not destination_address:
+            destination_address = str(payload.get('additional_location_details') or customer.get('instructions') or '').strip()
+        if not destination_address:
+            destination_address = f"GPS: {customer_lat:.6f}, {customer_lon:.6f}"
+        if not destination_name:
+            destination_name = destination_address
+        
+        destination_type = 'gps'
+        delivery_area = f"Zone {delivery_result.zone_number} ({delivery_result.distance_miles:.1f} miles)"
+        dispatch_hub = ''
+        
+    elif destination_id is not None:
+        # Legacy destination-based delivery fee
         try:
             destination = db.session.get(DeliveryDestination, int(destination_id))
         except (TypeError, ValueError):
@@ -144,16 +213,49 @@ def create_order():
         zone = destination.zone
         if zone is None or not zone.is_active:
             return jsonify({'error': 'Selected delivery landmark is not in an active delivery zone.'}), 400
-        delivery_fee = float(
-            destination.fee_kes if destination.fee_kes is not None else zone.fee_kes
-        )
-        delivery_zone = zone.name
+        
+        # If destination has coordinates, calculate driving distance for zone/fee
+        if destination.latitude is not None and destination.longitude is not None:
+            delivery_result = calculate_delivery_zone(
+                destination.latitude,
+                destination.longitude,
+                destination_name=destination.name,
+                destination_address=destination.address,
+                use_driving_distance=True
+            )
+            
+            if not delivery_result.within_max_radius:
+                return jsonify({
+                    'error': f'Delivery location is outside the current delivery area (max {delivery_result.max_radius_miles} miles from shop).',
+                    'distance_miles': delivery_result.distance_miles,
+                    'max_radius_miles': delivery_result.max_radius_miles,
+                }), 400
+            
+            delivery_fee = float(delivery_result.delivery_fee)
+            delivery_zone = f"Zone {delivery_result.zone_number}"
+            customer_distance_km = delivery_result.distance_km
+            customer_distance_miles = delivery_result.distance_miles
+            customer_zone_number = delivery_result.zone_number
+            shop_latitude = delivery_result.shop_coordinates.latitude
+            shop_longitude = delivery_result.shop_coordinates.longitude
+        else:
+            # Fallback to zone-based fee
+            delivery_fee = float(
+                destination.fee_kes if destination.fee_kes is not None else zone.fee_kes
+            )
+            delivery_zone = zone.name
+            customer_distance_km = None
+            customer_distance_miles = None
+            customer_zone_number = None
+        
         destination_name = destination.name
         destination_type = destination.type
         destination_address = destination.address
         dispatch_hub = zone.dispatch_hub or ''
         delivery_area = str(payload.get('delivery_area') or customer.get('location') or zone.name)
+    
     else:
+        # No delivery location specified
         delivery_fee = 0.0
         delivery_zone = ''
         destination_name = ''
@@ -161,7 +263,7 @@ def create_order():
         destination_address = ''
         dispatch_hub = ''
         delivery_area = ''
-
+    
     additional_location_details = str(payload.get('additional_location_details') or customer.get('instructions') or '').strip()
     building_location_details = str(
         payload.get('building_location_details')
@@ -170,7 +272,7 @@ def create_order():
     ).strip()
     if destination is not None:
         additional_location_details = additional_location_details or destination.name
-
+    
     total = round(subtotal + delivery_fee - discount, 2)
 
     order_time = datetime.utcnow()
@@ -200,6 +302,13 @@ def create_order():
         payment_status='PENDING',
         whatsapp_status='PENDING',
         created_at=order_time,
+        customer_latitude=customer_lat if 'customer_lat' in locals() else None,
+        customer_longitude=customer_lon if 'customer_lon' in locals() else None,
+        shop_latitude=shop_latitude,
+        shop_longitude=shop_longitude,
+        distance_km=customer_distance_km,
+        distance_miles=customer_distance_miles,
+        delivery_zone_number=customer_zone_number,
     )
     db.session.add(order)
     db.session.flush()

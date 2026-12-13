@@ -254,6 +254,13 @@ def ensure_schema_compatibility():
             'additional_location_details': "ALTER TABLE orders ADD COLUMN additional_location_details TEXT DEFAULT ''",
             'building_location_details': "ALTER TABLE orders ADD COLUMN building_location_details TEXT DEFAULT ''",
             'dispatch_hub': 'ALTER TABLE orders ADD COLUMN dispatch_hub VARCHAR(500)',
+            'customer_latitude': 'ALTER TABLE orders ADD COLUMN customer_latitude FLOAT',
+            'customer_longitude': 'ALTER TABLE orders ADD COLUMN customer_longitude FLOAT',
+            'shop_latitude': 'ALTER TABLE orders ADD COLUMN shop_latitude FLOAT',
+            'shop_longitude': 'ALTER TABLE orders ADD COLUMN shop_longitude FLOAT',
+            'distance_km': 'ALTER TABLE orders ADD COLUMN distance_km FLOAT',
+            'distance_miles': 'ALTER TABLE orders ADD COLUMN distance_miles FLOAT',
+            'delivery_zone_number': 'ALTER TABLE orders ADD COLUMN delivery_zone_number INTEGER',
         }.items():
             if column_name not in order_columns:
                 with db.engine.begin() as conn:

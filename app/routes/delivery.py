@@ -1,8 +1,18 @@
 from flask import Blueprint, jsonify, request
 
 from app.extensions import db
-from app.models import DeliveryDestination, DeliveryZone
+from app.models import DeliveryDestination, DeliveryZone, AdminSetting
 from app.routes.auth import get_authenticated_admin
+from app.delivery_service import (
+    calculate_delivery_zone,
+    get_shop_coordinates,
+    get_zone_boundaries,
+    get_delivery_config,
+    search_locations,
+    get_location_details,
+    ShopCoordinates,
+    LocationSuggestion,
+)
 
 delivery_bp = Blueprint('delivery', __name__, url_prefix='/api')
 
@@ -87,7 +97,151 @@ def delivery_price():
     })
 
 
-# ---------- Admin management ----------
+# ---------- Location Search (Autocomplete) ----------
+
+
+@delivery_bp.get('/delivery/search')
+def delivery_search():
+    """Search for locations using autocomplete."""
+    query = request.args.get('q', '').strip()
+    if not query or len(query) < 2:
+        return jsonify({'suggestions': []})
+    
+    limit = request.args.get('limit', 10, type=int)
+    limit = min(max(limit, 1), 20)
+    
+    suggestions = search_locations(query, limit)
+    
+    return jsonify({
+        'suggestions': [
+            {
+                'place_id': s.place_id,
+                'display_name': s.display_name,
+                'latitude': s.latitude,
+                'longitude': s.longitude,
+                'address_type': s.address_type,
+                'importance': s.importance,
+            }
+            for s in suggestions
+        ]
+    })
+
+
+@delivery_bp.get('/delivery/location/<place_id>')
+def delivery_location_details(place_id):
+    """Get detailed location information from place_id."""
+    location = get_location_details(place_id)
+    if not location:
+        return jsonify({'error': 'Location not found'}), 404
+    
+    return jsonify({
+        'place_id': location.place_id,
+        'display_name': location.display_name,
+        'latitude': location.latitude,
+        'longitude': location.longitude,
+        'address_type': location.address_type,
+        'importance': location.importance,
+    })
+
+
+# ---------- Circular GPS Delivery Zones ----------
+
+
+@delivery_bp.post('/delivery/calculate')
+def delivery_calculate():
+    """Calculate delivery zone and fee from customer GPS coordinates."""
+    payload = request.get_json(silent=True) or {}
+    
+    try:
+        latitude = float(payload.get('latitude'))
+        longitude = float(payload.get('longitude'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Valid latitude and longitude are required.'}), 400
+    
+    if not (-90 <= latitude <= 90) or not (-180 <= longitude <= 180):
+        return jsonify({'error': 'Invalid coordinates.'}), 400
+    
+    destination_name = str(payload.get('destination_name') or '').strip()
+    destination_address = str(payload.get('destination_address') or '').strip()
+    
+    result = calculate_delivery_zone(
+        latitude, 
+        longitude,
+        destination_name=destination_name,
+        destination_address=destination_address,
+        use_driving_distance=True
+    )
+    
+    if not result.within_max_radius:
+        return jsonify({
+            'success': False,
+            'error': f'Delivery location is outside the current delivery area (max {result.max_radius_miles} miles from shop).',
+            'distance_km': result.distance_km,
+            'distance_miles': result.distance_miles,
+            'zone_number': 0,
+            'delivery_fee': 0,
+            'currency': result.currency,
+            'shop_coordinates': {
+                'latitude': result.shop_coordinates.latitude,
+                'longitude': result.shop_coordinates.longitude,
+                'address': result.shop_coordinates.address,
+            },
+            'max_radius_miles': result.max_radius_miles,
+            'destination_name': result.destination_name,
+            'destination_address': result.destination_address,
+        }), 400
+    
+    return jsonify({
+        'success': True,
+        'distance_km': result.distance_km,
+        'distance_miles': result.distance_miles,
+        'zone_number': result.zone_number,
+        'delivery_fee': result.delivery_fee,
+        'currency': result.currency,
+        'shop_coordinates': {
+            'latitude': result.shop_coordinates.latitude,
+            'longitude': result.shop_coordinates.longitude,
+            'address': result.shop_coordinates.address,
+        },
+        'destination_name': result.destination_name,
+        'destination_address': result.destination_address,
+    })
+
+
+@delivery_bp.get('/delivery/zones/circular')
+def delivery_circular_zones():
+    """Get circular zone boundaries for map visualization."""
+    boundaries = get_zone_boundaries()
+    shop = get_shop_coordinates()
+    config = get_delivery_config()
+    
+    return jsonify({
+        'shop_coordinates': {
+            'latitude': shop.latitude,
+            'longitude': shop.longitude,
+            'address': shop.address,
+        },
+        'zone_boundaries': boundaries,
+        'config': {
+            'interval_miles': config['interval_miles'],
+            'price_per_interval': config['price_per_interval'],
+            'max_radius_miles': config['max_radius_miles'],
+        },
+    })
+
+
+@delivery_bp.get('/delivery/shop-coordinates')
+def delivery_shop_coordinates():
+    """Get shop coordinates for frontend map initialization."""
+    shop = get_shop_coordinates()
+    return jsonify({
+        'latitude': shop.latitude,
+        'longitude': shop.longitude,
+        'address': shop.address,
+    })
+
+
+# ---------- Admin management for circular zones ----------
 
 
 @delivery_bp.get('/admin/delivery/zones')
@@ -269,3 +423,158 @@ def admin_delete_destination(destination_id):
     db.session.delete(destination)
     db.session.commit()
     return jsonify({'deleted': True, 'id': destination_id})
+
+
+# ---------- Admin management for circular zone configuration ----------
+
+
+@delivery_bp.get('/admin/delivery/circular-config')
+def admin_get_circular_config():
+    error = _admin_required()
+    if error:
+        return error
+    config = get_delivery_config()
+    shop = get_shop_coordinates()
+    boundaries = get_zone_boundaries()
+    return jsonify({
+        'config': config,
+        'shop_coordinates': {
+            'latitude': shop.latitude,
+            'longitude': shop.longitude,
+            'address': shop.address,
+        },
+        'zone_boundaries': boundaries,
+    })
+
+
+@delivery_bp.put('/admin/delivery/circular-config')
+def admin_update_circular_config():
+    error = _admin_required()
+    if error:
+        return error
+    payload = request.get_json(silent=True) or {}
+    
+    if 'interval_miles' in payload:
+        try:
+            interval = float(payload.get('interval_miles'))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Interval must be a valid number.'}), 400
+        if interval <= 0:
+            return jsonify({'error': 'Interval must be positive.'}), 400
+        setting = AdminSetting.query.filter_by(key='delivery_zone_interval_miles').first()
+        if setting:
+            setting.value = str(interval)
+        else:
+            setting = AdminSetting(key='delivery_zone_interval_miles', value=str(interval))
+            db.session.add(setting)
+    
+    if 'price_per_interval' in payload:
+        try:
+            price = int(payload.get('price_per_interval'))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Price per interval must be a valid integer.'}), 400
+        if price < 0:
+            return jsonify({'error': 'Price cannot be negative.'}), 400
+        setting = AdminSetting.query.filter_by(key='delivery_zone_price_per_interval').first()
+        if setting:
+            setting.value = str(price)
+        else:
+            setting = AdminSetting(key='delivery_zone_price_per_interval', value=str(price))
+            db.session.add(setting)
+    
+    if 'max_radius_miles' in payload:
+        try:
+            max_radius = float(payload.get('max_radius_miles'))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Max radius must be a valid number.'}), 400
+        if max_radius <= 0:
+            return jsonify({'error': 'Max radius must be positive.'}), 400
+        setting = AdminSetting.query.filter_by(key='delivery_max_radius_miles').first()
+        if setting:
+            setting.value = str(max_radius)
+        else:
+            setting = AdminSetting(key='delivery_max_radius_miles', value=str(max_radius))
+            db.session.add(setting)
+    
+    if 'shop_latitude' in payload:
+        try:
+            lat = float(payload.get('shop_latitude'))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Shop latitude must be a valid number.'}), 400
+        if not (-90 <= lat <= 90):
+            return jsonify({'error': 'Invalid latitude.'}), 400
+        setting = AdminSetting.query.filter_by(key='shop_latitude').first()
+        if setting:
+            setting.value = str(lat)
+        else:
+            setting = AdminSetting(key='shop_latitude', value=str(lat))
+            db.session.add(setting)
+    
+    if 'shop_longitude' in payload:
+        try:
+            lon = float(payload.get('shop_longitude'))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Shop longitude must be a valid number.'}), 400
+        if not (-180 <= lon <= 180):
+            return jsonify({'error': 'Invalid longitude.'}), 400
+        setting = AdminSetting.query.filter_by(key='shop_longitude').first()
+        if setting:
+            setting.value = str(lon)
+        else:
+            setting = AdminSetting(key='shop_longitude', value=str(lon))
+            db.session.add(setting)
+    
+    if 'shop_address' in payload:
+        address = str(payload.get('shop_address') or '').strip()
+        setting = AdminSetting.query.filter_by(key='shop_address').first()
+        if setting:
+            setting.value = address
+        else:
+            setting = AdminSetting(key='shop_address', value=address)
+            db.session.add(setting)
+    
+    db.session.commit()
+    return jsonify({'message': 'Circular delivery configuration updated.'})
+
+
+@delivery_bp.get('/admin/delivery/test-distance')
+def admin_test_distance():
+    """Test distance calculation for verification."""
+    error = _admin_required()
+    if error:
+        return error
+    
+    try:
+        lat = float(request.args.get('latitude', 0))
+        lon = float(request.args.get('longitude', 0))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Valid latitude and longitude query parameters required.'}), 400
+    
+    destination_name = request.args.get('destination_name', '')
+    destination_address = request.args.get('destination_address', '')
+    use_driving = request.args.get('use_driving', 'true').lower() == 'true'
+    
+    result = calculate_delivery_zone(
+        lat, lon,
+        destination_name=destination_name,
+        destination_address=destination_address,
+        use_driving_distance=use_driving
+    )
+    return jsonify({
+        'success': result.within_max_radius,
+        'distance_km': result.distance_km,
+        'distance_miles': result.distance_miles,
+        'zone_number': result.zone_number,
+        'delivery_fee': result.delivery_fee,
+        'currency': result.currency,
+        'within_max_radius': result.within_max_radius,
+        'max_radius_miles': result.max_radius_miles,
+        'shop_coordinates': {
+            'latitude': result.shop_coordinates.latitude,
+            'longitude': result.shop_coordinates.longitude,
+            'address': result.shop_coordinates.address,
+        },
+        'destination_name': result.destination_name,
+        'destination_address': result.destination_address,
+        'used_driving_distance': use_driving and result.distance_km is not None,
+    })

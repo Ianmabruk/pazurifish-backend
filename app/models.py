@@ -357,6 +357,15 @@ class Order(db.Model):
     whatsapp_status = db.Column(db.String(80), default='PENDING')
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
 
+    # GPS-based delivery fields
+    customer_latitude = db.Column(db.Float, nullable=True)
+    customer_longitude = db.Column(db.Float, nullable=True)
+    shop_latitude = db.Column(db.Float, nullable=True)
+    shop_longitude = db.Column(db.Float, nullable=True)
+    distance_km = db.Column(db.Float, nullable=True)
+    distance_miles = db.Column(db.Float, nullable=True)
+    delivery_zone_number = db.Column(db.Integer, nullable=True)
+
     items = db.relationship('OrderItem', backref='order', lazy=True, cascade='all, delete-orphan')
 
     __table_args__ = (
@@ -402,6 +411,13 @@ class Order(db.Model):
             'items': [item.to_dict() for item in self.items],
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'status_history': [update.to_dict(include_admin_details) for update in sorted(self.status_updates, key=lambda item: item.created_at or datetime.min)],
+            'customer_latitude': self.customer_latitude,
+            'customer_longitude': self.customer_longitude,
+            'shop_latitude': self.shop_latitude,
+            'shop_longitude': self.shop_longitude,
+            'distance_km': self.distance_km,
+            'distance_miles': self.distance_miles,
+            'delivery_zone_number': self.delivery_zone_number,
         }
 
 
