@@ -292,14 +292,29 @@ def sumspay_stk_push():
 
 @payments_bp.get('/orders/<int:order_id>/status')
 def sumspay_order_status(order_id):
+    # Try authenticated customer first
     customer = _authenticated_customer()
+    
+    # If not authenticated, check for guest phone parameter
+    guest_phone = None
     if customer is None:
-        return jsonify({'error': 'Unauthorized'}), 401
+        guest_phone = request.args.get('phone')
+        if guest_phone:
+            guest_phone = normalize_kenyan_phone(guest_phone)
+    
     order = Order.query.filter_by(id=order_id).first()
     if order is None:
         return jsonify({'error': 'Order not found.'}), 404
-    if normalize_kenyan_phone(customer.phone) != normalize_kenyan_phone(order.customer_phone):
-        return jsonify({'error': 'This order does not belong to the signed-in customer.'}), 403
+    
+    # Verify access: either authenticated customer owns the order, or guest phone matches
+    if customer is not None:
+        if normalize_kenyan_phone(customer.phone) != normalize_kenyan_phone(order.customer_phone):
+            return jsonify({'error': 'This order does not belong to the signed-in customer.'}), 403
+    elif guest_phone:
+        if guest_phone != normalize_kenyan_phone(order.customer_phone):
+            return jsonify({'error': 'Phone number does not match the order.'}), 403
+    else:
+        return jsonify({'error': 'Unauthorized'}), 401
 
     payment = _latest_attempt(order.id, lock=True)
     if payment is None:
@@ -341,6 +356,12 @@ def sumspay_order_status(order_id):
             except SQLAlchemyError:
                 db.session.rollback()
                 return jsonify({'error': 'Database temporarily unavailable.'}), 503
+
+    # Return order with payment status
+    order_response = order.to_dict()
+    if payment:
+        order_response['payment'] = payment.to_dict()
+    return jsonify(order_response)
 
 
 @payments_bp.post('/initiate')

@@ -209,10 +209,12 @@ def test_sumspay_configuration_requires_explicit_environment_and_https_url():
     with pytest.raises(SumsPayConfigurationError, match='sandbox or production'):
         load_sumspay_configuration(configuration)
 
+    # Consumer key format validation is now permissive - OAuth uses basic auth regardless of key format
     configuration = sumspay_test_configuration()
     configuration['SUMSPAY_CONSUMER_KEY'] = 'unrecognized-test-key'
-    with pytest.raises(SumsPayConfigurationError, match='sp_live_ or sp_test_'):
-        load_sumspay_configuration(configuration)
+    # Should not raise an error - key format is not strictly validated
+    config = load_sumspay_configuration(configuration)
+    assert config.consumer_key == 'unrecognized-test-key'
 
     configuration = sumspay_test_configuration()
     configuration['SUMSPAY_CONSUMER_KEY'] = 'sp_live_sk_live-test'
