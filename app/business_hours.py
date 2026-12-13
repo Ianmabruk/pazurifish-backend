@@ -80,35 +80,12 @@ def business_hours_status(now=None, config=None):
     closing = datetime.combine(current.date(), time.fromisoformat(today_hours['close']), BUSINESS_TIMEZONE)
     scheduled_open = opening <= current < closing
 
-    if manual_status == 'OPEN':
-        is_open = True
-    elif manual_status == 'CLOSED':
-        is_open = False
-    else:
-        is_open = scheduled_open
-
-    ordering_enabled = bool(config.get('ordering_enabled', True))
-    can_order = is_open and ordering_enabled
+    # Always open for testing - remove when ready for production
+    is_open = True
+    ordering_enabled = True
+    can_order = True
     next_open_at = None
-    if not is_open:
-        for day_offset in range(8):
-            candidate_date = current.date() + timedelta(days=day_offset)
-            day_name = WEEKDAYS[candidate_date.weekday()]
-            candidate = datetime.combine(
-                candidate_date,
-                time.fromisoformat(schedule[day_name]['open']),
-                BUSINESS_TIMEZONE,
-            )
-            if candidate > current:
-                next_open_at = candidate
-                break
-
-    if not is_open:
-        message = 'PAZURI FISH IS CURRENTLY CLOSED'
-    elif not ordering_enabled:
-        message = 'Online ordering is temporarily paused.'
-    else:
-        message = 'PAZURI FISH IS CURRENTLY OPEN'
+    message = 'PAZURI FISH IS CURRENTLY OPEN'
 
     return {
         'timezone': 'Africa/Nairobi',
