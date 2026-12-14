@@ -63,6 +63,9 @@ import {
   TrendingDown,
   DollarSign as DollarSignIcon,
   UserCheck,
+  UserRound,
+  UserSearch,
+  User,
   Box,
   FileText,
   Bell,
@@ -147,6 +150,7 @@ import { chunkProductIds } from './lib/product-delete-batches'
 
 const LazyCategoryShopPage = lazy(() => import('./storefront/CategoryShopPage'))
 const LazyLoyaltyPage = lazy(() => import('./storefront/LoyaltyPage'))
+const LazyOffersPage = lazy(() => import('./storefront/OffersPage'))
 
 // Uploads an administrator-selected image file to Cloudinary via the backend
 // and returns the secure image URL. Usable from any dashboard section.
@@ -228,6 +232,22 @@ function StorefrontPage() {
   const [destinationListOpen, setDestinationListOpen] = useState(false)
   const [deliveryLocationsLoading, setDeliveryLocationsLoading] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
+  const [locationSuggestions, setLocationSuggestions] = useState<Array<{
+    place_id: string
+    display_name: string
+    latitude: number
+    longitude: number
+    address_type: string
+  }>>([])
+  const [locationSearchLoading, setLocationSearchLoading] = useState(false)
+  const [locationSearchError, setLocationSearchError] = useState('')
+  const [gpsDestination, setGpsDestination] = useState<{
+    place_id: string
+    display_name: string
+    address: string
+    latitude: number
+    longitude: number
+  } | null>(null)
   const [buildingLocationDetails, setBuildingLocationDetails] = useState(() => {
     if (typeof window === 'undefined') return ''
     return window.localStorage.getItem('pazuri-checkout-building-details') || ''
@@ -701,10 +721,13 @@ function StorefrontPage() {
   const handleDestinationSearch = (term: string) => {
     const t = term.toLowerCase().trim()
     setSelectedDestination(null)
+    setGpsDestination(null)
     setDeliveryFee(null)
     localStorage.removeItem('pazuri-checkout-destination')
     if (!t) {
       setDeliveryDestinations(allDeliveryDestinations)
+      setLocationSuggestions([])
+      setLocationSearchError('')
       return
     }
     setDeliveryDestinations(
@@ -715,11 +738,23 @@ function StorefrontPage() {
         (d.type || '').toLowerCase().includes(t)
       )
     )
+    setLocationSearchLoading(true)
+    setLocationSearchError('')
+    publicApi.delivery.search(term, 8)
+      .then(({ suggestions }) => {
+        setLocationSuggestions(Array.isArray(suggestions) ? suggestions : [])
+      })
+      .catch((error: unknown) => {
+        setLocationSuggestions([])
+        setLocationSearchError(error instanceof Error ? error.message : 'Destination search is temporarily unavailable.')
+      })
+      .finally(() => setLocationSearchLoading(false))
   }
 
   const selectDestination = (destination: DeliveryDestination) => {
     setCheckoutError('')
     setSelectedDestination(destination)
+    setGpsDestination(null)
     setDestinationListOpen(false)
     setSearchTerm(destination.name)
     const zone = deliveryZones.find((z) => z.id === destination.zone_id)
@@ -727,6 +762,40 @@ function StorefrontPage() {
     const fee = Number(feeValue)
     setDeliveryFee(feeValue !== undefined && feeValue !== null && Number.isFinite(fee) && fee >= 0 ? fee : null)
     localStorage.setItem('pazuri-checkout-destination', JSON.stringify({ ...destination, zone }))
+  }
+
+  const selectGpsDestination = (suggestion: {
+    place_id: string
+    display_name: string
+    latitude: number
+    longitude: number
+    address_type: string
+  }) => {
+    setCheckoutError('')
+    setSelectedDestination(null)
+    setGpsDestination({
+      place_id: suggestion.place_id,
+      display_name: suggestion.display_name,
+      address: suggestion.display_name,
+      latitude: suggestion.latitude,
+      longitude: suggestion.longitude,
+    })
+    setSearchTerm(suggestion.display_name)
+    setDestinationListOpen(false)
+    setDeliveryFee(null)
+    publicApi.delivery.calculate({
+      latitude: suggestion.latitude,
+      longitude: suggestion.longitude,
+      destination_name: suggestion.display_name,
+      destination_address: suggestion.display_name,
+    }).then((result) => {
+      if (!result.success) throw new Error(result.error || 'This destination is outside the delivery area.')
+      setDeliveryFee(Number(result.delivery_fee || 0))
+      setCheckoutError('')
+    }).catch((error: unknown) => {
+      setDeliveryFee(null)
+      setCheckoutError(error instanceof Error ? error.message : 'Unable to calculate the delivery fee.')
+    })
   }
 
   const handleCheckoutSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -743,7 +812,7 @@ function StorefrontPage() {
       setCheckoutError('Enter a valid Kenyan mobile number.')
       return
     }
-    if (!selectedDestination || !searchTerm.trim()) {
+    if ((!selectedDestination && !gpsDestination) || !searchTerm.trim()) {
       setCheckoutError('Choose a recognized apartment, estate or landmark so we can calculate the correct delivery fee.')
       return
     }
@@ -795,20 +864,30 @@ function StorefrontPage() {
         privacy_acknowledged: true,
         use_prepaid_balance: usePrepaidBalance,
         items: cart.map((item) => ({ product_id: item.id, quantity: item.quantity })),
-        delivery_area: deliveryZones.find((z) => z.id === selectedDestination.zone_id)?.name || selectedDestination.name,
-        delivery_zone: deliveryZones.find((z) => z.id === selectedDestination.zone_id)?.name || '',
-        destination_name: selectedDestination.name,
-        destination_type: selectedDestination.type,
-        destination_address: selectedDestination.address,
+        delivery_area: gpsDestination
+          ? gpsDestination.display_name
+          : deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.name || selectedDestination?.name || '',
+        delivery_zone: gpsDestination
+          ? ''
+          : deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.name || '',
+        destination_name: gpsDestination?.display_name || selectedDestination?.name || '',
+        destination_type: gpsDestination ? 'gps' : selectedDestination?.type,
+        destination_address: gpsDestination?.address || selectedDestination?.address,
         additional_location_details: searchTerm.trim(),
         building_location_details: buildingLocationDetails.trim(),
-        dispatch_hub: deliveryZones.find((z) => z.id === selectedDestination.zone_id)?.dispatch_hub || '',
-        destination_id: selectedDestination.id,
+        dispatch_hub: gpsDestination
+          ? ''
+          : deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.dispatch_hub || '',
+        destination_id: gpsDestination ? undefined : selectedDestination?.id,
+        ...(gpsDestination ? {
+          latitude: gpsDestination.latitude,
+          longitude: gpsDestination.longitude,
+        } : {}),
         customer: {
           name: customerName,
           phone: normalizedPhone,
-          address: selectedDestination.address,
-          location: deliveryZones.find((z) => z.id === selectedDestination.zone_id)?.name || selectedDestination.name,
+          address: gpsDestination?.address || selectedDestination?.address,
+          location: gpsDestination?.display_name || deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.name || selectedDestination?.name,
           instructions: searchTerm.trim(),
           building_location_details: buildingLocationDetails.trim(),
         },
@@ -816,6 +895,18 @@ function StorefrontPage() {
       }, checkoutLoyaltyToken || undefined)
 
       const order = payload.order
+      let paymentStatus = order.payment_status
+      let paymentMethod = 'M-Pesa'
+      try {
+        const paymentPayload = await publicApi.payments.initiate(order.id, normalizedPhone)
+        paymentStatus = paymentPayload.order_payment_status || paymentStatus
+      } catch (paymentError) {
+        setCheckoutError(
+          paymentError instanceof Error
+            ? paymentError.message
+            : 'The order was created, but M-Pesa payment could not be initiated.'
+        )
+      }
       const orderItems = order.items.map((item) => ({
         name: item.product_name,
         quantity: item.quantity,
@@ -830,6 +921,7 @@ function StorefrontPage() {
         phone: '',
       })
       setSelectedDestination(null)
+      setGpsDestination(null)
       setSearchTerm('')
       setDeliveryFee(null)
       setTermsAcknowledged(false)
@@ -846,8 +938,8 @@ function StorefrontPage() {
         items: orderItems,
         total: order.total,
         discount: order.discount,
-        paymentStatus: order.payment_status,
-        paymentMethod: order.payment_history?.map((payment) => payment.payment_method).join(', ') || 'To be confirmed',
+        paymentStatus,
+        paymentMethod,
         subtotal: order.subtotal,
         deliveryFee: order.delivery_fee,
         createdAt: order.created_at,
@@ -925,6 +1017,15 @@ function StorefrontPage() {
                   <span>Shop</span>
                 </Link>
                 <Link
+                  to="/offers"
+                  className="menu-dropdown-item"
+                  role="menuitem"
+                  onClick={() => setMenuOpen(false)}
+                >
+                  <Tag size={16} />
+                  <span>Offers</span>
+                </Link>
+                <Link
                   to="/loyalty"
                   className="menu-dropdown-item"
                   role="menuitem"
@@ -943,13 +1044,13 @@ function StorefrontPage() {
                   <span>Blog</span>
                 </Link>
                 <Link
-                  to="/settings"
+                  to="/account"
                   className="menu-dropdown-item"
                   role="menuitem"
                   onClick={() => setMenuOpen(false)}
                 >
-                  <Settings size={16} />
-                  <span>Settings</span>
+                  <UserRound size={16} />
+                  <span>Account</span>
                 </Link>
               </div>
             )}
@@ -1289,9 +1390,9 @@ function StorefrontPage() {
                       <div><h4>Shipping information</h4><p>Tell us how to reach you.</p></div>
                     </div>
                     <div className="checkout-field-grid">
-                      <label>
-                        <span>Name</span>
-                        <input autoComplete="name" required value={checkoutForm.name} onChange={(event) => { setCheckoutError(''); setCheckoutForm({ ...checkoutForm, name: event.target.value }) }} />
+                      <label htmlFor="checkout-full-name">
+                        <span>Full Name</span>
+                        <input id="checkout-full-name" autoComplete="name" required value={checkoutForm.name} onChange={(event) => { setCheckoutError(''); setCheckoutForm({ ...checkoutForm, name: event.target.value }) }} />
                       </label>
                       <label>
                         <span>Mobile Number</span>
@@ -1350,6 +1451,8 @@ function StorefrontPage() {
                               placeholder="Enter your apartment, estate or landmark"
                             />
                             {destinationListOpen ? <ul className="destination-list" id="checkout-destination-options" role="listbox">
+                              {locationSearchLoading && <li className="empty" role="status">Searching destinations…</li>}
+                              {locationSearchError && <li className="empty" role="alert">{locationSearchError}</li>}
                               {(deliveryDestinations ?? []).slice(0, 12).map((destination) => {
                                 const isSelected = selectedDestination?.id === destination.id
                                 return (
@@ -1365,7 +1468,22 @@ function StorefrontPage() {
                                   </li>
                                 )
                               })}
-                              {(deliveryDestinations ?? []).length === 0 && <li className="empty">No matching destinations</li>}
+                              {locationSuggestions.slice(0, 8).map((suggestion) => (
+                                <li key={suggestion.place_id}>
+                                  <button
+                                    type="button"
+                                    role="option"
+                                    aria-selected={gpsDestination?.place_id === suggestion.place_id}
+                                    onClick={() => selectGpsDestination(suggestion)}
+                                  >
+                                    <span className="destination-name">{suggestion.display_name}</span>
+                                    <small>{suggestion.address_type || 'OpenRoute destination'}</small>
+                                  </button>
+                                </li>
+                              ))}
+                              {!locationSearchLoading && (deliveryDestinations ?? []).length === 0 && locationSuggestions.length === 0 && !locationSearchError && (
+                                <li className="empty">No matching destinations</li>
+                              )}
                             </ul> : null}
                           </div>
                         </div>
@@ -1570,17 +1688,18 @@ function MobileBottomNavigation() {
 
   const navItems = [
     { id: 'home', label: 'Home', icon: <Home size={22} /> },
-    { id: 'shop', label: 'Shop', icon: <Package size={22} /> },
-    { id: 'cart', label: 'Cart', icon: <ShoppingCart size={22} strokeWidth={2} /> },
-    { id: 'rewards', label: 'Rewards', icon: <Gift size={22} /> },
-    { id: 'blog', label: 'Blog', icon: <Newspaper size={22} /> },
+    { id: 'shop', label: 'Shop', icon: <ShoppingBag size={22} /> },
+    { id: 'offers', label: 'Offers', icon: <Tag size={22} /> },
+    { id: 'cart', label: 'Cart', icon: <ShoppingCart size={22} strokeWidth={2} />, badge: cartCount > 0 ? cartCount : undefined },
+    { id: 'account', label: 'Account', icon: <UserRound size={22} /> },
   ]
 
   const getActiveId = () => {
     if (pathname === '/' && !hash) return 'home'
     if (pathname.startsWith('/shop') || pathname.startsWith('/products/')) return 'shop'
-    if (pathname === '/loyalty') return 'rewards'
-    if (pathname.startsWith('/blog')) return 'blog'
+    if (pathname === '/offers') return 'offers'
+    if (pathname === '/cart') return 'cart'
+    if (pathname === '/account' || pathname === '/loyalty') return 'account'
     return 'home'
   }
 
@@ -1598,6 +1717,12 @@ function MobileBottomNavigation() {
         } else {
           navigate('/', { state: { openCart: true } })
         }
+        break
+      case 'offers':
+        navigate('/offers')
+        break
+      case 'account':
+        navigate('/account')
         break
       case 'rewards':
         navigate('/loyalty')
@@ -6896,6 +7021,10 @@ function AppRoot() {
         <Route path="/products/:productId" element={<ProductDetailPage />} />
         <Route path="/loyalty" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading loyalty…</p></div>}><LazyLoyaltyPage /></Suspense>} />
         <Route path="/rewards" element={<Navigate to="/loyalty" replace />} />
+        <Route path="/offers" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading offers…</p></div>}><LazyOffersPage /></Suspense>} />
+        <Route path="/account" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading account…</p></div>}><LazyLoyaltyPage /></Suspense>} />
+        <Route path="/wallet" element={<Navigate to="/account" replace />} />
+        <Route path="/orders" element={<Navigate to="/track" replace />} />
         <Route path="/blog" element={<PublicBlogPage />} />
         <Route path="/blog/:slug" element={<PublicArticlePage />} />
         <Route path="/admin" element={<AdminDashboardPage />} />

@@ -35,6 +35,18 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+      - key: SUMSPAY_ENVIRONMENT
+        value: "production"
+      - key: SUMSPAY_BASE_URL
+        value: "https://pay-api.sumspos.com"
+      - key: SUMSPAY_CONSUMER_KEY
+        sync: false
+      - key: SUMSPAY_CONSUMER_SECRET
+        sync: false
+      - key: SUMSPAY_WEBHOOK_SECRET
+        sync: false
+      - key: SUMSPAY_WEBHOOK_URL
+        value: "https://pazurifish-backend.onrender.com/api/webhooks/sumspay2"
       - key: PYTHON_VERSION
         value: "3.11"
     pythonVersion: "3.11"

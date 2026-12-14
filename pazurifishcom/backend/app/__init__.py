@@ -50,6 +50,8 @@ from app.routes.customer_auth import customer_auth_bp
 from app.routes.loyalty import loyalty_bp
 from app.routes.legal import legal_bp
 from app.routes.wallet import wallet_bp
+from app.routes.payments import payments_bp
+from app.routes.sumspay_webhook import sumspay_webhook_bp
 
 def ensure_schema_compatibility():
     inspector = inspect(db.engine)
@@ -1022,6 +1024,8 @@ def create_app():
     app.register_blueprint(loyalty_bp)
     app.register_blueprint(legal_bp)
     app.register_blueprint(wallet_bp)
+    app.register_blueprint(payments_bp)
+    app.register_blueprint(sumspay_webhook_bp)
     @app.route('/api/health')
     def health():
         """Liveness probe - basic application health"""

@@ -1,4 +1,4 @@
-import type { Product, Category, Offer, HeroContent, HomepageCategory, Deal, Promotion, CartItem, LoyaltyAccount, LoyaltyRedemption, LoyaltySettings, LoyaltyTransaction, LoyaltyTerms, MpesaTransaction, MpesaConfig, Order, DeliveryZone, DeliveryDestination, WalletAccount, WalletTransaction, RechargeRequest } from '../storefront/shared'
+import type { Product, Category, Offer, HeroContent, HomepageCategory, Deal, Promotion, CartItem, LoyaltyAccount, LoyaltyRedemption, LoyaltySettings, LoyaltyTransaction, LoyaltyTerms, MpesaTransaction, MpesaConfig, Order, DeliveryZone, DeliveryDestination, WalletAccount, WalletTransaction, RechargeRequest, BusinessHoursStatus } from '../storefront/shared'
 import { normalizeKenyanPhone } from './phone'
 
 const API_BASE_URL = (
@@ -94,6 +94,25 @@ export type AdminOverviewReport = {
   top_selling_products: Array<{ product_name: string; quantity_sold: number }>
 }
 
+export type AdminPushDevice = {
+  id: number
+  device_label: string
+  created_at: string | null
+  last_used_at?: string | null
+}
+
+export type OrderNotificationDelivery = {
+  id: number
+  channel: string
+  order_number: string
+  created_at: string | null
+  recipient: string
+  status: 'pending' | 'sent' | 'failed'
+  error_message: string
+  attempt_count: number
+  sent_at: string | null
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -111,6 +130,7 @@ export function isUnauthorizedError(error: unknown): error is ApiError {
 
 export function handleUnauthorizedError(navigate: (path: string) => void) {
   localStorage.removeItem('pazuri-admin-token')
+  clearApiCache()
   navigate('/admin/login')
 }
 
@@ -131,7 +151,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   // Check cache for GET requests
   const isGet = !fetchOptions.method || fetchOptions.method === 'GET'
   const maxRetries = retries ?? (isGet ? 1 : 0)
-  if (isGet && !skipCache) {
+  const isAuthenticatedRequest = Object.keys(requestHeaders).some((name) => name.toLowerCase() === 'authorization')
+  const cacheableGet = isGet && !skipCache && !isAuthenticatedRequest
+  if (cacheableGet) {
     const cached = resourceCache.get(url)
     if (cached && cached.expiresAt > Date.now()) return cached.request as Promise<T>
   }
@@ -187,7 +209,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   })()
 
   // Cache GET requests
-  if (isGet && !skipCache) {
+  if (cacheableGet) {
     const entry = { expiresAt: Date.now() + RESOURCE_CACHE_MS, request: doRequest }
     resourceCache.set(url, entry)
     void doRequest.catch(() => {
@@ -222,11 +244,12 @@ export const publicApi = {
     get: (slug: string) => api.get<{ article: any; related: any[] }>(`blog/${encodeURIComponent(slug)}`),
   },
   products: {
-    list: (params?: { page?: number; per_page?: number; category?: string; search?: string }) => {
+    list: (params?: { page?: number; per_page?: number; category?: string; category_id?: number; search?: string }) => {
       const search = new URLSearchParams()
       if (params?.page) search.set('page', String(params.page))
       if (params?.per_page) search.set('per_page', String(params.per_page))
       if (params?.category) search.set('category', params.category)
+      if (params?.category_id) search.set('category_id', String(params.category_id))
       if (params?.search) search.set('search', params.search)
       const query = search.toString()
       return api.get<{ products: Product[]; total: number; pages: number; page: number; per_page: number }>(`products${query ? `?${query}` : ''}`, { retries: 2 })
@@ -283,9 +306,48 @@ export const publicApi = {
         destination_address: string | null
       }>(`delivery/price${query ? `?${query}` : ''}`, { retries: 2 })
     },
+    search: (query: string, limit?: number) =>
+      api.get<{
+        suggestions: Array<{
+          place_id: string
+          display_name: string
+          latitude: number
+          longitude: number
+          address_type: string
+          importance: number
+        }>
+      }>(`delivery/search?q=${encodeURIComponent(query)}${limit ? `&limit=${limit}` : ''}`, { retries: 1 }),
+    calculate: (data: {
+      latitude: number
+      longitude: number
+      destination_name?: string
+      destination_address?: string
+    }) =>
+      api.post<{
+        success: boolean
+        distance_km: number
+        distance_miles: number
+        zone_number: number
+        delivery_fee: number
+        currency: string
+        within_max_radius: boolean
+        shop_coordinates: { latitude: number; longitude: number; address: string }
+        error?: string | null
+        max_radius_miles?: number
+        destination_name?: string
+        destination_address?: string
+      }>('delivery/calculate', data),
+    circularZones: () =>
+      api.get<{
+        shop_coordinates: { latitude: number; longitude: number; address: string }
+        zone_boundaries: Array<{ zone: number; inner_radius_miles: number; outer_radius_miles: number; fee: number }>
+        config: { interval_miles: number; price_per_interval: number; max_radius_miles: number }
+      }>('delivery/zones/circular', { retries: 2 }),
+    shopCoordinates: () =>
+      api.get<{ latitude: number; longitude: number; address: string }>('delivery/shop-coordinates', { retries: 2 }),
   },
   orders: {
-    create: (data: { idempotency_key: string; session_id: string; privacy_acknowledged: boolean; use_prepaid_balance?: boolean; items: Array<{ product_id: number; quantity: number; variation_id?: number }>; delivery_area: string; delivery_zone?: string; destination_name?: string; destination_type?: string; destination_address?: string; additional_location_details?: string; building_location_details?: string; dispatch_hub?: string; destination_id?: number | null; customer: { name: string; phone: string; email?: string; address: string; location: string; instructions: string; building_location_details?: string }; loyalty_points?: number }, loyaltyToken?: string) =>
+    create: (data: { idempotency_key: string; session_id: string; privacy_acknowledged: boolean; use_prepaid_balance?: boolean; items: Array<{ product_id: number; quantity: number; variation_id?: number }>; delivery_area?: string; delivery_zone?: string; latitude?: number | null; longitude?: number | null; destination_name?: string; destination_type?: string; destination_address?: string; additional_location_details?: string; building_location_details?: string; dispatch_hub?: string; destination_id?: number | null; customer: { name: string; phone: string; email?: string; address?: string; location?: string; instructions?: string; building_location_details?: string }; loyalty_points?: number }, loyaltyToken?: string) =>
       api.post<{ order: Order }>('orders', data, loyaltyToken ? { headers: getAuthHeaders(loyaltyToken) } : undefined),
     createPosSale: (data: { items: Array<{ product_id: number; quantity: number }>; payment_method?: string; discount?: number }, token: string) =>
       api.post<{ sale: { receipt_number: string; subtotal: number; discount: number; total: number; payment_method: string; created_at: string; items: Array<{ product_name: string; quantity: number; unit_price: number; total_price: number }> } }>(
@@ -293,14 +355,21 @@ export const publicApi = {
       ),
     track: (trackingNumber: string) => api.get<{ order: Order }>(`orders/tracking/${encodeURIComponent(trackingNumber)}`),
   },
-  mpesa: {
-    stkPush: (data: { phone: string; amount: number; order_id?: number; loyalty_redemption_id?: number }) =>
-      api.post<{ checkout_request_id: string; merchant_request_id: string; transaction: MpesaTransaction }>('mpesa/stk-push', data),
-    getTransaction: (checkoutRequestId: string) => api.get<{ transaction: MpesaTransaction }>(`mpesa/transaction/${checkoutRequestId}`, { retries: 2 }),
-    queryStatus: (checkoutRequestId: string) => api.post<{ transaction: MpesaTransaction; result_code: number; result_desc: string }>('mpesa/query-status', { checkout_request_id: checkoutRequestId }),
+  payments: {
+    initiate: (orderId: number, phone: string) =>
+      api.post<{
+        payment: { id: number; provider_payment_id?: string; internal_status: string; provider_status?: string }
+        order_payment_status: string
+        message?: string
+      }>('payments/sumspay/initiate', { order_id: orderId, phone }),
+    status: (orderId: number, phone: string) =>
+      api.get<Order>(`payments/sumspay/orders/${orderId}/status?phone=${encodeURIComponent(phone)}`),
   },
   settings: {
     get: () => api.get<{ settings: Record<string, string> }>('settings'),
+  },
+  businessHours: {
+    status: () => api.get<{ business_hours: BusinessHoursStatus }>('business-hours', { retries: 0, skipCache: true }),
   },
 }
 
@@ -318,12 +387,13 @@ export const authApi = {
 }
 
 export const customerApi = {
-  register: (fullName: string, phone: string, pin: string, confirmPin: string, sessionId: string, privacyAccepted: boolean) => {
+  register: (fullName: string, phone: string, pin: string, confirmPin: string, sessionId: string, privacyAccepted: boolean, email = '') => {
     const normalizedPhone = normalizeKenyanPhone(phone)
     if (!normalizedPhone) throw new Error('Enter a valid Kenyan mobile number.')
     return api.post<{ token: string; customer: any; loyalty: LoyaltyAccount | null }>('customer/register', {
       full_name: fullName,
       phone: normalizedPhone,
+      email,
       pin,
       confirm_pin: confirmPin,
       session_id: sessionId,
@@ -338,6 +408,8 @@ export const customerApi = {
     })(),
   me: (token: string) =>
     api.get<{ customer: any; loyalty: LoyaltyAccount | null }>('customer/me', { headers: getAuthHeaders(token) }),
+  orders: (token: string) =>
+    api.get<{ orders: Order[] }>('customer/orders', { headers: getAuthHeaders(token), skipCache: true }),
   changePin: (token: string, currentPin: string, newPin: string, confirmPin: string) =>
     api.post<{ message: string }>('customer/change-pin', { current_pin: currentPin, new_pin: newPin, confirm_pin: confirmPin }, { headers: getAuthHeaders(token) }),
   logout: (token: string) =>
@@ -474,9 +546,9 @@ export const adminApi = {
   },
   categories: {
     list: (token: string) => api.get<{ categories: HomepageCategory[] }>('admin/categories', { headers: getAuthHeaders(token), skipCache: true }),
-    create: (token: string, data: { name: string; image_url?: string; display_order?: number; is_active?: boolean; show_on_homepage?: boolean }) =>
+    create: (token: string, data: { name: string; description?: string; image_url?: string; display_order?: number; is_active?: boolean; show_on_homepage?: boolean }) =>
       api.post<{ category: HomepageCategory }>('admin/categories', data, { headers: getAuthHeaders(token) }),
-    update: (token: string, id: number, data: Partial<{ name: string; image_url: string; display_order: number; is_active: boolean; show_on_homepage: boolean }>) =>
+    update: (token: string, id: number, data: Partial<{ name: string; description: string; image_url: string; display_order: number; is_active: boolean; show_on_homepage: boolean }>) =>
       api.put<{ category: HomepageCategory }>(`admin/categories/${id}`, data, { headers: getAuthHeaders(token) }),
     delete: (token: string, id: number, options?: { confirmation?: string; reassign_to?: number }) =>
       api.delete<{ deleted: boolean; id: number }>(`admin/categories/${id}`, { headers: getAuthHeaders(token), body: JSON.stringify(options) }),
@@ -534,6 +606,33 @@ export const adminApi = {
     updateStatus: (token: string, id: number, status: string, whatsappStatus?: string, note?: string) =>
       api.put<{ order: Order }>(`admin/orders/${id}/status`, { status, whatsapp_status: whatsappStatus, note }, { headers: getAuthHeaders(token) }),
     delete: (token: string, id: number) => api.delete<{ deleted: boolean; order: Order }>(`admin/orders/${id}`, { headers: getAuthHeaders(token) }),
+  },
+  notifications: {
+    settings: (token: string) => api.get<{ enabled: boolean; vapid_configured: boolean }>(
+      'admin/notifications/settings', { headers: getAuthHeaders(token), skipCache: true },
+    ),
+    updateSettings: (token: string, enabled: boolean) =>
+      api.put<{ enabled: boolean }>('admin/notifications/settings', { enabled }, { headers: getAuthHeaders(token) }),
+    publicKey: (token: string) =>
+      api.get<{ public_key: string }>('admin/notifications/vapid-public-key', { headers: getAuthHeaders(token), skipCache: true }),
+    devices: (token: string) =>
+      api.get<{ devices: AdminPushDevice[] }>('admin/notifications/devices', { headers: getAuthHeaders(token), skipCache: true }),
+    registerDevice: (token: string, subscription: PushSubscriptionJSON, deviceLabel: string) =>
+      api.post<{ device: AdminPushDevice }>(
+        'admin/notifications/devices',
+        { subscription, device_label: deviceLabel },
+        { headers: getAuthHeaders(token) },
+      ),
+    removeDevice: (token: string, id: number) =>
+      api.delete<{ deleted: boolean; id: number }>(`admin/notifications/devices/${id}`, { headers: getAuthHeaders(token) }),
+    test: (token: string) =>
+      api.post<{ sent: number; failures: Array<{ device_id: number; error: string }> }>(
+        'admin/notifications/test', {}, { headers: getAuthHeaders(token) },
+      ),
+    history: (token: string) =>
+      api.get<{ deliveries: OrderNotificationDelivery[] }>('admin/notifications/history?limit=50', { headers: getAuthHeaders(token), skipCache: true }),
+    retry: (token: string, id: number) =>
+      api.post<{ delivery_id: number; status: string }>(`admin/notifications/history/${id}/retry`, {}, { headers: getAuthHeaders(token) }),
   },
   inventory: {
     list: (token: string) => api.get<{ products: Product[] }>('admin/inventory', { headers: getAuthHeaders(token) }),
@@ -634,6 +733,35 @@ export const adminApi = {
       api.get<{ wallet: WalletAccount; customer: any; transactions: WalletTransaction[]; recharges: RechargeRequest[] }>(`wallet/admin/wallets/${walletId}`, { headers: getAuthHeaders(token) }),
     adjustWallet: (token: string, walletId: number, amount: number, reason: string, type = 'adjustment') =>
       api.post<{ wallet: WalletAccount; transaction: WalletTransaction }>(`wallet/admin/wallets/${walletId}/adjust`, { amount, reason, type }, { headers: getAuthHeaders(token) }),
+  },
+  delivery: {
+    circularConfig: (token: string) =>
+      api.get<{
+        config: { interval_miles: number; price_per_interval: number; max_radius_miles: number }
+        shop_coordinates: { latitude: number; longitude: number; address: string }
+        zone_boundaries: Array<{ zone: number; inner_radius_miles: number; outer_radius_miles: number; fee: number }>
+      }>('admin/delivery/circular-config', { headers: getAuthHeaders(token), skipCache: true }),
+    updateCircularConfig: (token: string, data: {
+      interval_miles?: number
+      price_per_interval?: number
+      max_radius_miles?: number
+      shop_latitude?: number
+      shop_longitude?: number
+      shop_address?: string
+    }) =>
+      api.put<{ message: string }>('admin/delivery/circular-config', data, { headers: getAuthHeaders(token) }),
+    testDistance: (token: string, latitude: number, longitude: number) =>
+      api.get<{
+        success: boolean
+        distance_km: number
+        distance_miles: number
+        zone_number: number
+        delivery_fee: number
+        currency: string
+        within_max_radius: boolean
+        max_radius_miles: number
+        shop_coordinates: { latitude: number; longitude: number; address: string }
+      }>(`admin/delivery/test-distance?latitude=${latitude}&longitude=${longitude}`, { headers: getAuthHeaders(token), skipCache: true }),
   },
 }
 
