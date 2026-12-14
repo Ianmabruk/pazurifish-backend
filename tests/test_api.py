@@ -368,7 +368,7 @@ def test_sumspay_oauth_uses_documented_basic_auth_and_reuses_token(monkeypatch):
         'sp_test_sk_test-consumer-key',
         'test-consumer-secret',
     )
-    assert options['data'] == {'grant_type': 'client_credentials'}
+    assert options['params'] == {'grant_type': 'client_credentials'}
     assert options['timeout'] == (5, 10)
     assert 'Idempotency-Key' not in options['headers']
 

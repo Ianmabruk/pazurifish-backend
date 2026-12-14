@@ -166,7 +166,7 @@ class SumsPayOAuthClient:
                 response = self.session.post(
                     f'{configuration.base_url}/v1/oauth/token',
                     auth=(configuration.consumer_key, configuration.consumer_secret),
-                    data={'grant_type': 'client_credentials'},
+                    params={'grant_type': 'client_credentials'},
                     headers={'Accept': 'application/json'},
                     timeout=(5, 10),
                     allow_redirects=False,
