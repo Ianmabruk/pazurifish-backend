@@ -1,5 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+import secrets
 
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func
@@ -20,6 +21,7 @@ from app.models import (
 from app.loyalty_redemptions import customer_from_request
 from app.routes.auth import get_authenticated_admin
 from app.phone_numbers import normalize_kenyan_phone
+from werkzeug.security import generate_password_hash, check_password_hash
 
 wallet_bp = Blueprint('wallet', __name__, url_prefix='/api/wallet')
 
@@ -29,6 +31,168 @@ def require_admin():
 
 
 def calculate_loyalty_points(amount: float) -> int:
+    """Central loyalty points calculation: 1 point per KSh 100 spent."""
+    settings = LoyaltySettings.query.first()
+    if not settings:
+        settings = LoyaltySettings()
+        db.session.add(settings)
+        db.session.flush()
+    configured_rate = float(settings.points_per_kes or 0.01)
+    points_per_kes = configured_rate if configured_rate < 1.0 else configured_rate / 100.0
+    eligible_amount = Decimal(str(max(0.0, float(amount))))
+    return int((eligible_amount * Decimal(str(points_per_kes))).to_integral_value(rounding=ROUND_DOWN))
+
+
+# ---------- Wallet Authentication ----------
+
+
+@wallet_bp.post('/register')
+def register_wallet():
+    """Register a new customer with prepaid wallet."""
+    payload = request.get_json(silent=True) or {}
+    full_name = str(payload.get('full_name') or '').strip()
+    email = str(payload.get('email') or '').strip().lower()
+    phone = str(payload.get('phone') or '').strip()
+    pin = str(payload.get('pin') or '').strip()
+    pin_confirmation = str(payload.get('pin_confirmation') or '').strip()
+
+    if not all([full_name, email, phone, pin, pin_confirmation]):
+        return jsonify({'error': 'All fields are required: full_name, email, phone, pin, pin_confirmation'}), 400
+
+    if pin != pin_confirmation:
+        return jsonify({'error': 'PIN confirmation does not match.'}), 400
+
+    if len(pin) != 4 or not pin.isdigit():
+        return jsonify({'error': 'PIN must be 4 digits.'}), 400
+
+    # Normalize phone
+    normalized_phone = normalize_kenyan_phone(phone)
+    if not normalized_phone:
+        return jsonify({'error': 'Invalid Kenyan mobile number format.'}), 400
+
+    # Check if customer already exists
+    existing = Customer.query.filter_by(phone=normalized_phone).first()
+    if existing:
+        return jsonify({'error': 'A customer with this phone number already exists.'}), 409
+
+    if Customer.query.filter_by(email=email).first():
+        return jsonify({'error': 'A customer with this email already exists.'}), 409
+
+    # Create customer
+    pin_hash = generate_password_hash(pin)
+    auth_token = secrets.token_urlsafe(32)
+
+    customer = Customer(
+        full_name=full_name,
+        email=email,
+        phone=normalized_phone,
+        pin_hash=pin_hash,
+        auth_token=auth_token,
+        is_active=True,
+    )
+    db.session.add(customer)
+    db.session.flush()
+
+    # Create wallet account
+    wallet = WalletAccount(
+        customer_id=customer.id,
+        balance=0.0,
+        total_deposited=0.0,
+        total_spent=0.0,
+    )
+    db.session.add(wallet)
+
+    # Create loyalty account
+    loyalty = LoyaltyAccount(
+        customer_id=customer.id,
+        customer_name=full_name,
+        phone=normalized_phone,
+        email=email,
+        available_points=0,
+        total_earned=0,
+        total_redeemed=0,
+        is_active=True,
+    )
+    db.session.add(loyalty)
+
+    db.session.commit()
+
+    return jsonify({
+        'message': 'Wallet account created successfully.',
+        'token': auth_token,
+        'customer': customer.to_dict(),
+    }), 201
+
+
+@wallet_bp.post('/login')
+def login_wallet():
+    """Login to wallet with phone and PIN."""
+    payload = request.get_json(silent=True) or {}
+    phone = str(payload.get('phone') or '').strip()
+    pin = str(payload.get('pin') or '').strip()
+
+    if not phone or not pin:
+        return jsonify({'error': 'Phone and PIN are required.'}), 400
+
+    if len(pin) != 4 or not pin.isdigit():
+        return jsonify({'error': 'PIN must be 4 digits.'}), 400
+
+    normalized_phone = normalize_kenyan_phone(phone)
+    if not normalized_phone:
+        return jsonify({'error': 'Invalid phone number format.'}), 400
+
+    customer = Customer.query.filter_by(phone=normalized_phone).first()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Invalid phone number or PIN.'}), 401
+
+    if not customer.pin_hash or not check_password_hash(customer.pin_hash, pin):
+        return jsonify({'error': 'Invalid phone number or PIN.'}), 401
+
+    # Generate new auth token
+    auth_token = secrets.token_urlsafe(32)
+    customer.auth_token = auth_token
+    customer.updated_at = datetime.utcnow()
+    db.session.commit()
+
+    # Ensure wallet exists
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    if not wallet:
+        wallet = WalletAccount(
+            customer_id=customer.id,
+            balance=0.0,
+            total_deposited=0.0,
+            total_spent=0.0,
+        )
+        db.session.add(wallet)
+        db.session.commit()
+
+    return jsonify({
+        'message': 'Login successful.',
+        'token': auth_token,
+        'customer': customer.to_dict(),
+    }), 200
+
+
+@wallet_bp.get('/me')
+def get_wallet_me():
+    """Get current customer info from wallet token."""
+    customer = customer_from_request()
+    if not customer:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    if not wallet:
+        wallet = WalletAccount(customer_id=customer.id, balance=0.0, total_deposited=0.0, total_spent=0.0)
+        db.session.add(wallet)
+        db.session.commit()
+
+    return jsonify({
+        'customer': customer.to_dict(),
+        'wallet': wallet.to_dict(),
+    })
+
+
+# ---------- Wallet Balance ----------
     """Central loyalty points calculation: 1 point per KSh 100 spent."""
     settings = LoyaltySettings.query.first()
     if not settings:

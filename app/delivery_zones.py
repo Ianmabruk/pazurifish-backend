@@ -24,8 +24,6 @@ class DeliveryZoneResult:
     delivery_fee: int
     currency: str
     shop_coordinates: ShopCoordinates
-    within_max_radius: bool
-    max_radius_miles: float
 
 
 def get_shop_coordinates() -> ShopCoordinates:
@@ -36,9 +34,9 @@ def get_shop_coordinates() -> ShopCoordinates:
     lon_setting = AdminSetting.query.filter_by(key='shop_longitude').first()
     addr_setting = AdminSetting.query.filter_by(key='shop_address').first()
     
-    latitude = float(lat_setting.value) if lat_setting else -1.3678
-    longitude = float(lon_setting.value) if lon_setting else 36.7306
-    address = addr_setting.value if addr_setting else 'Soleri Apartments, Shop No. 3, Maboko Road, Langata, Nairobi'
+    latitude = float(lat_setting.value) if lat_setting else -1.3251934
+    longitude = float(lon_setting.value) if lon_setting else 36.7794828
+    address = addr_setting.value if addr_setting else 'Soleria Apartments, Langata, Nairobi, Kenya'
     
     return ShopCoordinates(latitude=latitude, longitude=longitude, address=address)
 
@@ -58,7 +56,6 @@ def get_delivery_config() -> dict:
     return {
         'interval_miles': get_float('delivery_zone_interval_miles', 2.0),
         'price_per_interval': get_int('delivery_zone_price_per_interval', 100),
-        'max_radius_miles': get_float('delivery_max_radius_miles', 12.0),
     }
 
 
@@ -97,7 +94,6 @@ def calculate_delivery_zone(customer_lat: float, customer_lon: float) -> Deliver
     
     interval_miles = config['interval_miles']
     price_per_interval = config['price_per_interval']
-    max_radius_miles = config['max_radius_miles']
     
     # Calculate zone: CEIL(distance_miles / interval_miles)
     # Zone 1: 0-2 miles, Zone 2: 2-4 miles, etc.
@@ -106,14 +102,8 @@ def calculate_delivery_zone(customer_lat: float, customer_lon: float) -> Deliver
     else:
         zone_number = math.ceil(distance_miles / interval_miles)
     
-    # Check if within max radius
-    within_max_radius = distance_miles <= max_radius_miles
-    
-    if not within_max_radius:
-        delivery_fee = 0
-        zone_number = 0
-    else:
-        delivery_fee = zone_number * price_per_interval
+    # Delivery fee: 100 * max(1, CEIL(distance_miles / 2))
+    delivery_fee = max(1, zone_number) * price_per_interval
     
     return DeliveryZoneResult(
         distance_km=round(distance_km, 3),
@@ -122,8 +112,6 @@ def calculate_delivery_zone(customer_lat: float, customer_lon: float) -> Deliver
         delivery_fee=delivery_fee,
         currency='KES',
         shop_coordinates=shop,
-        within_max_radius=within_max_radius,
-        max_radius_miles=max_radius_miles,
     )
 
 
@@ -131,9 +119,8 @@ def get_zone_boundaries() -> list:
     """Get the radius boundaries for all zones for map visualization."""
     config = get_delivery_config()
     interval_miles = config['interval_miles']
-    max_radius_miles = config['max_radius_miles']
-    
-    num_zones = math.ceil(max_radius_miles / interval_miles)
+    # Show up to 10 zones for visualization (no max radius)
+    num_zones = 10
     boundaries = []
     for i in range(1, num_zones + 1):
         boundaries.append({

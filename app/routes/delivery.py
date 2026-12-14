@@ -172,25 +172,6 @@ def delivery_calculate():
         use_driving_distance=True
     )
     
-    if not result.within_max_radius:
-        return jsonify({
-            'success': False,
-            'error': f'Delivery location is outside the current delivery area (max {result.max_radius_miles} miles from shop).',
-            'distance_km': result.distance_km,
-            'distance_miles': result.distance_miles,
-            'zone_number': 0,
-            'delivery_fee': 0,
-            'currency': result.currency,
-            'shop_coordinates': {
-                'latitude': result.shop_coordinates.latitude,
-                'longitude': result.shop_coordinates.longitude,
-                'address': result.shop_coordinates.address,
-            },
-            'max_radius_miles': result.max_radius_miles,
-            'destination_name': result.destination_name,
-            'destination_address': result.destination_address,
-        }), 400
-    
     return jsonify({
         'success': True,
         'distance_km': result.distance_km,
@@ -225,7 +206,6 @@ def delivery_circular_zones():
         'config': {
             'interval_miles': config['interval_miles'],
             'price_per_interval': config['price_per_interval'],
-            'max_radius_miles': config['max_radius_miles'],
         },
     })
 
@@ -482,20 +462,6 @@ def admin_update_circular_config():
             setting = AdminSetting(key='delivery_zone_price_per_interval', value=str(price))
             db.session.add(setting)
     
-    if 'max_radius_miles' in payload:
-        try:
-            max_radius = float(payload.get('max_radius_miles'))
-        except (TypeError, ValueError):
-            return jsonify({'error': 'Max radius must be a valid number.'}), 400
-        if max_radius <= 0:
-            return jsonify({'error': 'Max radius must be positive.'}), 400
-        setting = AdminSetting.query.filter_by(key='delivery_max_radius_miles').first()
-        if setting:
-            setting.value = str(max_radius)
-        else:
-            setting = AdminSetting(key='delivery_max_radius_miles', value=str(max_radius))
-            db.session.add(setting)
-    
     if 'shop_latitude' in payload:
         try:
             lat = float(payload.get('shop_latitude'))
@@ -561,14 +527,12 @@ def admin_test_distance():
         use_driving_distance=use_driving
     )
     return jsonify({
-        'success': result.within_max_radius,
+        'success': True,
         'distance_km': result.distance_km,
         'distance_miles': result.distance_miles,
         'zone_number': result.zone_number,
         'delivery_fee': result.delivery_fee,
         'currency': result.currency,
-        'within_max_radius': result.within_max_radius,
-        'max_radius_miles': result.max_radius_miles,
         'shop_coordinates': {
             'latitude': result.shop_coordinates.latitude,
             'longitude': result.shop_coordinates.longitude,
