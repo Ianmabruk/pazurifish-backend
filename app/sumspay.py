@@ -34,6 +34,27 @@ def load_sumspay_webhook_secret(environ=None):
     return secret
 
 
+def _read_sumspay_credential(name, values):
+    value = values.get(name, '')
+    if value is None:
+        return ''
+    if not isinstance(value, str):
+        raise SumsPayConfigurationError(f'{name} must be a string.')
+    if value != value.strip():
+        raise SumsPayConfigurationError(
+            f'{name} must not contain surrounding whitespace.'
+        )
+    if (
+        len(value) >= 2
+        and value[0] == value[-1]
+        and value[0] in {'"', "'"}
+    ):
+        raise SumsPayConfigurationError(
+            f'{name} must not include surrounding quotation marks.'
+        )
+    return value
+
+
 class SumsPayProviderError(Exception):
     def __init__(
         self,
@@ -181,8 +202,10 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
     values = os.environ if environ is None else environ
     environment = str(values.get('SUMSPAY_ENVIRONMENT', '')).strip().lower()
     base_url = str(values.get('SUMSPAY_BASE_URL', '')).strip().rstrip('/')
-    consumer_key = str(values.get('SUMSPAY_CONSUMER_KEY', '')).strip()
-    consumer_secret = str(values.get('SUMSPAY_CONSUMER_SECRET', '')).strip()
+    consumer_key = _read_sumspay_credential('SUMSPAY_CONSUMER_KEY', values)
+    consumer_secret = _read_sumspay_credential(
+        'SUMSPAY_CONSUMER_SECRET', values
+    )
     wallet_number = str(values.get('SUMSPAY_WALLET_NUMBER', '')).strip()
     webhook_secret = _read_sumspay_webhook_secret(values)
 

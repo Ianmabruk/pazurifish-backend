@@ -12,7 +12,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
-from app.config import Config
+from app.config import Config, sumspay_startup_diagnostics
 from app.extensions import db
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
@@ -540,6 +540,10 @@ def migrate_fish_kraft_category_name():
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
+    app.logger.info(
+        'SumsPay startup configuration diagnostics: %s',
+        sumspay_startup_diagnostics(),
+    )
 
     db.init_app(app)
 
