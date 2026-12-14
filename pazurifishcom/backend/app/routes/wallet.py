@@ -1,0 +1,649 @@
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
+import secrets
+
+from flask import Blueprint, jsonify, request
+from sqlalchemy import func
+from sqlalchemy import update
+
+from app.extensions import db
+from app.models import (
+    Customer,
+    LoyaltyAccount,
+    LoyaltySettings,
+    LoyaltyTransaction,
+    Order,
+    OrderPaymentVerification,
+    RechargeRequest,
+    WalletAccount,
+    WalletTransaction,
+)
+from app.loyalty_redemptions import customer_from_request
+from app.routes.auth import get_authenticated_admin
+from app.phone_numbers import normalize_kenyan_phone
+from werkzeug.security import generate_password_hash, check_password_hash
+
+wallet_bp = Blueprint('wallet', __name__, url_prefix='/api/wallet')
+
+
+def require_admin():
+    return get_authenticated_admin()
+
+
+def calculate_loyalty_points(amount: float) -> int:
+    """Central loyalty points calculation: 1 point per KSh 100 spent."""
+    settings = LoyaltySettings.query.first()
+    if not settings:
+        settings = LoyaltySettings()
+        db.session.add(settings)
+        db.session.flush()
+    configured_rate = float(settings.points_per_kes or 0.01)
+    points_per_kes = configured_rate if configured_rate < 1.0 else configured_rate / 100.0
+    eligible_amount = Decimal(str(max(0.0, float(amount))))
+    return int((eligible_amount * Decimal(str(points_per_kes))).to_integral_value(rounding=ROUND_DOWN))
+
+
+# ---------- Wallet Authentication ----------
+
+
+@wallet_bp.post('/register')
+def register_wallet():
+    """Register a new customer with prepaid wallet."""
+    payload = request.get_json(silent=True) or {}
+    full_name = str(payload.get('full_name') or '').strip()
+    email = str(payload.get('email') or '').strip().lower()
+    phone = str(payload.get('phone') or '').strip()
+    pin = str(payload.get('pin') or '').strip()
+    pin_confirmation = str(payload.get('pin_confirmation') or '').strip()
+
+    if not all([full_name, email, phone, pin, pin_confirmation]):
+        return jsonify({'error': 'All fields are required: full_name, email, phone, pin, pin_confirmation'}), 400
+
+    if pin != pin_confirmation:
+        return jsonify({'error': 'PIN confirmation does not match.'}), 400
+
+    if len(pin) != 4 or not pin.isdigit():
+        return jsonify({'error': 'PIN must be 4 digits.'}), 400
+
+    # Normalize phone
+    normalized_phone = normalize_kenyan_phone(phone)
+    if not normalized_phone:
+        return jsonify({'error': 'Invalid Kenyan mobile number format.'}), 400
+
+    # Check if customer already exists
+    existing = Customer.query.filter_by(phone=normalized_phone).first()
+    if existing:
+        return jsonify({'error': 'A customer with this phone number already exists.'}), 409
+
+    if Customer.query.filter_by(email=email).first():
+        return jsonify({'error': 'A customer with this email already exists.'}), 409
+
+    # Create customer
+    pin_hash = generate_password_hash(pin)
+    auth_token = secrets.token_urlsafe(32)
+
+    customer = Customer(
+        full_name=full_name,
+        email=email,
+        phone=normalized_phone,
+        pin_hash=pin_hash,
+        auth_token=auth_token,
+        is_active=True,
+    )
+    db.session.add(customer)
+    db.session.flush()
+
+    # Create wallet account
+    wallet = WalletAccount(
+        customer_id=customer.id,
+        balance=0.0,
+        total_deposited=0.0,
+        total_spent=0.0,
+    )
+    db.session.add(wallet)
+
+    # Create loyalty account
+    loyalty = LoyaltyAccount(
+        customer_id=customer.id,
+        customer_name=full_name,
+        phone=normalized_phone,
+        email=email,
+        available_points=0,
+        total_earned=0,
+        total_redeemed=0,
+        is_active=True,
+    )
+    db.session.add(loyalty)
+
+    db.session.commit()
+
+    return jsonify({
+        'message': 'Wallet account created successfully.',
+        'token': auth_token,
+        'customer': customer.to_dict(),
+    }), 201
+
+
+@wallet_bp.post('/login')
+def login_wallet():
+    """Login to wallet with phone and PIN."""
+    payload = request.get_json(silent=True) or {}
+    phone = str(payload.get('phone') or '').strip()
+    pin = str(payload.get('pin') or '').strip()
+
+    if not phone or not pin:
+        return jsonify({'error': 'Phone and PIN are required.'}), 400
+
+    if len(pin) != 4 or not pin.isdigit():
+        return jsonify({'error': 'PIN must be 4 digits.'}), 400
+
+    normalized_phone = normalize_kenyan_phone(phone)
+    if not normalized_phone:
+        return jsonify({'error': 'Invalid phone number format.'}), 400
+
+    customer = Customer.query.filter_by(phone=normalized_phone).first()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Invalid phone number or PIN.'}), 401
+
+    if not customer.pin_hash or not check_password_hash(customer.pin_hash, pin):
+        return jsonify({'error': 'Invalid phone number or PIN.'}), 401
+
+    # Generate new auth token
+    auth_token = secrets.token_urlsafe(32)
+    customer.auth_token = auth_token
+    customer.updated_at = datetime.utcnow()
+    db.session.commit()
+
+    # Ensure wallet exists
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    if not wallet:
+        wallet = WalletAccount(
+            customer_id=customer.id,
+            balance=0.0,
+            total_deposited=0.0,
+            total_spent=0.0,
+        )
+        db.session.add(wallet)
+        db.session.commit()
+
+    return jsonify({
+        'message': 'Login successful.',
+        'token': auth_token,
+        'customer': customer.to_dict(),
+    }), 200
+
+
+@wallet_bp.get('/me')
+def get_wallet_me():
+    """Get current customer info from wallet token."""
+    customer = customer_from_request()
+    if not customer:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    if not wallet:
+        wallet = WalletAccount(customer_id=customer.id, balance=0.0, total_deposited=0.0, total_spent=0.0)
+        db.session.add(wallet)
+        db.session.commit()
+
+    return jsonify({
+        'customer': customer.to_dict(),
+        'wallet': wallet.to_dict(),
+    })
+
+
+# ---------- Wallet Balance ----------
+    """Central loyalty points calculation: 1 point per KSh 100 spent."""
+    settings = LoyaltySettings.query.first()
+    if not settings:
+        settings = LoyaltySettings()
+        db.session.add(settings)
+        db.session.flush()
+    configured_rate = float(settings.points_per_kes or 0.01)
+    points_per_kes = configured_rate if configured_rate < 1.0 else configured_rate / 100.0
+    eligible_amount = Decimal(str(max(0.0, float(amount))))
+    return int((eligible_amount * Decimal(str(points_per_kes))).to_integral_value(rounding=ROUND_DOWN))
+
+
+@wallet_bp.get('/balance')
+def get_wallet_balance():
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    if not wallet:
+        wallet = WalletAccount(customer_id=customer.id, balance=0.0, total_deposited=0.0, total_spent=0.0)
+        db.session.add(wallet)
+        db.session.commit()
+
+    return jsonify({'wallet': wallet.to_dict()})
+
+
+@wallet_bp.get('/transactions')
+def get_wallet_transactions():
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    if not wallet:
+        return jsonify({'transactions': [], 'total': 0, 'pages': 0, 'page': 1, 'per_page': 20})
+
+    page = int(request.args.get('page', 1))
+    per_page = int(request.args.get('per_page', 20))
+
+    query = WalletTransaction.query.filter_by(account_id=wallet.id).order_by(WalletTransaction.created_at.desc())
+    total = query.count()
+    pages = (total + per_page - 1) // per_page
+    transactions = query.offset((page - 1) * per_page).limit(per_page).all()
+
+    return jsonify({
+        'transactions': [t.to_dict() for t in transactions],
+        'total': total,
+        'pages': pages,
+        'page': page,
+        'per_page': per_page,
+    })
+
+
+@wallet_bp.post('/recharge/request')
+def create_recharge_request():
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    amount = float(payload.get('amount', 0) or 0)
+    payment_reference = str(payload.get('payment_reference', '')).strip()
+    payment_method = str(payload.get('payment_method', 'M-Pesa')).strip()
+
+    if amount <= 0:
+        return jsonify({'error': 'Amount must be greater than zero.'}), 400
+    if not payment_reference:
+        return jsonify({'error': 'Payment reference is required.'}), 400
+
+    recharge = RechargeRequest(
+        customer_id=customer.id,
+        amount=amount,
+        payment_reference=payment_reference,
+        payment_method=payment_method,
+        status='pending',
+    )
+    db.session.add(recharge)
+    db.session.commit()
+
+    return jsonify({'recharge': recharge.to_dict()}), 201
+
+
+@wallet_bp.get('/recharge/history')
+def get_recharge_history():
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    page = int(request.args.get('page', 1))
+    per_page = int(request.args.get('per_page', 20))
+
+    query = RechargeRequest.query.filter_by(customer_id=customer.id).order_by(RechargeRequest.created_at.desc())
+    total = query.count()
+    pages = (total + per_page - 1) // per_page
+    recharges = query.offset((page - 1) * per_page).limit(per_page).all()
+
+    return jsonify({
+        'recharges': [r.to_dict() for r in recharges],
+        'total': total,
+        'pages': pages,
+        'page': page,
+        'per_page': per_page,
+    })
+
+
+# Admin endpoints
+@wallet_bp.get('/admin/recharges')
+def admin_list_recharges():
+    admin = require_admin()
+    if not admin:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    page = int(request.args.get('page', 1))
+    per_page = int(request.args.get('per_page', 20))
+    status = request.args.get('status', '').strip()
+    search = request.args.get('search', '').strip()
+
+    query = RechargeRequest.query.join(Customer)
+    if status:
+        query = query.filter(RechargeRequest.status == status)
+    if search:
+        query = query.filter(
+            Customer.full_name.ilike(f'%{search}%') |
+            Customer.phone.ilike(f'%{search}%') |
+            RechargeRequest.payment_reference.ilike(f'%{search}%')
+        )
+
+    query = query.order_by(RechargeRequest.created_at.desc())
+    total = query.count()
+    pages = (total + per_page - 1) // per_page
+    recharges = query.offset((page - 1) * per_page).limit(per_page).all()
+
+    return jsonify({
+        'recharges': [r.to_dict() for r in recharges],
+        'total': total,
+        'pages': pages,
+        'page': page,
+        'per_page': per_page,
+    })
+
+
+@wallet_bp.post('/admin/recharges/<int:recharge_id>/approve')
+def admin_approve_recharge(recharge_id):
+    admin = require_admin()
+    if not admin:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    admin_note = str(payload.get('admin_note', '')).strip()
+    if payload.get('confirm_receipt') is not True:
+        return jsonify({'error': 'Confirm the top-up payment was received before approving it.'}), 400
+
+    recharge = RechargeRequest.query.get_or_404(recharge_id)
+    if recharge.status != 'pending':
+        return jsonify({'error': 'This recharge request has already been processed.'}), 400
+
+    now = datetime.utcnow()
+    claimed = db.session.execute(
+        update(RechargeRequest)
+        .where(
+            RechargeRequest.id == recharge_id,
+            RechargeRequest.status == 'pending',
+        )
+        .values(
+            status='approved',
+            admin_note=admin_note,
+            approved_by=admin.id,
+            approved_at=now,
+            updated_at=now,
+        )
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        return jsonify({'error': 'This recharge request has already been processed.'}), 400
+    db.session.refresh(recharge)
+
+    customer = Customer.query.get(recharge.customer_id)
+    if not customer:
+        db.session.rollback()
+        return jsonify({'error': 'Customer not found.'}), 404
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
+    if not wallet:
+        wallet = WalletAccount(customer_id=customer.id, balance=0.0, total_deposited=0.0, total_spent=0.0)
+        db.session.add(wallet)
+        db.session.flush()
+
+    wallet.balance += recharge.amount
+    wallet.total_deposited += recharge.amount
+    wallet.updated_at = now
+
+    wallet_tx = WalletTransaction(
+        account_id=wallet.id,
+        transaction_type='recharge_approved',
+        amount=recharge.amount,
+        balance_after=wallet.balance,
+        reference_type='recharge',
+        reference_id=str(recharge.id),
+        description=f'Recharge approved: {recharge.payment_reference}',
+        status='completed',
+        admin_id=admin.id,
+    )
+    db.session.add(wallet_tx)
+    db.session.commit()
+
+    return jsonify({'recharge': recharge.to_dict(), 'wallet': wallet.to_dict()})
+
+
+@wallet_bp.post('/admin/recharges/<int:recharge_id>/reject')
+def admin_reject_recharge(recharge_id):
+    admin = require_admin()
+    if not admin:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    admin_note = str(payload.get('admin_note', '')).strip()
+
+    recharge = RechargeRequest.query.get_or_404(recharge_id)
+    if recharge.status != 'pending':
+        return jsonify({'error': 'This recharge request has already been processed.'}), 400
+
+    now = datetime.utcnow()
+    claimed = db.session.execute(
+        update(RechargeRequest)
+        .where(
+            RechargeRequest.id == recharge_id,
+            RechargeRequest.status == 'pending',
+        )
+        .values(
+            status='rejected',
+            admin_note=admin_note,
+            approved_by=admin.id,
+            approved_at=now,
+            updated_at=now,
+        )
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        return jsonify({'error': 'This recharge request has already been processed.'}), 400
+    db.session.refresh(recharge)
+    db.session.commit()
+
+    return jsonify({'recharge': recharge.to_dict()})
+
+
+@wallet_bp.get('/admin/wallets')
+def admin_list_wallets():
+    admin = require_admin()
+    if not admin:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    page = int(request.args.get('page', 1))
+    per_page = int(request.args.get('per_page', 20))
+    search = request.args.get('search', '').strip()
+
+    query = WalletAccount.query.join(Customer)
+    if search:
+        query = query.filter(
+            Customer.full_name.ilike(f'%{search}%') |
+            Customer.phone.ilike(f'%{search}%')
+        )
+
+    query = query.order_by(WalletAccount.updated_at.desc())
+    total = query.count()
+    pages = (total + per_page - 1) // per_page
+    wallets = query.offset((page - 1) * per_page).limit(per_page).all()
+
+    wallet_rows = []
+    for wallet in wallets:
+        row = wallet.to_dict()
+        row.update({
+            'customer_name': wallet.customer.full_name if wallet.customer else '',
+            'phone': wallet.customer.phone if wallet.customer else '',
+            'email': wallet.customer.email if wallet.customer else '',
+        })
+        wallet_rows.append(row)
+
+    return jsonify({
+        'wallets': wallet_rows,
+        'total': total,
+        'pages': pages,
+        'page': page,
+        'per_page': per_page,
+    })
+
+
+@wallet_bp.get('/admin/wallets/<int:wallet_id>')
+def admin_wallet_detail(wallet_id):
+    admin = require_admin()
+    if not admin:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    wallet = WalletAccount.query.get_or_404(wallet_id)
+    transactions = WalletTransaction.query.filter_by(account_id=wallet.id).order_by(WalletTransaction.created_at.desc()).limit(100).all()
+    recharges = RechargeRequest.query.filter_by(customer_id=wallet.customer_id).order_by(RechargeRequest.created_at.desc()).limit(100).all()
+
+    return jsonify({
+        'wallet': wallet.to_dict(),
+        'customer': wallet.customer.to_dict() if wallet.customer else None,
+        'transactions': [t.to_dict() for t in transactions],
+        'recharges': [r.to_dict() for r in recharges],
+    })
+
+
+@wallet_bp.post('/admin/wallets/<int:wallet_id>/adjust')
+def admin_adjust_wallet(wallet_id):
+    admin = require_admin()
+    if not admin:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    amount = float(payload.get('amount', 0) or 0)
+    reason = str(payload.get('reason', 'Manual adjustment')).strip()
+    transaction_type = str(payload.get('type', 'adjustment')).strip()
+
+    if amount == 0:
+        return jsonify({'error': 'Amount is required.'}), 400
+
+    wallet = WalletAccount.query.filter_by(id=wallet_id).with_for_update().first()
+    if not wallet:
+        return jsonify({'error': 'Wallet not found.'}), 404
+
+    new_balance = wallet.balance + amount
+    if new_balance < 0:
+        return jsonify({'error': 'Insufficient balance for this adjustment.'}), 400
+
+    wallet.balance = new_balance
+    wallet.updated_at = datetime.utcnow()
+    if amount > 0:
+        wallet.total_deposited += amount
+    else:
+        wallet.total_spent += abs(amount)
+
+    wallet_tx = WalletTransaction(
+        account_id=wallet.id,
+        transaction_type=transaction_type,
+        amount=amount,
+        balance_after=wallet.balance,
+        reference_type='adjustment',
+        reference_id=None,
+        description=reason,
+        status='completed',
+        admin_id=admin.id,
+    )
+    db.session.add(wallet_tx)
+    db.session.commit()
+
+    return jsonify({'wallet': wallet.to_dict(), 'transaction': wallet_tx.to_dict()})
+
+
+@wallet_bp.post('/deduct')
+def deduct_wallet():
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    order_id = payload.get('order_id')
+    try:
+        amount_value = Decimal(str(payload.get('amount', 0) or 0)).quantize(Decimal('0.01'))
+    except (InvalidOperation, TypeError, ValueError):
+        return jsonify({'error': 'Enter a valid payment amount.'}), 400
+    if not amount_value.is_finite():
+        return jsonify({'error': 'Enter a valid payment amount.'}), 400
+    amount = float(amount_value)
+
+    if not order_id:
+        return jsonify({'error': 'Order ID is required.'}), 400
+    if amount <= 0:
+        return jsonify({'error': 'Amount must be greater than zero.'}), 400
+
+    order = Order.query.filter_by(id=order_id).with_for_update().first()
+    if not order:
+        return jsonify({'error': 'Order not found.'}), 404
+    if normalize_kenyan_phone(order.customer_phone) != normalize_kenyan_phone(customer.phone):
+        return jsonify({'error': 'This order does not belong to the signed-in customer.'}), 403
+    if str(order.order_status or '').upper() in {'CANCELLED', 'CANCELED'}:
+        return jsonify({'error': 'A cancelled order cannot be paid from a prepaid account.'}), 400
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
+    if not wallet:
+        return jsonify({'error': 'No wallet account found.'}), 404
+
+    amount_paid = sum(float(payment.amount or 0) for payment in order.payment_verifications)
+    amount_due = max(0.0, round(float(order.total or 0) - amount_paid, 2))
+    if amount > amount_due:
+        return jsonify({'error': f'Payment cannot exceed the remaining balance of KSh {amount_due:,.2f}.'}), 400
+    if wallet.balance < amount:
+        return jsonify({'error': f'Insufficient wallet balance. Available: KSh {wallet.balance:,.2f}'}), 400
+
+    existing = WalletTransaction.query.filter_by(
+        account_id=wallet.id,
+        reference_type='order',
+        reference_id=str(order.id),
+        transaction_type='purchase_deduction',
+        status='completed'
+    ).first()
+    if existing:
+        return jsonify({'error': 'Wallet already deducted for this order.'}), 409
+
+    wallet.balance -= amount
+    wallet.total_spent += amount
+    wallet.updated_at = datetime.utcnow()
+
+    wallet_tx = WalletTransaction(
+        account_id=wallet.id,
+        transaction_type='purchase_deduction',
+        amount=-amount,
+        balance_after=wallet.balance,
+        reference_type='order',
+        reference_id=str(order.id),
+        description=f'Purchase deduction for order {order.order_number}',
+        status='completed',
+    )
+    db.session.add(wallet_tx)
+    db.session.flush()
+    db.session.add(OrderPaymentVerification(
+        order_id=order.id,
+        payment_method='Prepaid Account',
+        payment_reference=f'WALLET-{wallet_tx.id}',
+        amount=amount,
+        verification_source='wallet_ledger',
+        note='Confirmed from the customer prepaid wallet ledger.',
+    ))
+    new_amount_paid = round(amount_paid + amount, 2)
+    order.payment_status = 'PAID' if new_amount_paid >= round(float(order.total or 0), 2) else 'PARTIALLY_PAID'
+
+    points_earned = calculate_loyalty_points(amount)
+    if points_earned > 0:
+        loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
+        if loyalty_account and loyalty_account.is_active:
+            loyalty_account.available_points += points_earned
+            loyalty_account.total_earned += points_earned
+
+            loyalty_tx = LoyaltyTransaction(
+                account_id=loyalty_account.id,
+                transaction_type='earned',
+                points=points_earned,
+                balance_after=loyalty_account.available_points,
+                reference_type='order',
+                reference_id=str(order.id),
+                description=f'Earned {points_earned} points from wallet purchase',
+                order_amount=amount,
+            )
+            db.session.add(loyalty_tx)
+
+    db.session.commit()
+
+    return jsonify({
+        'wallet': wallet.to_dict(),
+        'transaction': wallet_tx.to_dict(),
+        'points_earned': points_earned,
+    })

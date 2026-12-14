@@ -1,9 +1,29 @@
 from datetime import datetime, timedelta
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
+from sqlalchemy.orm import joinedload
+from sqlalchemy.exc import IntegrityError
+from decimal import Decimal, InvalidOperation
 
+from app.business_reset import (
+    _verify_backup,
+    business_reset_run_payload,
+    execute_business_reset,
+    prepare_business_reset,
+)
 from app.extensions import db
-from app.models import Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem, StockMovement
+from app.models import (
+    BusinessResetBackupChunk,
+    BusinessResetRun,
+    Customer,
+    Order,
+    OrderPaymentVerification,
+    OrderStatusUpdate,
+    OverviewBaseline,
+    Product,
+    Sale,
+    StockMovement,
+)
 from app.routes.auth import get_authenticated_admin
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
@@ -12,8 +32,197 @@ admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 def require_admin():
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Bearer '):
+        current_app.logger.warning(
+            'admin_authentication_failed path=%s reason=missing_bearer_token',
+            request.path,
+        )
         return False
     return get_authenticated_admin() is not None
+
+
+def initialize_overview_baseline():
+    baseline = db.session.get(OverviewBaseline, 1)
+    if baseline is not None:
+        return baseline
+
+    db.session.add(OverviewBaseline(id=1))
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        baseline = db.session.get(OverviewBaseline, 1)
+        if baseline is None:
+            raise
+        return baseline
+    return db.session.get(OverviewBaseline, 1)
+
+
+def build_overview_report():
+    baseline = initialize_overview_baseline()
+    start = baseline.created_at
+    now = datetime.utcnow()
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = day_start - timedelta(days=day_start.weekday())
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    previous_week_start = week_start - timedelta(days=7)
+    cancelled_states = {'CANCELLED', 'CANCELED'}
+    pending_states = {'PENDING', 'PENDING_CONFIRMATION', 'AWAITING_PAYMENT'}
+    test_sources = {'TEST', 'DEMO', 'SANDBOX'}
+
+    orders = Order.query.options(
+        joinedload(Order.items),
+        joinedload(Order.payment_verifications),
+    ).filter(
+        Order.created_at >= start,
+    ).order_by(Order.created_at.desc()).all()
+    orders = [
+        order for order in orders
+        if str(order.source or '').upper() not in test_sources
+        and not str(order.order_number or '').upper().startswith(('TEST-', 'DEMO-', 'SANDBOX-'))
+        and not str(order.idempotency_key or '').upper().startswith(('TEST-', 'DEMO-', 'SANDBOX-'))
+    ]
+    sales = Sale.query.options(joinedload(Sale.items)).filter(
+        Sale.created_at >= start,
+        Sale.sale_status == 'COMPLETED',
+    ).all()
+    sales = [
+        sale for sale in sales
+        if str(sale.source or '').upper() not in test_sources
+        and not str(sale.receipt_number or '').upper().startswith(('TEST-', 'DEMO-', 'SANDBOX-'))
+        and not str(sale.payment_reference or '').upper().startswith(('TEST-', 'DEMO-', 'SANDBOX-'))
+    ]
+    seen_sale_references = set()
+    deduplicated_sales = []
+    for sale in sales:
+        reference = str(sale.payment_reference or '').strip().upper()
+        if reference and reference in seen_sale_references:
+            continue
+        if reference:
+            seen_sale_references.add(reference)
+        deduplicated_sales.append(sale)
+    sales = deduplicated_sales
+
+    verified_payment_totals = {
+        order.id: round(sum(float(payment.amount or 0) for payment in order.payment_verifications), 2)
+        for order in orders
+    }
+    paid_orders = [
+        order for order in orders
+        if verified_payment_totals.get(order.id, 0) >= round(float(order.total or 0), 2)
+        and float(order.total or 0) > 0
+    ]
+    revenue_entries = [
+        (order.created_at, verified_payment_totals[order.id], order.items)
+        for order in orders
+        if verified_payment_totals.get(order.id, 0) > 0
+    ] + [
+        (sale.created_at, float(sale.total or 0), sale.items)
+        for sale in sales
+    ]
+    total_revenue = sum(amount for _, amount, _ in revenue_entries)
+
+    def revenue_between(period_start, period_end=None):
+        return sum(
+            amount for created_at, amount, _ in revenue_entries
+            if created_at is not None
+            and created_at >= period_start
+            and (period_end is None or created_at < period_end)
+        )
+
+    current_week_revenue = revenue_between(week_start, week_start + timedelta(days=7))
+    previous_week_revenue = revenue_between(previous_week_start, week_start)
+    sales_growth = (
+        ((current_week_revenue - previous_week_revenue) / previous_week_revenue) * 100
+        if previous_week_revenue > 0 else 0
+    )
+    completed_orders = [
+        order for order in orders
+        if str(order.order_status or '').upper() in {'COMPLETED', 'DELIVERED'}
+    ]
+    cancelled_orders = [
+        order for order in orders
+        if str(order.order_status or '').upper() in cancelled_states
+    ]
+    pending_orders = [
+        order for order in orders
+        if str(order.order_status or '').upper() in pending_states
+        or str(order.payment_status or '').upper() in pending_states
+    ]
+
+    customer_phones = {
+        str(phone).strip()
+        for phone in (
+            [customer.phone for customer in Customer.query.filter(Customer.created_at >= start).all()]
+            + [order.customer_phone for order in orders]
+        )
+        if phone and str(phone).strip()
+    }
+    product_totals = {}
+    for _, _, items in revenue_entries:
+        for item in items:
+            product_totals[item.product_name] = product_totals.get(item.product_name, 0) + int(item.quantity or 0)
+    top_products = sorted(product_totals.items(), key=lambda item: (-item[1], item[0]))[:5]
+
+    recent_orders = [{
+        'order_number': order.order_number,
+        'customer_name': order.customer_name or 'Customer',
+        'total': float(order.total or 0),
+        'order_status': order.order_status,
+        'payment_status': order.payment_status,
+        'created_at': order.created_at.isoformat() if order.created_at else None,
+    } for order in orders[:5]]
+    recent_activity = [{
+        'order_number': update.order.order_number if update.order else '',
+        'status': update.status,
+        'note': update.note or '',
+        'created_at': update.created_at.isoformat() if update.created_at else None,
+    } for update in OrderStatusUpdate.query.join(Order).filter(
+        Order.created_at >= start,
+        OrderStatusUpdate.created_at >= start,
+    ).order_by(OrderStatusUpdate.created_at.desc()).limit(10).all()]
+    chart = []
+    for offset in range(6, -1, -1):
+        chart_day = day_start - timedelta(days=offset)
+        chart.append({
+            'date': chart_day.date().isoformat(),
+            'revenue': revenue_between(chart_day, chart_day + timedelta(days=1)),
+        })
+
+    return {
+        'baseline_at': start.isoformat(),
+        'generated_at': now.isoformat(),
+        'currency': 'KES',
+        'total_revenue': total_revenue,
+        'total_sales': total_revenue,
+        'confirmed_revenue': total_revenue,
+        'completed_sales_count': len(completed_orders) + len(sales),
+        'completed_sales_total': sum(float(order.total or 0) for order in completed_orders)
+        + sum(float(sale.total or 0) for sale in sales),
+        'total_orders': len(orders),
+        'verified_online_orders': len(paid_orders),
+        'partially_paid_online_orders': sum(
+            0 < verified_payment_totals.get(order.id, 0) < round(float(order.total or 0), 2)
+            for order in orders
+        ),
+        'total_pos_sales': len(sales),
+        'total_products_sold': sum(quantity for quantity in product_totals.values()),
+        'total_customers': len(customer_phones),
+        'pending_orders': len(pending_orders),
+        'completed_orders': len(completed_orders),
+        'cancelled_orders': len(cancelled_orders),
+        'average_order_value': total_revenue / len(revenue_entries) if revenue_entries else 0,
+        'daily_revenue': revenue_between(day_start),
+        'weekly_revenue': revenue_between(week_start),
+        'monthly_revenue': revenue_between(month_start),
+        'sales_growth_percent': sales_growth,
+        'recent_activity': recent_activity,
+        'recent_orders': recent_orders,
+        'sales_chart': chart,
+        'top_selling_products': [
+            {'product_name': name, 'quantity_sold': quantity}
+            for name, quantity in top_products
+        ],
+    }
 
 
 @admin_bp.before_request
@@ -25,36 +234,214 @@ def guard_admin():
             return jsonify({'error': 'Unauthorized'}), 401
 
 
+@admin_bp.post('/business-reset/prepare')
+def prepare_admin_business_reset():
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    result, status = prepare_business_reset(
+        admin,
+        payload.get('request_id'),
+        payload.get('inventory_reset', False),
+    )
+    return jsonify(result), status
+
+
+@admin_bp.get('/business-reset/<run_id>')
+def get_admin_business_reset(run_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    run = BusinessResetRun.query.filter_by(id=run_id, admin_id=admin.id).first()
+    if run is None:
+        return jsonify({'error': 'Reset preparation not found.'}), 404
+    return jsonify({'run': business_reset_run_payload(run)})
+
+
+@admin_bp.post('/business-reset/<run_id>/execute')
+def execute_admin_business_reset(run_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    result, status = execute_business_reset(admin, run_id, payload.get('confirmation'))
+    return jsonify(result), status
+
+
+@admin_bp.get('/business-reset/<run_id>/backup')
+def download_admin_business_reset_backup(run_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    run = BusinessResetRun.query.filter_by(id=run_id, admin_id=admin.id).first()
+    if run is None or not run.backup_sha256:
+        return jsonify({'error': 'Verified reset backup not found.'}), 404
+    try:
+        if not _verify_backup(run.id, run.backup_sha256):
+            return jsonify({'error': 'Stored backup verification failed.'}), 500
+    except Exception:
+        current_app.logger.exception('Could not verify requested business reset backup')
+        return jsonify({'error': 'Stored backup verification failed.'}), 500
+
+    def iter_backup_chunks():
+        chunks = db.session.query(BusinessResetBackupChunk.data).filter_by(
+            run_id=run.id
+        ).order_by(BusinessResetBackupChunk.chunk_index).yield_per(10)
+        for (chunk,) in chunks:
+            yield bytes(chunk)
+
+    response = Response(
+        stream_with_context(iter_backup_chunks()),
+        mimetype='application/gzip',
+        headers={
+            'Content-Disposition': f'attachment; filename="pazuri-business-reset-{run.id}.jsonl.gz"',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
+    return response
+
+
 @admin_bp.get('/orders')
 def admin_orders():
-    orders = [order.to_dict() for order in Order.query.order_by(Order.created_at.desc()).all()]
+    orders = [order.to_dict(include_admin_details=True) for order in Order.query.options(
+        joinedload(Order.items),
+        joinedload(Order.status_updates),
+        joinedload(Order.payment_verifications),
+    ).order_by(Order.created_at.desc()).all()]
     return jsonify({'orders': orders})
+
+
+@admin_bp.get('/overview')
+def admin_overview():
+    response = jsonify({'overview': build_overview_report()})
+    response.headers['Cache-Control'] = 'no-store, max-age=0'
+    return response
 
 
 @admin_bp.put('/orders/<int:order_id>/status')
 def update_order_status(order_id):
     order = Order.query.get_or_404(order_id)
     payload = request.get_json(silent=True) or {}
-    order.order_status = payload.get('status', order.order_status)
-    order.whatsapp_status = payload.get('whatsapp_status', order.whatsapp_status)
     if 'payment_status' in payload:
         return jsonify({'error': 'Payment status must not be changed without a verified payment record.'}), 400
+    allowed_statuses = {
+        'PENDING_CONFIRMATION',
+        'ACCEPTED',
+        'PROCESSING',
+        'PREPARING',
+        'READY',
+        'DISPATCHED',
+        'OUT_FOR_DELIVERY',
+        'DELIVERED',
+        'COMPLETED',
+        'CANCELLED',
+    }
+    next_status = str(payload.get('status') or '').strip().upper()
+    if next_status not in allowed_statuses:
+        return jsonify({'error': 'Choose a supported fulfillment status.'}), 400
+    admin = get_authenticated_admin()
+    note = str(payload.get('note') or '').strip()
+    if len(note) > 500:
+        return jsonify({'error': 'Status note must be 500 characters or fewer.'}), 400
+    order.order_status = next_status
+    if 'whatsapp_status' in payload:
+        order.whatsapp_status = str(payload['whatsapp_status'])
     db.session.add(OrderStatusUpdate(
         order_id=order.id,
         status=order.order_status,
-        note=str(payload.get('note') or ''),
+        note=note,
+        admin_id=admin.id,
     ))
     db.session.commit()
-    return jsonify({'order': order.to_dict()})
+    return jsonify({'order': order.to_dict(include_admin_details=True)})
+
+
+@admin_bp.post('/orders/<int:order_id>/payments/verify')
+def verify_order_payment(order_id):
+    admin = get_authenticated_admin()
+    order = Order.query.filter_by(id=order_id).with_for_update().first()
+    if order is None:
+        return jsonify({'error': 'Order not found.'}), 404
+    if str(order.order_status or '').upper() in {'CANCELLED', 'CANCELED'}:
+        return jsonify({'error': 'A cancelled order cannot receive a payment verification.'}), 400
+
+    payload = request.get_json(silent=True) or {}
+    payment_method = str(payload.get('payment_method') or '').strip()
+    if payment_method not in {'M-Pesa', 'Cash', 'Card'}:
+        return jsonify({'error': 'Choose M-Pesa, Cash, or Card.'}), 400
+    reference = str(payload.get('payment_reference') or '').strip().upper() or None
+    if payment_method == 'M-Pesa' and not reference:
+        return jsonify({'error': 'An M-Pesa transaction reference is required.'}), 400
+    if payload.get('confirm_receipt') is not True:
+        return jsonify({'error': 'Confirm that the payment was received before approving it.'}), 400
+    note = str(payload.get('note') or '').strip()
+    if len(note) > 500:
+        return jsonify({'error': 'Payment note must be 500 characters or fewer.'}), 400
+    try:
+        amount = Decimal(str(payload.get('amount')))
+        amount = amount.quantize(Decimal('0.01'))
+    except (InvalidOperation, TypeError, ValueError):
+        return jsonify({'error': 'Enter a valid payment amount.'}), 400
+    if amount <= 0:
+        return jsonify({'error': 'Payment amount must be greater than zero.'}), 400
+
+    previous_reference = None
+    if reference:
+        previous_reference = OrderPaymentVerification.query.filter_by(payment_reference=reference).first()
+    if previous_reference is not None:
+        return jsonify({'error': 'This payment reference has already been recorded.'}), 409
+
+    amount_paid = sum(float(payment.amount or 0) for payment in order.payment_verifications)
+    amount_due = max(0.0, round(float(order.total or 0) - amount_paid, 2))
+    if amount_due <= 0:
+        return jsonify({'error': 'This order is already fully paid.'}), 409
+    if amount > Decimal(str(amount_due)):
+        return jsonify({'error': f'Payment cannot exceed the remaining balance of KSh {amount_due:,.2f}.'}), 400
+
+    verification = OrderPaymentVerification(
+        order_id=order.id,
+        payment_method=payment_method,
+        payment_reference=reference,
+        amount=float(amount),
+        verification_source='manual_admin',
+        note=note,
+        verified_by=admin.id,
+    )
+    db.session.add(verification)
+    new_amount_paid = round(amount_paid + float(amount), 2)
+    order.payment_status = 'PAID' if new_amount_paid >= round(float(order.total or 0), 2) else 'PARTIALLY_PAID'
+    db.session.add(OrderStatusUpdate(
+        order_id=order.id,
+        status=order.order_status,
+        note=f'Payment verified: KSh {float(amount):,.2f} via {payment_method}.',
+        admin_id=admin.id,
+    ))
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({'error': 'This payment reference has already been recorded.'}), 409
+    return jsonify({
+        'payment': verification.to_dict(),
+        'order': order.to_dict(include_admin_details=True),
+    })
 
 
 @admin_bp.delete('/orders/<int:order_id>')
 def cancel_order(order_id):
     order = Order.query.get_or_404(order_id)
     order.order_status = 'CANCELLED'
-    order.payment_status = 'CANCELLED'
+    admin = get_authenticated_admin()
+    db.session.add(OrderStatusUpdate(
+        order_id=order.id,
+        status='CANCELLED',
+        note='Order cancelled by administrator.',
+        admin_id=admin.id,
+    ))
     db.session.commit()
-    return jsonify({'deleted': True, 'order': order.to_dict()})
+    return jsonify({'deleted': True, 'order': order.to_dict(include_admin_details=True)})
 
 
 @admin_bp.get('/inventory')
@@ -76,6 +463,8 @@ def adjust_inventory():
     product.updated_at = datetime.utcnow()
     movement = StockMovement(
         product_id=product.id,
+        product_sku=product.sku,
+        product_name=product.name,
         movement_type='adjustment' if quantity_change >= 0 else 'removal',
         quantity_before=before,
         quantity_changed=quantity_change,
@@ -101,6 +490,8 @@ def inventory_movements():
         movements.append({
             'id': movement.id,
             'product_id': movement.product_id,
+            'product_sku': movement.product_sku,
+            'product_name': movement.product_name,
             'movement_type': movement.movement_type,
             'quantity_before': movement.quantity_before,
             'quantity_changed': movement.quantity_changed,
@@ -119,39 +510,32 @@ def low_stock():
 
 @admin_bp.get('/sales')
 def admin_sales():
-    sales = [sale.to_dict() for sale in Sale.query.order_by(Sale.created_at.desc()).all()]
+    sales = [sale.to_dict() for sale in Sale.query.options(joinedload(Sale.items)).order_by(Sale.created_at.desc()).all()]
     return jsonify({'sales': sales})
 
 
 @admin_bp.get('/reports/sales')
 def sales_report():
-    completed_sales = Sale.query.filter_by(sale_status='COMPLETED').all()
-    completed_orders = Order.query.filter(Order.order_status.notin_(['CANCELLED', 'PENDING_CONFIRMATION', 'PENDING'])).all()
-    now = datetime.utcnow()
-    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    week_start = day_start - timedelta(days=(day_start.weekday() + 1) % 7)
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-    total_online = sum(float(order.total) for order in completed_orders)
-    total_pos = sum(float(sale.total) for sale in completed_sales)
-    best_selling = {}
-    for item in OrderItem.query.all():
-        best_selling[item.product_name] = best_selling.get(item.product_name, 0) + item.quantity
-    for item in SaleItem.query.all():
-        best_selling[item.product_name] = best_selling.get(item.product_name, 0) + item.quantity
-
-    report = {
-        'total_sales': total_online + total_pos,
-        'total_online_orders': len(completed_orders),
-        'total_pos_sales': len(completed_sales),
-        'daily_sales': sum(float(sale.total) for sale in completed_sales if sale.created_at and sale.created_at >= day_start) + sum(float(order.total) for order in completed_orders if order.created_at and order.created_at >= day_start),
-        'weekly_sales': sum(float(sale.total) for sale in completed_sales if sale.created_at and sale.created_at >= week_start) + sum(float(order.total) for order in completed_orders if order.created_at and order.created_at >= week_start),
-        'monthly_sales': sum(float(sale.total) for sale in completed_sales if sale.created_at and sale.created_at >= month_start) + sum(float(order.total) for order in completed_orders if order.created_at and order.created_at >= month_start),
-        'best_selling_products': sorted(best_selling.items(), key=lambda pair: pair[1], reverse=True)[:5],
-        'current_stock_levels': {product.name: product.stock_quantity for product in Product.query.order_by(Product.name).all()},
+    overview = build_overview_report()
+    response = jsonify({'report': {
+        'total_sales': overview['total_sales'],
+        'total_online_orders': overview['verified_online_orders'],
+        'total_pos_sales': overview['total_pos_sales'],
+        'daily_sales': overview['daily_revenue'],
+        'weekly_sales': overview['weekly_revenue'],
+        'monthly_sales': overview['monthly_revenue'],
+        'best_selling_products': [
+            [item['product_name'], item['quantity_sold']]
+            for item in overview['top_selling_products']
+        ],
+        'current_stock_levels': {
+            product.name: product.stock_quantity
+            for product in Product.query.order_by(Product.name).all()
+        },
         'total_products': Product.query.count(),
-    }
-    return jsonify({'report': report})
+    }})
+    response.headers['Cache-Control'] = 'no-store, max-age=0'
+    return response
 
 
 @admin_bp.get('/reports/inventory')

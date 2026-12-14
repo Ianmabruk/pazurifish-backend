@@ -2,26 +2,48 @@ import os
 import json
 from datetime import datetime, timedelta
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
-from app.config import Config
+from app.config import Config, _is_production_runtime, sumspay_startup_diagnostics
 from app.extensions import db
 from app.models import (
-    AdminUser, AdminToken, Category, Deal, HeroContent, Offer,
+    AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
-    StockMovement, WhatsAppMessage
+    StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation,
+    SumsPayPayment, SumsPayWebhookEvent,
+)
+from app.category_names import (
+    FISH_BUTCHERIES,
+    FISH_AND_CRAFT_KITCHEN,
+    migrate_category_display_names,
+    reconcile_approved_categories,
+)
+from app.delivery_config import (
+    ZONE_3_BASE_FEE_KES,
+    ZONE_3_CODE,
+    ZONE_3_DISPATCH_HUB,
+    ZONE_3_NAME,
+    ZONE_3_TIERS,
 )
 
-from app.routes.admin import admin_bp
+from app.routes.admin import admin_bp, initialize_overview_baseline
 from app.routes.auth import auth_bp
 from app.routes.content import content_bp
 from app.routes.deals import deals_bp
+from app.routes.delivery import delivery_bp
 from app.routes.offers import offers_bp
 from app.routes.orders import orders_bp
+from app.routes.payments import payments_bp  # SumsPay STK Push integration
+from app.routes.sumspay_webhook import sumspay_webhook_bp  # SumsPay webhook handler
+from app.routes.notifications import notifications_bp
 from app.routes.products import products_bp
 from app.routes.settings import settings_bp
 from app.routes.whatsapp import whatsapp_bp
@@ -29,29 +51,118 @@ from app.routes.categories import categories_bp
 from app.routes.blog import blog_bp
 from app.routes.customer_auth import customer_auth_bp
 from app.routes.loyalty import loyalty_bp
+from app.routes.legal import legal_bp
 from app.routes.wallet import wallet_bp
-
 
 def ensure_schema_compatibility():
     inspector = inspect(db.engine)
     tables = set(inspector.get_table_names())
 
+    if 'stock_movements' in tables:
+        stock_columns = {
+            column['name']: column
+            for column in inspector.get_columns('stock_movements')
+        }
+        dialect = db.engine.dialect.name
+        with db.engine.begin() as conn:
+            if 'product_sku' not in stock_columns:
+                add_column = (
+                    'ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS product_sku VARCHAR(100)'
+                    if dialect == 'postgresql'
+                    else 'ALTER TABLE stock_movements ADD COLUMN product_sku VARCHAR(100)'
+                )
+                conn.execute(text(add_column))
+            if 'product_name' not in stock_columns:
+                add_column = (
+                    'ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS product_name VARCHAR(200)'
+                    if dialect == 'postgresql'
+                    else 'ALTER TABLE stock_movements ADD COLUMN product_name VARCHAR(200)'
+                )
+                conn.execute(text(add_column))
+
+        if not stock_columns['product_id']['nullable']:
+            if dialect == 'postgresql':
+                with db.engine.begin() as conn:
+                    conn.execute(text(
+                        'ALTER TABLE stock_movements ALTER COLUMN product_id DROP NOT NULL'
+                    ))
+            elif dialect == 'sqlite':
+                with db.engine.begin() as conn:
+                    conn.exec_driver_sql('''
+                        CREATE TABLE stock_movements_nullable (
+                            id INTEGER NOT NULL PRIMARY KEY,
+                            product_id INTEGER,
+                            product_sku VARCHAR(100),
+                            product_name VARCHAR(200),
+                            movement_type VARCHAR(80) NOT NULL,
+                            quantity_before INTEGER,
+                            quantity_changed INTEGER,
+                            quantity_after INTEGER,
+                            reason VARCHAR(200),
+                            reference_type VARCHAR(80),
+                            reference_id VARCHAR(120),
+                            user_id VARCHAR(120),
+                            created_at DATETIME,
+                            FOREIGN KEY(product_id) REFERENCES products (id)
+                        )
+                    ''')
+                    conn.exec_driver_sql('''
+                        INSERT INTO stock_movements_nullable (
+                            id, product_id, product_sku, product_name, movement_type,
+                            quantity_before, quantity_changed, quantity_after, reason,
+                            reference_type, reference_id, user_id, created_at
+                        )
+                        SELECT id, product_id, product_sku, product_name, movement_type,
+                               quantity_before, quantity_changed, quantity_after, reason,
+                               reference_type, reference_id, user_id, created_at
+                        FROM stock_movements
+                    ''')
+                    conn.exec_driver_sql('DROP TABLE stock_movements')
+                    conn.exec_driver_sql(
+                        'ALTER TABLE stock_movements_nullable RENAME TO stock_movements'
+                    )
+                    conn.exec_driver_sql(
+                        'CREATE INDEX ix_stock_movements_product_id ON stock_movements (product_id)'
+                    )
+            else:
+                raise RuntimeError(
+                    f'Cannot migrate stock_movements.product_id on {dialect}.'
+                )
+
     if 'products' in tables:
         product_columns = {column['name'] for column in inspector.get_columns('products')}
         if 'specifications' not in product_columns:
             with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE products ADD COLUMN specifications TEXT DEFAULT ""'))
+                conn.execute(text("ALTER TABLE products ADD COLUMN specifications TEXT DEFAULT ''"))
+        if 'idempotency_key' not in product_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE products ADD COLUMN idempotency_key VARCHAR(100)'))
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                'CREATE UNIQUE INDEX IF NOT EXISTS ix_products_idempotency_key '
+                'ON products(idempotency_key)'
+            ))
         if 'is_available' not in product_columns:
             with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE products ADD COLUMN is_available BOOLEAN DEFAULT 1'))
+                conn.execute(text('ALTER TABLE products ADD COLUMN is_available BOOLEAN DEFAULT TRUE'))
         for column_name, ddl in {
-            'featured': 'ALTER TABLE products ADD COLUMN featured BOOLEAN DEFAULT 0',
+            'featured': 'ALTER TABLE products ADD COLUMN featured BOOLEAN DEFAULT FALSE',
             'status': "ALTER TABLE products ADD COLUMN status VARCHAR(20) DEFAULT 'Active'",
             'discount_price': 'ALTER TABLE products ADD COLUMN discount_price FLOAT',
-            'serving_sizes': 'ALTER TABLE products ADD COLUMN serving_sizes TEXT DEFAULT ""',
+            'serving_sizes': "ALTER TABLE products ADD COLUMN serving_sizes TEXT DEFAULT ''",
             'category_id': 'ALTER TABLE products ADD COLUMN category_id INTEGER',
         }.items():
             if column_name not in product_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
+    if 'order_items' in tables:
+        order_item_columns = {column['name'] for column in inspector.get_columns('order_items')}
+        for column_name, ddl in {
+            'variation_id': 'ALTER TABLE order_items ADD COLUMN variation_id INTEGER',
+            'variation_name': 'ALTER TABLE order_items ADD COLUMN variation_name VARCHAR(100)',
+        }.items():
+            if column_name not in order_item_columns:
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
 
@@ -78,7 +189,7 @@ def ensure_schema_compatibility():
         for column_name, ddl in {
             'pin_hash': 'ALTER TABLE customers ADD COLUMN pin_hash VARCHAR(255)',
             'auth_token': 'ALTER TABLE customers ADD COLUMN auth_token VARCHAR(255)',
-            'is_active': 'ALTER TABLE customers ADD COLUMN is_active BOOLEAN DEFAULT 1',
+            'is_active': 'ALTER TABLE customers ADD COLUMN is_active BOOLEAN DEFAULT TRUE',
             'updated_at': 'ALTER TABLE customers ADD COLUMN updated_at TIMESTAMP',
         }.items():
             if column_name not in customer_columns:
@@ -111,7 +222,7 @@ def ensure_schema_compatibility():
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE hero_content ADD COLUMN sort_order INTEGER DEFAULT 0'))
         for column_name, ddl in {
-            'description': 'ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ""',
+            'description': "ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ''",
             'cta_label': "ALTER TABLE hero_content ADD COLUMN cta_label VARCHAR(80) DEFAULT ''",
             'cta_url': "ALTER TABLE hero_content ADD COLUMN cta_url VARCHAR(500) DEFAULT ''",
         }.items():
@@ -123,7 +234,7 @@ def ensure_schema_compatibility():
         sale_columns = {column['name'] for column in inspector.get_columns('sales')}
         if 'source' not in sale_columns:
             with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE sales ADD COLUMN source VARCHAR(40) DEFAULT "POS"'))
+                conn.execute(text("ALTER TABLE sales ADD COLUMN source VARCHAR(40) DEFAULT 'POS'"))
 
     if 'orders' in tables:
         order_columns = {column['name'] for column in inspector.get_columns('orders')}
@@ -133,9 +244,62 @@ def ensure_schema_compatibility():
         if 'idempotency_key' not in order_columns:
             with db.engine.begin() as conn:
                 conn.execute(text('ALTER TABLE orders ADD COLUMN idempotency_key VARCHAR(100)'))
+        for column_name, ddl in {
+            'customer_email': 'ALTER TABLE orders ADD COLUMN customer_email VARCHAR(200)',
+            'delivery_zone': 'ALTER TABLE orders ADD COLUMN delivery_zone VARCHAR(200)',
+            'destination_name': 'ALTER TABLE orders ADD COLUMN destination_name VARCHAR(200)',
+            'destination_type': 'ALTER TABLE orders ADD COLUMN destination_type VARCHAR(60)',
+            'destination_address': 'ALTER TABLE orders ADD COLUMN destination_address VARCHAR(500)',
+            'additional_location_details': "ALTER TABLE orders ADD COLUMN additional_location_details TEXT DEFAULT ''",
+            'building_location_details': "ALTER TABLE orders ADD COLUMN building_location_details TEXT DEFAULT ''",
+            'dispatch_hub': 'ALTER TABLE orders ADD COLUMN dispatch_hub VARCHAR(500)',
+            'customer_latitude': 'ALTER TABLE orders ADD COLUMN customer_latitude FLOAT',
+            'customer_longitude': 'ALTER TABLE orders ADD COLUMN customer_longitude FLOAT',
+            'shop_latitude': 'ALTER TABLE orders ADD COLUMN shop_latitude FLOAT',
+            'shop_longitude': 'ALTER TABLE orders ADD COLUMN shop_longitude FLOAT',
+            'distance_km': 'ALTER TABLE orders ADD COLUMN distance_km FLOAT',
+            'distance_miles': 'ALTER TABLE orders ADD COLUMN distance_miles FLOAT',
+            'delivery_zone_number': 'ALTER TABLE orders ADD COLUMN delivery_zone_number INTEGER',
+        }.items():
+            if column_name not in order_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
         for order in Order.query.filter(Order.tracking_number.is_(None)).all():
             order.tracking_number = f"PAZ-{order.created_at.strftime('%Y%m%d') if order.created_at else datetime.utcnow().strftime('%Y%m%d')}-{order.id:06d}"
         db.session.commit()
+
+    for table_name, column_name, ddl in (
+        ('order_status_updates', 'admin_id', 'ALTER TABLE order_status_updates ADD COLUMN admin_id INTEGER REFERENCES admin_users(id)'),
+        ('offers', 'display_location', "ALTER TABLE offers ADD COLUMN display_location VARCHAR(40) NOT NULL DEFAULT 'offers'"),
+        ('deals', 'display_location', "ALTER TABLE deals ADD COLUMN display_location VARCHAR(40) NOT NULL DEFAULT 'deals'"),
+    ):
+        if table_name in tables:
+            columns = {column['name'] for column in inspector.get_columns(table_name)}
+            if column_name not in columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
+    if 'delivery_zones' in tables:
+        zone_columns = {column['name'] for column in inspector.get_columns('delivery_zones')}
+        if 'code' not in zone_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE delivery_zones ADD COLUMN code VARCHAR(40)'))
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                'CREATE UNIQUE INDEX IF NOT EXISTS ix_delivery_zones_code ON delivery_zones (code)'
+            ))
+        if 'minimum_order_amount' not in zone_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE delivery_zones ADD COLUMN minimum_order_amount FLOAT DEFAULT 0'))
+
+    if 'delivery_destinations' in tables:
+        dest_columns = {column['name'] for column in inspector.get_columns('delivery_destinations')}
+        if 'fee_kes' not in dest_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE delivery_destinations ADD COLUMN fee_kes FLOAT'))
+        if 'corridor' not in dest_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE delivery_destinations ADD COLUMN corridor VARCHAR(80) DEFAULT ''"))
 
     # Create indexes for performance (SQLite compatible)
     if 'products' in tables:
@@ -167,11 +331,219 @@ def ensure_schema_compatibility():
     # loyalty_settings, loyalty_consent, deals, mpesa_transactions, mpesa_config, admin_tokens)
     # are created by db.create_all() using SQLAlchemy models, which handles dialect differences.
     # Only ALTER TABLE statements for existing tables are handled here.
+    # Only ALTER TABLE statements for existing tables are handled here.
+
+
+def seed_delivery_locations(db):
+    """Seed the initial Langata (Zone 1) and Kilimani/Ngong/CBD (Zone 2) delivery locations idempotently.
+
+    Safe to run on every deployment: existing zones and destinations are reconciled
+    (fees/dispatch hub/addresses updated) rather than duplicated.
+    """
+    # --- Zone 1: Langata (KSh 100) ---
+    zone1 = DeliveryZone.query.filter_by(name='Langata – Maboko Road and surrounding areas').first()
+    if zone1 is None:
+        zone1 = DeliveryZone(
+            name='Langata – Maboko Road and surrounding areas',
+            fee_kes=100.0,
+            dispatch_hub='Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)',
+            is_active=True,
+        )
+        db.session.add(zone1)
+        db.session.flush()
+    else:
+        zone1.fee_kes = 100.0
+        zone1.dispatch_hub = 'Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)'
+        zone1.is_active = True
+
+    zone1_destinations = [
+        ('Langata Apartments', 'apartment', 'Langata', 'MQFM+564, Maboko Rd, Nairobi'),
+        ('Makao Apartments - Langata', 'apartment', 'Langata', 'MQGM+G67, Maboko Rd, Nairobi'),
+        ('LANGATA HEIGHTS BUSINESS AND RESIDENCE', 'mixed_residence', 'Langata', 'Maboko Rd, Nairobi'),
+        ('Langata Gardens Apartments', 'apartment', 'Langata', 'MQGG+X6P, Nairobi'),
+        ('Langata Paradise Apartments', 'apartment', 'Langata', 'Langata Rd, Nairobi'),
+        ('Freedom Heights Residences', 'apartment', 'Langata', 'Langata Rd, Nairobi'),
+        ('Jamhuri Heights Langata', 'apartment', 'Langata', 'MQHX+8MP, Off Langata Rd, Nairobi'),
+        ('NGEI 2 ESTATE LANGATA', 'estate', 'Langata', 'Ngei-2 Estate, Nairobi'),
+        ('Ngei 2 Estate', 'estate', 'Langata', '165 Malibet Rd, Nairobi'),
+        ('Royal Park Estate', 'estate', 'Langata', 'Police Dog Unit Rd, Nairobi'),
+        ('Freedom Heights Mall', 'commercial_landmark', 'Langata', 'Langata Rd, Nairobi'),
+        ('Pazuri Fish – Soleri Apartments, Maboko Road', 'landmark', 'Langata', 'Soleri Apartments, Maboko Road, Nairobi'),
+        ('Uhuru Gardens – Langata Road', 'landmark', 'Langata', 'Uhuru Gardens, Langata Road, Nairobi'),
+        ('Carnivore Grounds – Langata Road', 'landmark', 'Langata', 'Carnivore Grounds, Langata Road, Nairobi'),
+        ('Nairobi National Park – Langata entrance area', 'landmark', 'Langata', 'Nairobi National Park, Langata entrance area, Nairobi'),
+        ('Galleria Mall – Langata Road', 'landmark', 'Langata', 'Galleria Mall, Langata Road, Nairobi'),
+        ('The Waterfront Mall – Karen', 'landmark', 'Karen', 'The Waterfront Mall, Karen, Nairobi'),
+        ('Bomas of Kenya – Langata Road', 'landmark', 'Langata', 'Bomas of Kenya, Langata Road, Nairobi'),
+    ]
+    _upsert_destinations(db, zone1.id, zone1_destinations)
+
+    # --- Zone 2: Kilimani, Ngong Road, CBD & Ngara (KSh 200) ---
+    zone2 = DeliveryZone.query.filter_by(name='Kilimani, Ngong Road & Town Corridor').first()
+    if zone2 is None:
+        zone2 = DeliveryZone(
+            name='Kilimani, Ngong Road & Town Corridor',
+            fee_kes=200.0,
+            dispatch_hub='Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)',
+            is_active=True,
+        )
+        db.session.add(zone2)
+        db.session.flush()
+    else:
+        zone2.fee_kes = 200.0
+        zone2.dispatch_hub = 'Pazuri Fish (Soleri Apartments, Maboko Rd, Nairobi)'
+        zone2.is_active = True
+
+    zone2_destinations = [
+        # KILIMANI
+        ('Capital Rise Apartments - Kilimani', 'apartment', 'Kilimani', 'Menelik Rd, Nairobi'),
+        ('Capital Garden Apartments Kilimani', 'apartment', 'Kilimani', 'George Padmore Road, Nairobi'),
+        ('Heartland Apartments Kilimani', 'apartment', 'Kilimani', 'Nairobi'),
+        ('Skyhorse Apartments', 'apartment', 'Kilimani', 'Wood Ave & Kindaruma Rd, Nairobi'),
+        ('Kilimani Furnished Apartments', 'apartment', 'Kilimani', 'Argwings Kodhek Rd, Nairobi'),
+        ('Estate 24', 'estate', 'Kilimani', 'Kirichwa Rd, Nairobi'),
+        ('Smart Homes Airbnbs Kilimani, Nairobi', 'apartment', 'Kilimani', 'Wood Ave, Nairobi'),
+        ('Stunning Homes Apartment', 'apartment', 'Kilimani', '5 Turbo Rd, Nairobi'),
+        # NGONG ROAD
+        ('Ngong Road Apartments', 'apartment', 'Ngong Road', 'PQ2X+7Q8, Ngong Rd, Nairobi'),
+        ('Serengeti Homes', 'apartment', 'Ngong Road', 'Ngong Rd, Nairobi'),
+        ('Jamhuri Estate Phase 1/2', 'estate', 'Ngong Road', 'Ngong Road, Nairobi'),
+        ('Enkang - Ngong Road', 'apartment', 'Ngong Road', 'Ngong Rd, Nairobi'),
+        ('Casamia Apartments (ngong road)', 'apartment', 'Ngong Road', 'PQ2V+5R9, Ngong Rd, Nairobi'),
+        ('Amani estate Ngong road', 'estate', 'Ngong Road', 'MQX2+5RX, Ngong Rd, Nairobi'),
+        # NAIROBI CBD AND TOWN APPROACH
+        ('Nairobi Homes and Apartments', 'apartment', 'CBD', 'Kaunda St, Nairobi'),
+        ('Seefar Apartments - Highrise', 'apartment', 'CBD Approach', 'MRM4+4FH, Nairobi'),
+        ('West Suites Sherry Homes', 'apartment', 'CBD Approach', 'Kisauni Rd, Nairobi'),
+        ('Residential apartment Ngara', 'apartment', 'Ngara', 'Ngara, Nairobi'),
+    ]
+    _upsert_destinations(db, zone2.id, zone2_destinations)
+
+    zone3 = DeliveryZone.query.filter_by(code=ZONE_3_CODE).first()
+    if zone3 is None:
+        zone3 = DeliveryZone.query.filter_by(name=ZONE_3_NAME).first()
+    if zone3 is None:
+        zone3 = DeliveryZone(
+            code=ZONE_3_CODE,
+            name=ZONE_3_NAME,
+            fee_kes=ZONE_3_BASE_FEE_KES,
+            dispatch_hub=ZONE_3_DISPATCH_HUB,
+            is_active=True,
+        )
+        db.session.add(zone3)
+        db.session.flush()
+    else:
+        zone3.code = ZONE_3_CODE
+        zone3.name = ZONE_3_NAME
+        zone3.fee_kes = ZONE_3_BASE_FEE_KES
+        zone3.dispatch_hub = ZONE_3_DISPATCH_HUB
+        zone3.is_active = True
+
+    zone3_destinations = [
+        (location, 'landmark', tier['name'], 'Thika Road Corridor', tier['fee_kes'])
+        for tier in ZONE_3_TIERS
+        for location in tier['locations']
+    ]
+    _upsert_destinations(db, zone3.id, zone3_destinations)
+
+    db.session.commit()
+
+
+def _upsert_destinations(db, zone_id, destinations):
+    """Insert destinations missing from a zone; update existing ones in place.
+
+    Reconciles by destination name within the zone so repeated deployments never
+    create duplicate records.
+    """
+    existing = {
+        dest.name: dest
+        for dest in DeliveryDestination.query.filter_by(zone_id=zone_id).all()
+    }
+    for destination_data in destinations:
+        name, dtype, corridor, address = destination_data[:4]
+        fee_kes = destination_data[4] if len(destination_data) > 4 else None
+        dest = existing.get(name)
+        if dest is None:
+            db.session.add(DeliveryDestination(
+                zone_id=zone_id,
+                fee_kes=fee_kes,
+                name=name,
+                type=dtype,
+                corridor=corridor,
+                address=address,
+                is_active=True,
+            ))
+        else:
+            dest.fee_kes = fee_kes
+            dest.type = dtype
+            dest.corridor = corridor
+            dest.address = address
+            dest.is_active = True
+
+
+def migrate_fish_kraft_category_name():
+    legacy_category = Category.query.filter(
+        db.func.lower(Category.name) == 'fish and craft kitchen'
+    ).first()
+    canonical_category = Category.query.filter(
+        db.func.lower(Category.name) == FISH_AND_CRAFT_KITCHEN.lower()
+    ).first()
+
+    category = legacy_category or canonical_category
+    if legacy_category and canonical_category and legacy_category.id != canonical_category.id:
+        Product.query.filter_by(category_id=legacy_category.id).update(
+            {Product.category_id: canonical_category.id},
+            synchronize_session=False,
+        )
+        legacy_category.is_active = False
+        legacy_category.show_on_homepage = False
+        category = canonical_category
+
+    if category:
+        category.name = FISH_AND_CRAFT_KITCHEN
+        Product.query.filter(
+            Product.category_id.is_(None),
+            db.func.lower(Product.category).in_({
+                'fish and kraft kitchen',
+                'fish and craft kitchen',
+                FISH_AND_CRAFT_KITCHEN.lower(),
+            }),
+        ).update(
+            {Product.category_id: category.id},
+            synchronize_session=False,
+        )
+        Product.query.filter(
+            (Product.category_id == category.id)
+            | db.func.lower(Product.category).in_({
+                'fish and kraft kitchen',
+                'fish and craft kitchen',
+                FISH_AND_CRAFT_KITCHEN.lower(),
+            })
+        ).update(
+            {Product.category: FISH_AND_CRAFT_KITCHEN},
+            synchronize_session=False,
+        )
+    else:
+        Product.query.filter(
+            db.func.lower(Product.category).in_({
+                'fish and kraft kitchen',
+                FISH_AND_CRAFT_KITCHEN.lower(),
+            })
+        ).update(
+            {Product.category: FISH_AND_CRAFT_KITCHEN},
+            synchronize_session=False,
+        )
+
+    db.session.commit()
 
 
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
+    app.logger.info(
+        'SumsPay startup configuration diagnostics: %s',
+        sumspay_startup_diagnostics(),
+    )
 
     db.init_app(app)
 
@@ -181,44 +553,137 @@ def create_app():
         'https://pazurifish2026.netlify.app',
     ]
     default_dev_origins = (
-        'http://localhost:5173,http://localhost:4173,http://localhost:4174,'
-        'http://127.0.0.1:5173,http://127.0.0.1:4173,'
+        'http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:4173,http://localhost:4174,'
+        'http://127.0.0.1:5173,http://127.0.0.1:5174,http://127.0.0.1:5175,http://127.0.0.1:4173,'
         'http://192.168.100.34:4173'
     )
-    dev_origins = [
+    is_production_runtime = _is_production_runtime()
+    configured_origins = os.getenv('CORS_ORIGINS')
+    if configured_origins is None and is_production_runtime:
+        configured_origins = ''
+    elif configured_origins is None:
+        configured_origins = default_dev_origins
+    configured_origins = [
         origin.strip()
-        for origin in os.getenv('CORS_ORIGINS', default_dev_origins).split(',')
+        for origin in configured_origins.split(',')
         if origin.strip()
     ]
     frontend_origin = os.getenv('FRONTEND_URL', '').strip().rstrip('/')
-    cors_origins = production_origins + dev_origins
+    cors_origins = production_origins + configured_origins
     if frontend_origin and frontend_origin not in cors_origins:
         cors_origins.append(frontend_origin)
-    # For development, allow all origins
-    cors_resources = {r'/api/*': {'origins': cors_origins}}
-    if app.debug or os.getenv('FLASK_ENV') == 'development':
-        cors_resources = {r'/api/*': {'origins': '*'}}
+    if '*' in cors_origins:
+        raise ValueError('CORS_ORIGINS must contain explicit origins, not a wildcard.')
     CORS(
         app,
-        resources=cors_resources,
+        resources={r'/api/.*': {'origins': cors_origins}},
         methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         allow_headers=['Content-Type', 'Authorization'],
         supports_credentials=False,
         max_age=86400,
     )
 
+    # Rate limiting
+    limiter = Limiter(
+        get_remote_address,
+        app=app,
+        default_limits=["200 per day", "50 per hour"],
+        storage_uri="memory://",
+    )
+
+    # Apply stricter limits to auth endpoints
+    limiter.limit("5 per minute")(auth_bp)
+    limiter.limit("10 per minute")(products_bp)
+    limiter.limit("10 per minute")(categories_bp)
+
+    # Security headers
+    @app.after_request
+    def add_security_headers(response):
+        # Prevent clickjacking
+        response.headers['X-Frame-Options'] = 'DENY'
+        # Prevent MIME type sniffing
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        # Enable XSS protection
+        response.headers['X-XSS-Protection'] = '1; mode=block'
+        # Referrer policy
+        response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+        # Content Security Policy (adjust as needed for your frontend)
+        csp = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https:; "
+            "font-src 'self' data:; "
+            "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'"
+        )
+        response.headers['Content-Security-Policy'] = csp
+        # HSTS (only in production with HTTPS)
+        if not app.debug and os.getenv('FLASK_ENV') == 'production':
+            response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+        return response
+
+    @app.before_request
+    def log_api_request():
+        if request.path.startswith('/api/'):
+            if request.method == 'OPTIONS':
+                app.logger.info(
+                    'api_preflight method=%s path=%s origin=%s requested_method=%s requested_headers=%s',
+                    request.method,
+                    request.path,
+                    request.headers.get('Origin', ''),
+                    request.headers.get('Access-Control-Request-Method', ''),
+                    request.headers.get('Access-Control-Request-Headers', ''),
+                )
+            else:
+                app.logger.info(
+                    'api_request method=%s path=%s',
+                    request.method,
+                    request.path,
+                )
+
     with app.app_context():
         db.create_all()
         ensure_schema_compatibility()
+        initialize_overview_baseline()
+        loyalty_settings = db.session.query(LoyaltySettings).first()
+        if loyalty_settings:
+            if float(loyalty_settings.points_per_kes or 0) == 1.0:
+                loyalty_settings.points_per_kes = 0.01
+            if float(loyalty_settings.point_value_kes or 0) == 100.0:
+                loyalty_settings.point_value_kes = 10.0
+            db.session.commit()
         from app.routes.auth import cleanup_expired_tokens
         cleanup_expired_tokens()
 
-        for kitchen_product in Product.query.filter(db.func.lower(Product.category) == 'kitchen').all():
-            if not kitchen_product.serving_sizes:
-                kitchen_product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
-        db.session.commit()
+        catalog_seeding_enabled = os.getenv(
+            'PAZURI_AUTO_SEED_CATALOG', 'false'
+        ).strip().lower() in {'1', 'true', 'yes', 'on'}
+        seed_marker_key = 'pazuri_initial_catalog_content_seeded_v1'
+        seed_marker = AdminSetting.query.filter_by(key=seed_marker_key).first()
+        has_existing_catalog_content = any((
+            Product.query.first(),
+            Category.query.first(),
+            HeroContent.query.first(),
+            Offer.query.first(),
+            Deal.query.first(),
+            BlogArticle.query.first(),
+            Order.query.first(),
+            Sale.query.first(),
+            AdminSetting.query.filter(AdminSetting.key != seed_marker_key).first(),
+        ))
+        seed_initial_catalog_content = seed_marker is None and not has_existing_catalog_content
+        if seed_marker is None:
+            db.session.add(AdminSetting(key=seed_marker_key, value='true'))
 
-        if Product.query.count() == 0:
+        if seed_initial_catalog_content:
+            for kitchen_product in Product.query.filter(db.func.lower(Product.category) == 'kitchen').all():
+                if not kitchen_product.serving_sizes:
+                    kitchen_product.serving_sizes = json.dumps(['1 Person', '2–3 People', '4–5 People', '6–7 People'])
+
+        if seed_initial_catalog_content and catalog_seeding_enabled and Product.query.count() == 0:
             default_products = [
                 Product(
                     sku='PF-001',
@@ -281,7 +746,7 @@ def create_app():
                     name='Grilled Tilapia',
                     description='A freshly prepared kitchen favourite.',
                     specifications='Perfectly grilled and served ready for immediate dining.',
-                    category='Kitchen',
+                    category=FISH_AND_CRAFT_KITCHEN,
                     selling_price=1200,
                     cost_price=870,
                     unit='per serving',
@@ -296,7 +761,7 @@ def create_app():
                     name='Fish and Chips',
                     description='A satisfying classic meal.',
                     specifications='Crisp golden chips paired with fresh fish for a favourite comfort meal.',
-                    category='Kitchen',
+                    category=FISH_AND_CRAFT_KITCHEN,
                     selling_price=950,
                     cost_price=680,
                     unit='per serving',
@@ -360,6 +825,8 @@ def create_app():
             ('PF-DRINK-05', 'Lemon Mint Cooler', 'Drinks', 'A cool lemon and mint drink for a refreshing pairing.', 280, 'per glass', '/images/categories/drinks/lemon-mint.jpg'),
             ('PF-DRINK-06', 'Passion Fruit Juice', 'Drinks', 'A chilled passion fruit juice with a tangy finish.', 300, 'per bottle', '/images/categories/drinks/passion-fruit.jpg'),
         ]
+        if not catalog_seeding_enabled or not seed_initial_catalog_content:
+            category_products = []
         seeded_products_by_sku = {sku: details for sku, *details in category_products}
         legacy_skus = [sku.replace('PF-', 'DEMO-', 1) for sku, *_ in category_products]
         legacy_products = Product.query.filter(Product.sku.in_(legacy_skus)).all()
@@ -405,29 +872,7 @@ def create_app():
                 category_stock += 1
 
 
-        demo_hero_slides = [
-            ('Demo hero: Fresh seafood', '/images/hero-seafood.png'),
-            ('Demo hero: Fresh fish', '/images/products/fresh-fish.jpg'),
-            ('Demo hero: Nile perch', '/images/products/nile-perch.jpg'),
-            ('Demo hero: Fish cuts', '/images/products/fish-cuts.jpg'),
-            ('Demo hero: Family combo', '/images/products/family-combo.jpg'),
-            ('Demo hero: Fish and chips', '/images/products/fish-and-chips.jpg'),
-        ]
-        existing_hero_slides = HeroContent.query.all()
-        existing_hero_titles = {slide.title for slide in existing_hero_slides}
-        next_hero_order = max((slide.sort_order or 0 for slide in existing_hero_slides), default=-1) + 1
-        for image_index, (title, image_url) in enumerate(demo_hero_slides):
-            if title in existing_hero_titles:
-                continue
-            db.session.add(HeroContent(
-                title=title,
-                subtitle='FRESH FROM LAKE VICTORIA',
-                image_url=image_url,
-                sort_order=next_hero_order + image_index,
-                is_published=True,
-            ))
-
-        if Offer.query.count() == 0:
+        if seed_initial_catalog_content and Offer.query.count() == 0:
             first_product = Product.query.first()
             db.session.add_all([
                 Offer(
@@ -475,47 +920,56 @@ def create_app():
         ]
         deal_now = datetime.utcnow()
         deal_expiry = deal_now + timedelta(days=30)
-        for deal_index, (title, description, category_name, original_price, promo_price, image_url) in enumerate(active_deals):
-            if Offer.query.filter_by(title=title).first():
-                continue
-            product = Product.query.filter(db.func.lower(Product.category) == category_name.lower()).first()
-            db.session.add(Offer(
-                product_id=product.id if product else None,
-                title=title,
-                description=description,
-                image_url=image_url,
-                badge=f'DEAL {deal_index + 1}',
-                discount_type='percentage',
-                discount_value=round((1 - promo_price / original_price) * 100),
-                original_price=original_price,
-                promo_price=promo_price,
-                start_date=deal_now,
-                expiry_date=deal_expiry,
-                cta_label='View Deal',
-                cta_url='#deals',
-                is_published=True,
-            ))
+        if seed_initial_catalog_content:
+            for deal_index, (title, description, category_name, original_price, promo_price, image_url) in enumerate(active_deals):
+                if Offer.query.filter_by(title=title).first():
+                    continue
+                product = Product.query.filter(db.func.lower(Product.category) == category_name.lower()).first()
+                db.session.add(Offer(
+                    product_id=product.id if product else None,
+                    title=title,
+                    description=description,
+                    image_url=image_url,
+                    badge=f'DEAL {deal_index + 1}',
+                    discount_type='percentage',
+                    discount_value=round((1 - promo_price / original_price) * 100),
+                    original_price=original_price,
+                    promo_price=promo_price,
+                    start_date=deal_now,
+                    expiry_date=deal_expiry,
+                    cta_label='View Deal',
+                    cta_url='#deals',
+                    is_published=True,
+                ))
 
-        if Category.query.count() == 0:
+        if seed_initial_catalog_content and Category.query.count() == 0:
             default_categories = [
-                Category(name='Fish Butchery', image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
-                Category(name='Fish and Kitchen', image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
-                Category(name='Kitchen', image_url='https://images.unsplash.com/photo-1515516969-d4008cc6241a?auto=format&fit=crop&w=900&q=80', display_order=2, is_active=True, show_on_homepage=True),
-                Category(name='Combos', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=3, is_active=True, show_on_homepage=True),
-                Category(name='Others', image_url='/images/products/fresh-fish.jpg', display_order=4, is_active=True, show_on_homepage=True),
+                Category(name=FISH_BUTCHERIES, image_url='https://images.unsplash.com/photo-1544943910-4c1dc44aab77?auto=format&fit=crop&w=900&q=80', display_order=0, is_active=True, show_on_homepage=True),
+                Category(name=FISH_AND_CRAFT_KITCHEN, image_url='https://images.unsplash.com/photo-1559847844-5315695dadae?auto=format&fit=crop&w=900&q=80', display_order=1, is_active=True, show_on_homepage=True),
+                Category(name='Combos & Snacks', image_url='https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=80', display_order=2, is_active=True, show_on_homepage=True),
+                Category(name='Others', image_url='/images/products/fresh-fish.jpg', display_order=3, is_active=True, show_on_homepage=True),
             ]
             db.session.add_all(default_categories)
 
-        if Category.query.filter(db.func.lower(Category.name) == 'others').first() is None:
+        if seed_initial_catalog_content and Category.query.filter(db.func.lower(Category.name) == 'others').first() is None:
             db.session.add(Category(
                 name='Others',
                 image_url='/images/products/fresh-fish.jpg',
-                display_order=4,
+                display_order=3,
                 is_active=True,
                 show_on_homepage=True,
             ))
 
+        if seed_initial_catalog_content:
+            migrate_fish_kraft_category_name()
+            reconcile_approved_categories(db)
+        if os.getenv('PAZURI_MIGRATE_CATEGORY_DISPLAY_NAMES', 'false').strip().lower() in {
+            '1', 'true', 'yes', 'on',
+        }:
+            migrate_category_display_names(db)
         db.session.commit()
+
+        seed_delivery_locations(db)
 
     # Bootstrap initial admin user from environment variables
     def get_allowed_admin_emails_local():
@@ -554,58 +1008,107 @@ def create_app():
         db.session.add(admin)
         db.session.commit()
 
-    # Create all three admin accounts if they don't exist
-    def ensure_all_admins():
-        from werkzeug.security import generate_password_hash
-        default_admins = [
-            ('ien@gmail.com', 'pazuri@2026', 'Ian'),
-            ('dickson@gmail.com', 'pazuri@2026', 'Dickson'),
-            ('noah@gmail.com', 'pazuri@2026', 'Noah'),
-        ]
-        for email, password, name in default_admins:
-            existing = AdminUser.query.filter_by(email=email).first()
-            if not existing:
-                admin = AdminUser(
-                    email=email,
-                    full_name=name,
-                    role='administrator',
-                    password_hash=generate_password_hash(password),
-                )
-                db.session.add(admin)
-        db.session.commit()
-
     # Call bootstrap within app context
     with app.app_context():
         bootstrap_admin()
-        ensure_all_admins()
 
     app.register_blueprint(products_bp)
     app.register_blueprint(auth_bp)
     app.register_blueprint(orders_bp)
+    app.register_blueprint(notifications_bp)
     app.register_blueprint(content_bp)
     app.register_blueprint(offers_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(whatsapp_bp)
     app.register_blueprint(categories_bp)
     app.register_blueprint(deals_bp)
+    app.register_blueprint(delivery_bp)
     app.register_blueprint(settings_bp)
     app.register_blueprint(blog_bp)
     app.register_blueprint(customer_auth_bp)
     app.register_blueprint(loyalty_bp)
+    app.register_blueprint(legal_bp)
     app.register_blueprint(wallet_bp)
-
+    app.register_blueprint(payments_bp)  # SumsPay STK Push integration
+    app.register_blueprint(sumspay_webhook_bp)  # SumsPay webhook handler
     @app.route('/api/health')
     def health():
+        """Liveness probe - basic application health"""
         try:
             with db.engine.connect() as connection:
                 connection.execute(text('SELECT 1'))
-            return jsonify({'status': 'ok', 'primary': 'healthy'})
-        except Exception:
-            return jsonify({'status': 'degraded', 'primary': 'offline'}), 503
+            return jsonify({
+                'status': 'ok',
+                'primary': 'healthy',
+                'timestamp': datetime.utcnow().isoformat(),
+                'version': os.getenv('APP_VERSION', 'unknown')
+            })
+        except SQLAlchemyError as error:
+            app.logger.warning('Database liveness check failed (%s).', type(error).__name__)
+            return jsonify({
+                'status': 'degraded',
+                'primary': 'offline',
+                'error': 'Database temporarily unavailable.',
+            }), 503
+
+    @app.route('/api/health/ready')
+    def health_ready():
+        """Readiness probe - checks if application can serve traffic"""
+        checks = {
+            'database': False,
+            'tables': False,
+            'admin_user': False,
+        }
+        errors = []
+
+        # Check database connection with retry
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                with db.engine.connect() as connection:
+                    connection.execute(text('SELECT 1'))
+                checks['database'] = True
+                break
+            except SQLAlchemyError as error:
+                if attempt == max_retries - 1:
+                    errors.append(f'Database unavailable ({type(error).__name__}).')
+                else:
+                    import time
+                    time.sleep(0.5 * (attempt + 1))
+
+        if checks['database']:
+            try:
+                inspector = inspect(db.engine)
+                required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders'}
+                tables = set(inspector.get_table_names())
+                missing = sorted(required_tables - tables)
+                if not missing:
+                    checks['tables'] = True
+                else:
+                    errors.append(f'Missing tables: {missing}')
+
+                # Check at least one admin user exists
+                admin_count = AdminUser.query.count()
+                if admin_count > 0:
+                    checks['admin_user'] = True
+                else:
+                    errors.append('No admin users configured')
+            except SQLAlchemyError as error:
+                errors.append(f'Database table check failed ({type(error).__name__}).')
+
+        all_healthy = all(checks.values())
+        status_code = 200 if all_healthy else 503
+
+        return jsonify({
+            'status': 'ok' if all_healthy else 'not_ready',
+            'checks': checks,
+            'errors': errors,
+            'timestamp': datetime.utcnow().isoformat(),
+        }), status_code
 
     @app.route('/api/health/app')
     def health_app():
-        return jsonify({'status': 'ok', 'application': 'healthy'})
+        return jsonify({'status': 'ok', 'application': 'healthy', 'timestamp': datetime.utcnow().isoformat()})
 
     @app.route('/api/health/db')
     def health_db():
@@ -618,9 +1121,46 @@ def create_app():
             missing = sorted(required_tables - tables)
             if missing:
                 return jsonify({'status': 'degraded', 'database': 'connected', 'missing_tables': missing}), 503
-            return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present'})
-        except Exception:
-            return jsonify({'status': 'degraded', 'database': 'offline'}), 503
+            return jsonify({'status': 'ok', 'database': 'connected', 'required_tables': 'present', 'timestamp': datetime.utcnow().isoformat()})
+        except SQLAlchemyError as error:
+            app.logger.warning('Database readiness check failed (%s).', type(error).__name__)
+            return jsonify({
+                'status': 'degraded',
+                'database': 'offline',
+                'error': 'Database temporarily unavailable.',
+            }), 503
+
+    @app.errorhandler(DBAPIError)
+    def handle_database_error(error):
+        if error.connection_invalidated:
+            app.logger.warning('Database connection invalidated; request was not retried.')
+            return jsonify({'error': 'Database temporarily unavailable.'}), 503
+        app.logger.error('Database operation failed (%s).', type(error).__name__)
+        return jsonify({'error': 'Database operation failed.'}), 500
+
+    # Global error handlers
+    @app.errorhandler(404)
+    def not_found_error(error):
+        return jsonify({'error': 'Resource not found'}), 404
+
+    @app.errorhandler(500)
+    def internal_error(error):
+        db.session.rollback()
+        app.logger.error(f'Internal server error: {error}')
+        return jsonify({'error': 'Internal server error'}), 500
+
+    @app.errorhandler(HTTPException)
+    def handle_http_exception(error):
+        response = error.get_response()
+        response.data = app.json.dumps({'error': error.description})
+        response.content_type = 'application/json'
+        return response
+
+    @app.errorhandler(Exception)
+    def handle_exception(error):
+        db.session.rollback()
+        app.logger.exception(f'Unhandled exception: {error}')
+        return jsonify({'error': 'An unexpected error occurred'}), 500
 
     return app
 
