@@ -10361,3 +10361,119 @@ checkout-phone-input-wrapper { border-radius: var(--border-radius-lg); padding: 
   }
 }
 
+/* Offers uses the Shop dashboard product catalog card system. */
+.offers-product-catalog {
+  padding: 0;
+}
+
+.offers-product-catalog .product-catalog-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  gap: 28px 20px;
+}
+
+.offers-product-catalog .product-catalog-card {
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--color-border-light);
+  border-radius: 12px;
+  background: var(--color-white);
+  box-shadow: 0 6px 20px rgba(5, 25, 38, 0.06);
+}
+
+.offers-product-catalog .product-catalog-image-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border: 0;
+  border-radius: 12px 12px 0 0;
+  background: var(--color-surface-muted);
+}
+
+.offers-product-catalog .product-catalog-image {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: center;
+}
+
+.offers-card-discount-badge {
+  position: absolute;
+  z-index: 2;
+  top: 10px;
+  left: 10px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--color-brand-orange);
+  color: var(--color-text-on-accent);
+  font-size: 0.72rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.offers-product-catalog .product-catalog-title {
+  min-height: 44px;
+  margin: 14px 14px 6px;
+  color: var(--navy);
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.offers-card-description {
+  display: -webkit-box;
+  min-height: 38px;
+  margin: 0 14px 8px;
+  overflow: hidden;
+  color: var(--secondary);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.offers-product-catalog .product-catalog-price-row {
+  margin: 0 14px 12px;
+}
+
+.offers-product-catalog .product-catalog-add-btn {
+  width: calc(100% - 28px);
+  min-height: 44px;
+  margin: auto 14px 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--color-brand-orange);
+  color: var(--color-text-on-accent);
+  font-size: 0.875rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.offers-product-catalog .product-catalog-add-btn:hover:not(:disabled),
+.offers-product-catalog .product-catalog-add-btn:active:not(:disabled) {
+  background: var(--color-brand-orange-hover);
+  transform: none;
+}
+
+@media (max-width: 1023px) {
+  .offers-product-catalog .product-catalog-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 24px 16px;
+  }
+}
+
+@media (max-width: 760px) {
+  .offers-product-catalog .product-catalog-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 18px 12px;
+  }
+}
+
+@media (max-width: 359px) {
+  .offers-product-catalog .product-catalog-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}

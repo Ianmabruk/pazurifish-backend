@@ -30,6 +30,10 @@ export interface ProductCatalogSectionProps {
   className?: string
   loading?: boolean
   skeletonCount?: number
+  headingText?: string | null
+  showDescriptions?: boolean
+  discountBadge?: (product: Product) => string | undefined
+  uppercaseTitles?: boolean
 }
 
 export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
@@ -43,13 +47,17 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
   className = '',
   loading = false,
   skeletonCount = 8,
+  headingText = 'Featured Products',
+  showDescriptions = false,
+  discountBadge,
+  uppercaseTitles = true,
 }) => {
   const [activeCategory, setActiveCategory] = useState(categories[0] || 'All Products')
   const [sortBy, setSortBy] = useState(defaultSort)
 
   const visibleProducts = useMemo(() => {
     const filtered =
-      activeCategory === 'All Products'
+      activeCategory === 'All Products' || activeCategory === categories[0]
         ? [...products]
         : products.filter(
             (item) => item.category?.toLowerCase() === activeCategory.toLowerCase()
@@ -69,7 +77,7 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
   if (loading) {
     return (
       <section id={id} className={`product-catalog-section ${className}`.trim()} aria-label="Product catalog" aria-busy="true">
-        <h2 className="featured-products-heading">Featured Products</h2>
+        {headingText ? <h2 className="featured-products-heading">{headingText}</h2> : null}
         <div className="product-catalog-toolbar">
           <div role="tablist" aria-label="Product categories" className="product-category-tabs">
             {categories.map((category) => {
@@ -109,7 +117,7 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
 
   return (
     <section id={id} className={`product-catalog-section ${className}`.trim()} aria-label="Product catalog">
-      <h2 className="featured-products-heading">Featured Products</h2>
+      {headingText ? <h2 className="featured-products-heading">{headingText}</h2> : null}
       <div className="product-catalog-toolbar">
         <div role="tablist" aria-label="Product categories" className="product-category-tabs">
           {categories.map((category) => {
@@ -162,6 +170,11 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
             return (
               <article key={item.id} className="product-catalog-card">
                 <div className="product-catalog-image-wrap">
+                  {discountBadge?.(item) ? (
+                    <span className="offers-card-discount-badge" aria-label={`${discountBadge(item)} discount`}>
+                      {discountBadge(item)}
+                    </span>
+                  ) : null}
                   {onViewDetails ? (
                     <button
                       type="button"
@@ -189,7 +202,10 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
                   )}
                 </div>
 
-                <h3 className="product-catalog-title">{item.name.toUpperCase()}</h3>
+                <h3 className="product-catalog-title">{uppercaseTitles ? item.name.toUpperCase() : item.name}</h3>
+                {showDescriptions && item.description ? (
+                  <p className="offers-card-description">{item.description}</p>
+                ) : null}
 
                 <div className="product-catalog-price-row">
                   {hasDiscount ? (

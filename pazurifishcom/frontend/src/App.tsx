@@ -92,14 +92,12 @@ import {
   ConfirmDialog,
   LoadingState,
   EmptyState,
-  ProductCard,
   PageHeader,
   Container,
   Section,
   Table,
   PaymentSuccessAnimation,
   CheckoutPrintingAnimation,
-  ProductCatalogSection,
   FloatingMobileNav,
 } from './components/SharedComponents'
 import {
@@ -200,8 +198,6 @@ function StorefrontPage() {
   const navigate = useNavigate()
   const location = useLocation()
   const { pathname, hash } = location
-  const [selectedCategory, setSelectedCategory] = useState<Category>('All Products')
-  const [showAllProducts, setShowAllProducts] = useState(false)
   const [query, setQuery] = useState('')
   const [basketOpen, setBasketOpen] = useState(false)
   const [heroIndex, setHeroIndex] = useState(0)
@@ -286,7 +282,6 @@ function StorefrontPage() {
   }>({ show: false })
   const [recentlyAddedId, setRecentlyAddedId] = useState<number | null>(null)
   const [cartAnimationKey, setCartAnimationKey] = useState(0)
-  const featuredProductsRef = useRef<HTMLDivElement>(null)
   const deliveryDropdownRef = useRef<HTMLDivElement>(null)
   const checkoutIdempotencyRef = useRef('')
   const [productsRetryCount, setProductsRetryCount] = useState(0)
@@ -603,48 +598,6 @@ function StorefrontPage() {
   const featuredOfferOriginalPrice = featuredOffer?.original_price ?? 0
   const featuredOfferPromoPrice = featuredOffer?.promo_price ?? 0
 
-  const featuredProducts = useMemo(() => {
-    const featuredOrder = ['fresh whole tilapia', 'fresh nile perch', 'tilapia fillet', 'family fish combo']
-    return products
-      .filter((product) => !product.demo_only && product.is_available !== false && Number(product.stock_quantity ?? 0) > 0)
-      .sort((left, right) => {
-        const leftIndex = featuredOrder.indexOf(left.name.toLowerCase())
-        const rightIndex = featuredOrder.indexOf(right.name.toLowerCase())
-        return (leftIndex < 0 ? featuredOrder.length : leftIndex) - (rightIndex < 0 ? featuredOrder.length : rightIndex)
-      })
-      .slice(0, 4)
-  }, [products])
-
-  const visibleProducts = useMemo(() => {
-    const catalog = showAllProducts || query.trim() || selectedCategory !== 'All Products' ? products : featuredProducts
-    return catalog.filter((product) => {
-      const matchesCategory = selectedCategory === 'All Products' || normalizeCategoryName(product.category) === selectedCategory
-      const haystack = `${product.name} ${product.description} ${product.category}`.toLowerCase()
-      const matchesQuery = haystack.includes(query.toLowerCase())
-      return matchesCategory && matchesQuery
-    })
-  }, [featuredProducts, products, query, selectedCategory, showAllProducts])
-
-  useEffect(() => {
-    const cards = featuredProductsRef.current?.querySelectorAll<HTMLElement>('.featured-product-row')
-    if (!cards) return
-
-    if (typeof IntersectionObserver === 'undefined') {
-      cards.forEach((card) => card.classList.add('is-visible'))
-      return
-    }
-
-    const observer = new IntersectionObserver((entries) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return
-        entry.target.classList.add('is-visible')
-        observer.unobserve(entry.target)
-      })
-    }, { threshold: 0.12 })
-    cards.forEach((card) => observer.observe(card))
-
-    return () => observer.disconnect()
-  }, [visibleProducts])
 
   const subtotal = useMemo(() => cart.reduce((sum, item) => sum + getProductPricing(item).price * item.quantity, 0), [cart])
   const totalItems = cart.reduce((sum, item) => sum + item.quantity, 0)
@@ -1147,26 +1100,6 @@ function StorefrontPage() {
           </div>
         </section>
 
-        {/* FEATURED PRODUCTS SECTION - Using ProductCatalogSection */}
-        {productsError ? (
-          <section className="featured-section-redesigned" aria-label="Product loading error">
-            <h2>Featured Products</h2>
-            <p role="alert">Products are temporarily unavailable. Please try again.</p>
-            <button type="button" onClick={() => { clearApiCache(); setProductsRetryCount((count) => count + 1) }}>Try again</button>
-          </section>
-        ) : (
-        <ProductCatalogSection
-          id="shop"
-          className="featured-products-grid featured-section-redesigned"
-          categories={['All Products', ...homepageCategories.map(c => c.name)]}
-          products={visibleProducts.filter(p => !p.demo_only && p.is_available !== false && Number(p.stock_quantity ?? 0) > 0)}
-          onAddToCart={addToCart}
-          onViewDetails={(product) => navigate(`/products/${product.id}`)}
-          showSort={true}
-          loading={productsLoading}
-        />
-        )}
-
         {/* OFFERS SECTION - Redesigned */}
         <section className="offers-section-redesigned" id="offers" aria-label="Promotions">
           <div className="offers-section-heading" style={{ marginBottom: '16px' }}>
@@ -1314,7 +1247,7 @@ function StorefrontPage() {
         <div className="footer-brand"><a className="brand-block" href="#top"><PazuriBrand /></a><p>Fresh Delivery Every Day</p></div>
         <div className="footer-links"><h4>Explore</h4><ul><li><a href="/">Home</a></li><li><a href="/shop">Shop</a></li><li><a href="/loyalty">My Rewards</a></li><li><a href="/categories">Categories</a></li><li><a href="#offers">Offers</a></li></ul></div>
         <div className="footer-contact"><h4>Contact</h4><ul><li><Phone size={15} /><a className="phone-number" href={`tel:${normalizeKenyanPhone(businessPhone) || businessPhone}`}>{formatKenyanPhone(businessPhone)}</a></li><li><MapPin size={15} /><span>Soleri Apartments, Shop No. 3, Maboko Road, Langata, Nairobi</span></li></ul></div>
-        <div className="footer-actions"><h4>Follow Us</h4><div className="social-links"><a href="https://www.tiktok.com" target="_blank" rel="noreferrer" aria-label="TikTok"><FaTiktok aria-hidden="true" /></a><a href="https://www.facebook.com" target="_blank" rel="noreferrer" aria-label="Facebook"><FaFacebookF aria-hidden="true" /></a><a href="https://www.instagram.com" target="_blank" rel="noreferrer" aria-label="Instagram"><FaInstagram aria-hidden="true" /></a></div></div>
+        <div className="footer-actions"><h4>Follow Us</h4><div className="social-links"><a href="https://www.tiktok.com/@pazurifish?_r=1&_t=ZS-9CAD7R0dJLB" target="_blank" rel="noopener noreferrer" aria-label="Visit Pazuri Fish on TikTok"><FaTiktok aria-hidden="true" /></a><a href="https://www.facebook.com" target="_blank" rel="noopener noreferrer" aria-label="Facebook"><FaFacebookF aria-hidden="true" /></a><a href="https://www.instagram.com/pazurifish?avpt=MW04Mzk1ejU3bnp6aw==" target="_blank" rel="noopener noreferrer" aria-label="Visit Pazuri Fish on Instagram"><FaInstagram aria-hidden="true" /></a></div></div>
         <div className="copyright-bar"><span>© <span className="year-value">2026</span> Pazuri Fish. All rights reserved.</span><div><Link to="/privacy-policy">Privacy Policy</Link><button type="button" className="privacy-settings-link" onClick={() => window.dispatchEvent(new Event(PRIVACY_CONSENT_EVENT))}>Privacy Settings</button><Link to="/terms-and-conditions">Terms and Conditions</Link></div></div>
       </footer>
 
