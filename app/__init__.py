@@ -12,7 +12,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
-from app.config import Config, sumspay_startup_diagnostics
+from app.config import Config, _is_production_runtime, sumspay_startup_diagnostics
 from app.extensions import db
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
@@ -557,13 +557,19 @@ def create_app():
         'http://127.0.0.1:5173,http://127.0.0.1:5174,http://127.0.0.1:5175,http://127.0.0.1:4173,'
         'http://192.168.100.34:4173'
     )
-    dev_origins = [
+    is_production_runtime = _is_production_runtime()
+    configured_origins = os.getenv('CORS_ORIGINS')
+    if configured_origins is None and is_production_runtime:
+        configured_origins = ''
+    elif configured_origins is None:
+        configured_origins = default_dev_origins
+    configured_origins = [
         origin.strip()
-        for origin in os.getenv('CORS_ORIGINS', default_dev_origins).split(',')
+        for origin in configured_origins.split(',')
         if origin.strip()
     ]
     frontend_origin = os.getenv('FRONTEND_URL', '').strip().rstrip('/')
-    cors_origins = production_origins + dev_origins
+    cors_origins = production_origins + configured_origins
     if frontend_origin and frontend_origin not in cors_origins:
         cors_origins.append(frontend_origin)
     if '*' in cors_origins:

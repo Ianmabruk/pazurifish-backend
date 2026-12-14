@@ -64,6 +64,28 @@ def _log_sumspay_provider_error(stage, error):
     )
 
 
+def _sumspay_access_error_message(error, operation):
+    code = (error.error_code or '').lower()
+    if code == 'invalid_api_key':
+        return 'SumsPay rejected the configured API key. Verify its validity and environment.'
+    if code == 'address_needed':
+        return 'SumsPay rejected the request because the backend outbound address is not allowlisted.'
+    if code == 'scope_denied':
+        scope = 'collections:write' if operation == 'collection' else 'collections:read'
+        return f'The SumsPay API key is missing the required {scope} permission.'
+    return 'SumsPay denied this API request. Verify the API key permissions and allowed address.'
+
+
+def _sumspay_rate_limited_response(error, message):
+    response = jsonify({
+        'error': message,
+        'retry_after': error.retry_after,
+    })
+    if error.retry_after:
+        response.headers['Retry-After'] = error.retry_after
+    return response, 429
+
+
 def _payment_amount_due(order):
     paid = db.session.query(
         db.func.coalesce(db.func.sum(OrderPaymentVerification.amount), 0)
@@ -139,19 +161,31 @@ def _initiate_attempt(payment, phone):
         db.session.commit()
         return jsonify({'error': 'SumsPay is not configured for payments.'}), 503
     except SumsPayAuthError as error:
-        _log_sumspay_provider_error('oauth', error)
+        _log_sumspay_provider_error('api_key', error)
         _provider_failure(
-            payment, 'FAILED', 'AUTHENTICATION_FAILED',
-            'SumsPay authentication failed.',
+            payment, 'FAILED', (error.error_code or 'ACCESS_DENIED').upper(),
+            _sumspay_access_error_message(error, 'collection'),
         )
         db.session.commit()
-        return jsonify({'error': 'SumsPay could not authenticate this payment request.'}), 502
+        return jsonify({
+            'error': _sumspay_access_error_message(error, 'collection'),
+        }), 502
     except ValueError as error:
         _provider_failure(payment, 'FAILED', 'INVALID_REQUEST', str(error))
         db.session.commit()
         return jsonify({'error': str(error)}), 400
     except SumsPayHTTPError as error:
         _log_sumspay_provider_error('collection', error)
+        if error.status_code == 429:
+            _provider_failure(
+                payment, 'PROCESSING', 'RATE_LIMITED',
+                'SumsPay rate limited this request. Wait before retrying.',
+            )
+            db.session.commit()
+            return _sumspay_rate_limited_response(
+                error,
+                'SumsPay rate limited this request. Wait before retrying.',
+            )
         if error.status_code == 409:
             _provider_failure(
                 payment, 'PROCESSING', 'RECONCILIATION_REQUIRED',
@@ -170,17 +204,27 @@ def _initiate_attempt(payment, phone):
             message = (
                 'Payment request outcome is being reconciled. Do not start another payment.'
             )
+        elif error.status_code == 404:
+            _provider_failure(
+                payment, 'FAILED', 'ENDPOINT_NOT_FOUND',
+                'SumsPay did not recognize the collection endpoint. Check the configured API base URL.',
+            )
+            status_code = 502
+            message = 'SumsPay collection endpoint was not found. Check the configured API base URL.'
+        elif error.status_code == 422:
+            _provider_failure(
+                payment, 'FAILED', 'COLLECTION_REJECTED',
+                'SumsPay rejected the payment details.',
+            )
+            status_code = 422
+            message = 'SumsPay rejected the payment details. Verify the phone number and collection settings.'
         else:
             _provider_failure(
                 payment, 'FAILED', f'HTTP_{error.status_code}',
                 'SumsPay rejected the payment request.',
             )
-            status_code = 400 if error.status_code == 422 else 502
-            message = (
-                'This phone network is not currently enabled for M-Pesa payments.'
-                if error.status_code == 422
-                else 'SumsPay could not start this payment. You may try again.'
-            )
+            status_code = 502
+            message = 'SumsPay could not start this payment. Verify the API configuration before retrying.'
         db.session.commit()
         if status_code == 202:
             return _payment_response(payment, payment.order, message), status_code
@@ -303,21 +347,17 @@ def sumspay_stk_push():
 
 @payments_bp.get('/orders/<int:order_id>/status')
 def sumspay_order_status(order_id):
-    # Try authenticated customer first
     customer = _authenticated_customer()
-    
-    # If not authenticated, check for guest phone parameter
     guest_phone = None
     if customer is None:
         guest_phone = request.args.get('phone')
         if guest_phone:
             guest_phone = normalize_kenyan_phone(guest_phone)
-    
+
     order = Order.query.filter_by(id=order_id).first()
     if order is None:
         return jsonify({'error': 'Order not found.'}), 404
-    
-    # Verify access: either authenticated customer owns the order, or guest phone matches
+
     if customer is not None:
         if normalize_kenyan_phone(customer.phone) != normalize_kenyan_phone(order.customer_phone):
             return jsonify({'error': 'This order does not belong to the signed-in customer.'}), 403
@@ -356,15 +396,28 @@ def sumspay_order_status(order_id):
                 db.session.rollback()
                 return jsonify({'error': 'SumsPay is not configured for status checks.'}), 503
             except SumsPayAuthError as error:
-                _log_sumspay_provider_error('status', error)
+                _log_sumspay_provider_error('api_key_status', error)
                 db.session.rollback()
-                return jsonify({'error': 'SumsPay authentication failed.'}), 502
+                return jsonify({
+                    'error': _sumspay_access_error_message(error, 'status'),
+                }), 502
             except SumsPayHTTPError as error:
                 _log_sumspay_provider_error('status', error)
                 db.session.rollback()
+                if error.status_code == 429:
+                    return _sumspay_rate_limited_response(
+                        error,
+                        'SumsPay rate limited this status check. Wait before retrying.',
+                    )
+                if error.status_code == 404:
+                    return jsonify({
+                        'error': 'SumsPay could not find this collection.',
+                        'provider_status_code': 404,
+                    }), 404
                 return jsonify({
                     'error': 'SumsPay status is temporarily unavailable.',
                     'provider_status_code': error.status_code,
+                    'provider_error_code': error.error_code,
                 }), 503
             except SQLAlchemyError:
                 db.session.rollback()
@@ -391,11 +444,16 @@ def initiate_sumspay_collection():
     if order is None:
         return jsonify({'error': 'Order not found.'}), 404
 
+    order_phone = normalize_kenyan_phone(order.customer_phone)
     payer_phone = normalize_kenyan_phone(
         payload.get('phone') or order.customer_phone
     )
     if not payer_phone:
         return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+    if not order_phone or payer_phone != order_phone:
+        return jsonify({
+            'error': 'The M-Pesa phone number must match the phone on the order.',
+        }), 403
 
     if str(order.order_status or '').upper() in {'CANCELLED', 'CANCELED'}:
         return jsonify({'error': 'A cancelled order cannot be paid.'}), 400
