@@ -36,16 +36,6 @@ import app.order_notifications as order_notifications
 import app.routes.orders as order_routes
 import app.routes.payments as payment_routes
 import app.routes.products as product_routes
-import app.routes.sumspay_webhook as webhook_routes
-from app.sumspay import (
-    SumsPayAuthError,
-    SumsPayHTTPError,
-    SumsPayConfigurationError,
-    SumsPayCollectionsService,
-    load_sumspay_webhook_secret,
-    load_sumspay_configuration,
-    verify_sumspay_webhook_signature,
-)
 from app.config import Config, _normalize_database_url, _postgres_engine_options
 import app.config as app_config
 from app.extensions import db
@@ -78,9 +68,6 @@ from app.models import (
     Sale,
     SaleItem,
     StockMovement,
-    SumsPayPayment,
-    SumsPayPaymentAttempt,
-    SumsPayWebhookEvent,
     WalletAccount,
     WalletTransaction,
     WhatsAppMessage,
