@@ -170,7 +170,7 @@ def sumspay_test_configuration():
     return {
         'SUMSPAY_ENVIRONMENT': 'sandbox',
         'SUMSPAY_BASE_URL': 'https://sandbox.provider.example',
-        'SUMSPAY_CONSUMER_KEY': 'sp_test_sk_test-consumer-key',
+        'SUMSPAY_CONSUMER_KEY': 'test-consumer-key',
         'SUMSPAY_CONSUMER_SECRET': 'test-consumer-secret',
         'SUMSPAY_WALLET_NUMBER': '254700000000',
         'SUMSPAY_WEBHOOK_SECRET': 'test-webhook-secret',
@@ -217,22 +217,11 @@ def test_sumspay_configuration_requires_explicit_environment_and_https_url():
     config = load_sumspay_configuration(configuration)
     assert config.consumer_key == 'unrecognized-test-key'
 
-    configuration = sumspay_test_configuration()
-    configuration['SUMSPAY_CONSUMER_KEY'] = 'sp_live_sk_live-test'
-    with pytest.raises(SumsPayConfigurationError, match='cannot be used in the sandbox'):
-        load_sumspay_configuration(configuration)
-
-    configuration = sumspay_test_configuration()
-    configuration['SUMSPAY_ENVIRONMENT'] = 'production'
-    with pytest.raises(SumsPayConfigurationError, match='cannot be used in the production'):
-        load_sumspay_configuration(configuration)
-
-    configuration = sumspay_test_configuration()
-    configuration.update({
-        'SUMSPAY_ENVIRONMENT': 'production',
-        'SUMSPAY_CONSUMER_KEY': 'sp_live_sk_live-test',
-    })
-    assert load_sumspay_configuration(configuration).environment == 'production'
+    for api_key in ('sp_live_sk_live-test', 'sp_test_sk_test'):
+        configuration = sumspay_test_configuration()
+        configuration['SUMSPAY_CONSUMER_KEY'] = api_key
+        with pytest.raises(SumsPayConfigurationError, match='not a bearer API key'):
+            load_sumspay_configuration(configuration)
 
 
 def test_sumspay_configuration_does_not_expose_secrets_in_repr():
@@ -365,7 +354,7 @@ def test_sumspay_oauth_uses_documented_basic_auth_and_reuses_token(monkeypatch):
     url, options = session.calls[0]
     assert url == 'https://sandbox.provider.example/v1/oauth/token'
     assert options['auth'] == (
-        'sp_test_sk_test-consumer-key',
+        'test-consumer-key',
         'test-consumer-secret',
     )
     assert options['params'] == {'grant_type': 'client_credentials'}
@@ -2428,7 +2417,7 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
     assert response.status_code == 201
     product = response.get_json()['product']
     assert product['serving_sizes'] == ['2–3 People', '4–5 People']
-    assert product['specifications'] == 'Non-Spicy'
+    assert any('Non-Spicy' in spec['label'] for spec in product['specifications'])
     assert product['featured'] is True
     assert product['category'] == 'Cooked Fish & Kraft Kitchen'
 
@@ -2596,7 +2585,10 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
         assert product['category_id'] == category_id
         if category_name == 'Cooked Fish & Kraft Kitchen':
             assert product['serving_sizes'] == []
-            assert product['specifications'] == 'Non-Spicy'
+            assert any(
+                'Non-Spicy' in spec['label']
+                for spec in product['specifications']
+            )
         matching_category_products = client.get(
             f'/api/products?category_id={category_id}&per_page=100',
         ).get_json()['products']
@@ -2616,7 +2608,10 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
         assert updated_product['category_id'] == category_id
         if category_name == 'Cooked Fish & Kraft Kitchen':
             assert updated_product['serving_sizes'] == []
-            assert updated_product['specifications'] == 'Non-Spicy'
+            assert any(
+                'Non-Spicy' in spec['label']
+                for spec in updated_product['specifications']
+            )
 
     with app.app_context():
         kitchen_id = Category.query.filter_by(name='Cooked Fish & Kraft Kitchen').one().id

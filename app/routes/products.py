@@ -305,15 +305,6 @@ def manage_product(product_id):
     product.name = payload.get('name', product.name)
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
-    # New: specifications_data for the full pricing system
-    specifications_data = payload.get('specifications_data', product.specifications_data)
-    if isinstance(specifications_data, str):
-        try:
-            specifications_data = json.loads(specifications_data)
-        except ValueError:
-            specifications_data = []
-    elif specifications_data is None:
-        specifications_data = []
     try:
         category_record = resolve_product_category(
             payload.get('category', product.category),
