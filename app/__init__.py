@@ -1,5 +1,4 @@
 import os
-from dotenv import load_dotenv
 import json
 from datetime import datetime, timedelta
 
@@ -539,7 +538,6 @@ def migrate_fish_kraft_category_name():
 
 
 def create_app():
-    load_dotenv()
     app = Flask(__name__)
     app.config.from_object(Config)
 

@@ -111,17 +111,10 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
         raise SumsPayConfigurationError(
             'SUMSPAY_ENVIRONMENT must be sandbox or production.'
         )
-    key_mode = consumer_key.lower()
-    if key_mode.startswith('sp_live_') and environment != 'production':
+    if consumer_key.lower().startswith(('sp_live_', 'sp_test_')):
         raise SumsPayConfigurationError(
-            'A live SumsPay key cannot be used in the sandbox environment.'
+            'SUMSPAY_CONSUMER_KEY must be the OAuth consumer key, not a bearer API key.'
         )
-    if key_mode.startswith('sp_test_') and environment != 'sandbox':
-        raise SumsPayConfigurationError(
-            'A test SumsPay key cannot be used in the production environment.'
-        )
-    # Allow both legacy sp_test_/sp_live_ keys and newer key formats (e.g., FZEGC...)
-    # The OAuth flow uses basic auth with consumer_key/consumer_secret regardless of format.
 
     parsed_url = urlparse(base_url)
     if (
