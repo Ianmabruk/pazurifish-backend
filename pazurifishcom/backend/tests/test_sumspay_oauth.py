@@ -50,5 +50,7 @@ def test_oauth_acquires_and_caches_access_token(monkeypatch):
     assert len(session.calls) == 1
     url, kwargs = session.calls[0]
     assert url == 'https://pay-api.sumspos.com/v1/oauth/token'
-    assert kwargs['auth'] == ('test-consumer-key', 'test-consumer-secret')
+    authorization = kwargs['headers']['Authorization']
+    assert authorization.startswith('Basic ')
+    assert authorization != 'Basic test-consumer-key:test-consumer-secret'
     assert kwargs['data']['grant_type'] == 'client_credentials'

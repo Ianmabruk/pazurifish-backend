@@ -1,6 +1,7 @@
 import os
 import threading
 import time
+import base64
 from dataclasses import dataclass
 
 import requests
@@ -64,12 +65,17 @@ class SumsPayOAuthClient:
             try:
                 response = self.session.post(
                     f'{base_url}/v1/oauth/token',
-                    auth=(consumer_key, consumer_secret),
                     data={
                         'grant_type': 'client_credentials',
                         'scope': 'collections:write collections:read',
                     },
-                    headers={'Accept': 'application/json'},
+                    headers={
+                        'Accept': 'application/json',
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': 'Basic ' + base64.b64encode(
+                            f'{consumer_key}:{consumer_secret}'.encode('utf-8')
+                        ).decode('ascii'),
+                    },
                     timeout=(5, 15),
                 )
             except requests.Timeout as error:
