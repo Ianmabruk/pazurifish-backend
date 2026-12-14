@@ -43,6 +43,8 @@ services:
         sync: false
       - key: SUMSPAY_CONSUMER_SECRET
         sync: false
+      - key: SUMSPAY_WALLET_NUMBER
+        sync: false
       - key: SUMSPAY_WEBHOOK_SECRET
         sync: false
       - key: SUMSPAY_WEBHOOK_URL
