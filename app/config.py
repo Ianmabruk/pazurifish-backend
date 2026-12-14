@@ -8,6 +8,7 @@ from dotenv import dotenv_values, load_dotenv
 _SUMSPAY_ENV_KEYS = (
     'SUMSPAY_ENVIRONMENT',
     'SUMSPAY_BASE_URL',
+    'SUMSPAY_API_KEY',
     'SUMSPAY_CONSUMER_KEY',
     'SUMSPAY_CONSUMER_SECRET',
     'SUMSPAY_WALLET_NUMBER',
@@ -28,6 +29,24 @@ def _is_render_runtime(environ=None):
         Path('/opt/render/project').is_dir()
         or any(values.get(name) for name in _RENDER_ENV_MARKERS)
     )
+
+
+def _is_production_runtime(environ=None):
+    values = os.environ if environ is None else environ
+    return (
+        _is_render_runtime(values)
+        or values.get('FLASK_ENV', '').strip().lower() == 'production'
+    )
+
+
+def _secret_from_environment(name, development_default, environ=None):
+    values = os.environ if environ is None else environ
+    secret = values.get(name)
+    if secret:
+        return secret
+    if _is_production_runtime(values):
+        raise RuntimeError(f'{name} must be configured in production.')
+    return development_default
 
 
 _IS_RENDER_RUNTIME = _is_render_runtime()
@@ -55,48 +74,41 @@ def _sumspay_value_source(name):
 
 
 def sumspay_startup_diagnostics():
-    credential_details = {}
-    for label, name in (
-        ('consumer_key', 'SUMSPAY_CONSUMER_KEY'),
-        ('consumer_secret', 'SUMSPAY_CONSUMER_SECRET'),
-    ):
-        value = os.environ.get(name, '')
-        wrapped_in_quotes = (
-            len(value) >= 2
-            and value[0] == value[-1]
-            and value[0] in {'"', "'"}
-        )
-        credential_details[label] = {
-            'source': _sumspay_value_source(name),
-            'present': bool(value),
-            'length': len(value),
-            'outer_whitespace': value != value.strip(),
-            'wrapped_in_quotes': wrapped_in_quotes,
-        }
-
+    api_key = os.environ.get('SUMSPAY_API_KEY', '')
     mode = os.environ.get('SUMSPAY_ENVIRONMENT', '').strip().lower()
     base_url_host = urlparse(os.environ.get('SUMSPAY_BASE_URL', '')).hostname
-    host = (base_url_host or '').lower()
+    expected_prefix = {
+        'production': 'sp_live_sk_',
+        'test': 'sp_test_sk_',
+        'sandbox': 'sp_test_sk_',
+    }.get(mode)
+    api_key_details = {
+        'source': _sumspay_value_source('SUMSPAY_API_KEY'),
+        'present': bool(api_key),
+        'length': len(api_key),
+        'outer_whitespace': api_key != api_key.strip(),
+        'wrapped_in_quotes': (
+            len(api_key) >= 2
+            and api_key[0] == api_key[-1]
+            and api_key[0] in {'"', "'"}
+        ),
+        'is_combined_secret_key': api_key.startswith(
+            ('sp_live_sk_', 'sp_test_sk_')
+        ),
+        'looks_like_access_token': api_key.startswith(
+            ('sp_live_at_', 'sp_test_at_')
+        ),
+        'mode_matches_key': (
+            expected_prefix is not None and api_key.startswith(expected_prefix)
+        ),
+    }
     return {
         'runtime': 'render' if _IS_RENDER_RUNTIME else 'local',
         'mode': mode or 'missing',
         'mode_source': _sumspay_value_source('SUMSPAY_ENVIRONMENT'),
         'base_url_host': base_url_host or 'missing',
         'base_url_source': _sumspay_value_source('SUMSPAY_BASE_URL'),
-        'mode_url_mismatch': (
-            (mode == 'production' and ('sandbox' in host or 'test' in host))
-            or (mode == 'sandbox' and host == 'pay-api.sumspos.com')
-        ),
-        'credential_sources_match': (
-            credential_details['consumer_key']['source']
-            == credential_details['consumer_secret']['source']
-            and credential_details['consumer_key']['present']
-            and credential_details['consumer_secret']['present']
-        ),
-        'consumer_key_is_bearer_key': os.environ.get(
-            'SUMSPAY_CONSUMER_KEY', ''
-        ).lower().startswith(('sp_live_', 'sp_test_')),
-        **credential_details,
+        'api_key': api_key_details,
     }
 
 
@@ -145,7 +157,9 @@ class Config:
     )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = _postgres_engine_options(SQLALCHEMY_DATABASE_URI)
-    SECRET_KEY = os.getenv('SECRET_KEY', 'development-secret-key')
-    JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY', 'development-jwt-secret')
+    SECRET_KEY = _secret_from_environment('SECRET_KEY', 'development-secret-key')
+    JWT_SECRET_KEY = _secret_from_environment(
+        'JWT_SECRET_KEY', 'development-jwt-secret'
+    )
     CDN_BASE_URL = os.getenv('CDN_BASE_URL', '')
     JSON_SORT_KEYS = False

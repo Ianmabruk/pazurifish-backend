@@ -38,10 +38,8 @@ import app.routes.payments as payment_routes
 import app.routes.products as product_routes
 import app.routes.sumspay_webhook as webhook_routes
 from app.sumspay import (
-    AccessTokenCache,
     SumsPayAuthError,
     SumsPayHTTPError,
-    SumsPayOAuthClient,
     SumsPayConfigurationError,
     SumsPayCollectionsService,
     load_sumspay_webhook_secret,
@@ -169,10 +167,9 @@ def test_invalidated_database_errors_return_sanitized_503():
 
 def sumspay_test_configuration():
     return {
-        'SUMSPAY_ENVIRONMENT': 'sandbox',
-        'SUMSPAY_BASE_URL': 'https://sandbox.provider.example',
-        'SUMSPAY_CONSUMER_KEY': 'test-consumer-key',
-        'SUMSPAY_CONSUMER_SECRET': 'test-consumer-secret',
+        'SUMSPAY_ENVIRONMENT': 'test',
+        'SUMSPAY_BASE_URL': 'https://pay-api.sumspos.com',
+        'SUMSPAY_API_KEY': 'sp_test_sk_test-only-key',
         'SUMSPAY_WALLET_NUMBER': '254700000000',
         'SUMSPAY_WEBHOOK_SECRET': 'test-webhook-secret',
     }
@@ -180,84 +177,98 @@ def sumspay_test_configuration():
 
 def test_sumspay_startup_diagnostics_report_metadata_without_values(monkeypatch):
     monkeypatch.setattr(app_config, '_IS_RENDER_RUNTIME', True)
-    monkeypatch.setenv('SUMSPAY_CONSUMER_KEY', 'diagnostic-key')
-    monkeypatch.setenv('SUMSPAY_CONSUMER_SECRET', 'diagnostic-secret')
+    monkeypatch.setenv('SUMSPAY_API_KEY', 'sp_test_sk_diagnostic-key')
+    monkeypatch.setenv('SUMSPAY_ENVIRONMENT', 'test')
 
     diagnostics = app_config.sumspay_startup_diagnostics()
 
     assert diagnostics['runtime'] == 'render'
-    assert diagnostics['credential_sources_match'] is True
-    assert diagnostics['consumer_key'] == {
+    assert diagnostics['api_key'] == {
         'source': 'render_environment',
         'present': True,
-        'length': len('diagnostic-key'),
+        'length': len('sp_test_sk_diagnostic-key'),
         'outer_whitespace': False,
         'wrapped_in_quotes': False,
+        'is_combined_secret_key': True,
+        'looks_like_access_token': False,
+        'mode_matches_key': True,
     }
-    assert diagnostics['consumer_secret']['source'] == 'render_environment'
-    assert diagnostics['consumer_secret']['length'] == len('diagnostic-secret')
-    assert 'diagnostic-key' not in repr(diagnostics)
-    assert 'diagnostic-secret' not in repr(diagnostics)
+    assert 'sp_test_sk_diagnostic-key' not in repr(diagnostics)
 
 
 def test_render_diagnostics_do_not_fall_back_to_dotenv(monkeypatch):
     monkeypatch.setattr(app_config, '_IS_RENDER_RUNTIME', True)
-    monkeypatch.delenv('SUMSPAY_CONSUMER_KEY', raising=False)
-    monkeypatch.delenv('SUMSPAY_CONSUMER_SECRET', raising=False)
+    monkeypatch.delenv('SUMSPAY_API_KEY', raising=False)
 
     diagnostics = app_config.sumspay_startup_diagnostics()
 
-    assert diagnostics['consumer_key']['source'] == 'missing'
-    assert diagnostics['consumer_key']['present'] is False
-    assert diagnostics['consumer_secret']['source'] == 'missing'
-    assert diagnostics['consumer_secret']['present'] is False
-    assert diagnostics['credential_sources_match'] is False
+    assert diagnostics['api_key']['source'] == 'missing'
+    assert diagnostics['api_key']['present'] is False
+
+
+@pytest.mark.parametrize('name', ['SECRET_KEY', 'JWT_SECRET_KEY'])
+def test_production_secrets_must_not_use_development_defaults(name):
+    with pytest.raises(RuntimeError, match=f'{name} must be configured'):
+        app_config._secret_from_environment(
+            name,
+            'development-only-default',
+            {'FLASK_ENV': 'production'},
+        )
+
+
+def test_production_cors_allows_customer_domains_but_not_dev_origins(monkeypatch):
+    monkeypatch.setenv('FLASK_ENV', 'production')
+    monkeypatch.delenv('CORS_ORIGINS', raising=False)
+    monkeypatch.delenv('FRONTEND_URL', raising=False)
+
+    client = create_app().test_client()
+    allowed_origins = (
+        'https://pazurifish.com',
+        'https://www.pazurifish.com',
+    )
+    for origin in allowed_origins:
+        response = client.options(
+            '/api/payments/sumspay/initiate',
+            headers={
+                'Origin': origin,
+                'Access-Control-Request-Method': 'POST',
+            },
+        )
+        assert response.headers['Access-Control-Allow-Origin'] == origin
+
+    dev_response = client.options(
+        '/api/payments/sumspay/initiate',
+        headers={
+            'Origin': 'http://localhost:5173',
+            'Access-Control-Request-Method': 'POST',
+        },
+    )
+    assert 'Access-Control-Allow-Origin' not in dev_response.headers
 
 
 def test_app_startup_logs_sumspay_diagnostics_without_credentials(
     monkeypatch, caplog,
 ):
-    key = 'startup-diagnostic-key'
-    secret = 'startup-diagnostic-secret'
-    monkeypatch.setenv('SUMSPAY_CONSUMER_KEY', key)
-    monkeypatch.setenv('SUMSPAY_CONSUMER_SECRET', secret)
+    api_key = 'sp_test_sk_startup-diagnostic-key'
+    monkeypatch.setenv('SUMSPAY_API_KEY', api_key)
+    monkeypatch.setenv('SUMSPAY_ENVIRONMENT', 'test')
 
     with caplog.at_level('INFO'):
         create_app()
 
     assert 'SumsPay startup configuration diagnostics' in caplog.text
-    assert f"'length': {len(key)}" in caplog.text
-    assert f"'length': {len(secret)}" in caplog.text
-    assert key not in caplog.text
-    assert secret not in caplog.text
+    assert f"'length': {len(api_key)}" in caplog.text
+    assert api_key not in caplog.text
 
 
 @pytest.mark.parametrize(
     ('name', 'value', 'error_message'),
     [
-        (
-            'SUMSPAY_CONSUMER_KEY',
-            ' diagnostic-key',
-            'surrounding whitespace',
-        ),
-        (
-            'SUMSPAY_CONSUMER_KEY',
-            '"diagnostic-key"',
-            'quotation marks',
-        ),
-        (
-            'SUMSPAY_CONSUMER_SECRET',
-            'diagnostic-secret ',
-            'surrounding whitespace',
-        ),
-        (
-            'SUMSPAY_CONSUMER_SECRET',
-            "'diagnostic-secret'",
-            'quotation marks',
-        ),
+        ('SUMSPAY_API_KEY', ' sp_test_sk_test', 'surrounding whitespace'),
+        ('SUMSPAY_API_KEY', '"sp_test_sk_test"', 'quotation marks'),
     ],
 )
-def test_sumspay_configuration_rejects_credential_whitespace_and_quotes(
+def test_sumspay_configuration_rejects_api_key_whitespace_and_quotes(
     name, value, error_message,
 ):
     configuration = sumspay_test_configuration()
@@ -267,26 +278,22 @@ def test_sumspay_configuration_rejects_credential_whitespace_and_quotes(
         load_sumspay_configuration(configuration)
 
 
-def test_sumspay_configuration_does_not_accept_legacy_credential_names():
+def test_sumspay_configuration_requires_all_backend_settings():
+    with pytest.raises(SumsPayConfigurationError, match='SUMSPAY_API_KEY'):
+        load_sumspay_configuration({})
+
+
+def test_legacy_oauth_credentials_do_not_configure_payment_operations():
     configuration = {
-        'SUMSPAY_ENVIRONMENT': 'production',
+        'SUMSPAY_ENVIRONMENT': 'test',
         'SUMSPAY_BASE_URL': 'https://pay-api.sumspos.com',
-        'SUMS_PAY_CONSUMER_KEY': 'legacy-key',
-        'SUMS_PAY_CONSUMER_SECRET': 'legacy-secret',
-        'SUMSPAY_API_KEY': 'legacy-api-key',
-        'SUMSPAY_WALLET_NUMBER': 'wallet',
+        'SUMSPAY_CONSUMER_KEY': 'rollback-only-consumer-key',
+        'SUMSPAY_CONSUMER_SECRET': 'rollback-only-consumer-secret',
+        'SUMSPAY_WALLET_NUMBER': '254700000000',
     }
 
-    with pytest.raises(
-        SumsPayConfigurationError,
-        match='SUMSPAY_CONSUMER_KEY, SUMSPAY_CONSUMER_SECRET',
-    ):
+    with pytest.raises(SumsPayConfigurationError, match='SUMSPAY_API_KEY'):
         load_sumspay_configuration(configuration)
-
-
-def test_sumspay_configuration_requires_all_backend_settings():
-    with pytest.raises(SumsPayConfigurationError, match='SUMSPAY_WALLET_NUMBER'):
-        load_sumspay_configuration({})
 
 
 def test_sumspay_payment_configuration_does_not_require_webhook_secret():
@@ -306,39 +313,41 @@ def test_sumspay_webhook_secret_is_required_and_whitespace_is_normalized():
     }) == 'test-only-secret'
 
 
-def test_sumspay_configuration_requires_explicit_environment_and_https_url():
+def test_sumspay_configuration_requires_explicit_environment_and_official_https_url():
     configuration = sumspay_test_configuration()
     configuration['SUMSPAY_BASE_URL'] = 'http://provider.example'
-    with pytest.raises(SumsPayConfigurationError, match='HTTPS'):
+    with pytest.raises(SumsPayConfigurationError, match='pay-api.sumspos.com'):
         load_sumspay_configuration(configuration)
 
     configuration = sumspay_test_configuration()
     configuration['SUMSPAY_ENVIRONMENT'] = 'live-ish'
-    with pytest.raises(SumsPayConfigurationError, match='sandbox or production'):
+    with pytest.raises(SumsPayConfigurationError, match='test, sandbox, or production'):
         load_sumspay_configuration(configuration)
 
-    # Consumer key format validation is now permissive - OAuth uses basic auth regardless of key format
     configuration = sumspay_test_configuration()
-    configuration['SUMSPAY_CONSUMER_KEY'] = 'unrecognized-test-key'
-    # Should not raise an error - key format is not strictly validated
-    config = load_sumspay_configuration(configuration)
-    assert config.consumer_key == 'unrecognized-test-key'
+    configuration['SUMSPAY_API_KEY'] = 'sp_live_sk_live-test'
+    with pytest.raises(SumsPayConfigurationError, match='matching SUMSPAY_ENVIRONMENT'):
+        load_sumspay_configuration(configuration)
 
-    for api_key in ('sp_live_sk_live-test', 'sp_test_sk_test'):
-        configuration = sumspay_test_configuration()
-        configuration['SUMSPAY_CONSUMER_KEY'] = api_key
-        with pytest.raises(SumsPayConfigurationError, match='not a bearer API key'):
-            load_sumspay_configuration(configuration)
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_API_KEY'] = 'sp_live_at_access-token'
+    with pytest.raises(SumsPayConfigurationError, match='not an access token'):
+        load_sumspay_configuration(configuration)
+
+    configuration = sumspay_test_configuration()
+    configuration['SUMSPAY_ENVIRONMENT'] = 'production'
+    configuration['SUMSPAY_API_KEY'] = 'sp_live_sk_live-test'
+    loaded = load_sumspay_configuration(configuration)
+    assert loaded.environment == 'production'
 
 
 def test_sumspay_configuration_does_not_expose_secrets_in_repr():
     configuration = load_sumspay_configuration(sumspay_test_configuration())
     representation = repr(configuration)
-    assert 'test-consumer-secret' not in representation
+    assert 'sp_test_sk_test-only-key' not in representation
     assert 'test-webhook-secret' not in representation
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
     app = create_app()
     with app.app_context():
@@ -358,7 +367,7 @@ def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
 
     def reject_payment(**_kwargs):
         raise SumsPayConfigurationError(
-            'SumsPay configuration is incomplete. Missing: SUMSPAY_CONSUMER_KEY.'
+            'SumsPay configuration is incomplete. Missing: SUMSPAY_API_KEY.'
         )
 
     monkeypatch.setattr(
@@ -374,12 +383,33 @@ def test_sumspay_stk_configuration_error_logs_safe_detail(caplog, monkeypatch):
 
     assert response.status_code == 503
     assert response.get_json() == {'error': 'SumsPay is not configured for payments.'}
-    assert 'SUMSPAY_CONSUMER_KEY' in caplog.text
-    assert 'test-consumer-secret' not in caplog.text
+    assert 'SUMSPAY_API_KEY' in caplog.text
+    assert 'sp_test_sk_test-only-key' not in caplog.text
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
-def test_sumspay_stk_authentication_error_logs_safe_detail(caplog, monkeypatch):
+@pytest.mark.parametrize(
+    ('status_code', 'error_code', 'expected_message'),
+    [
+        (
+            401,
+            'invalid_api_key',
+            'SumsPay rejected the configured API key. Verify its validity and environment.',
+        ),
+        (
+            403,
+            'scope_denied',
+            'The SumsPay API key is missing the required collections:write permission.',
+        ),
+        (
+            403,
+            'address_needed',
+            'SumsPay rejected the request because the backend outbound address is not allowlisted.',
+        ),
+    ],
+)
+def test_sumspay_stk_access_errors_are_actionable_and_safe(
+    caplog, monkeypatch, status_code, error_code, expected_message,
+):
     app = create_app()
     with app.app_context():
         customer = Customer(
@@ -398,7 +428,9 @@ def test_sumspay_stk_authentication_error_logs_safe_detail(caplog, monkeypatch):
 
     def reject_authentication(**_kwargs):
         raise SumsPayAuthError(
-            'SumsPay rejected the token request (HTTP 401).'
+            'SumsPay denied this API request.',
+            status_code=status_code,
+            error_code=error_code,
         )
 
     monkeypatch.setattr(
@@ -414,172 +446,214 @@ def test_sumspay_stk_authentication_error_logs_safe_detail(caplog, monkeypatch):
 
     assert response.status_code == 502
     assert response.get_json() == {
-        'error': 'SumsPay could not authenticate this payment request.',
+        'error': expected_message,
     }
-    assert 'HTTP 401' in caplog.text
-    assert 'test-consumer-secret' not in caplog.text
+    assert f'error_code={error_code}' in caplog.text
+    assert 'sp_test_sk_test-only-key' not in caplog.text
 
 
-def test_sumspay_access_token_cache_expires_at_configured_deadline():
-    now = [100.0]
-    cache = AccessTokenCache(clock=lambda: now[0])
-    cache.store('opaque-access-token', 200.0)
-    assert cache.get() == 'opaque-access-token'
+def test_sumspay_stk_rate_limit_forwards_retry_after_without_marking_order_paid(
+    monkeypatch,
+):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Rate limited customer',
+            phone='254712345678',
+            auth_token='sumspay-rate-limit-test-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-RATE-LIMIT',
+            customer_phone='254712345678',
+            total=1200,
+        )
+        db.session.add_all([customer, order])
+        db.session.commit()
+        order_id = order.id
 
-    now[0] = 200.0
-    assert cache.get() is None
+    def rate_limit(**_kwargs):
+        raise SumsPayHTTPError(
+            429,
+            'SumsPay collection request failed (HTTP 429).',
+            provider_status_code=429,
+            retry_after='30',
+        )
+
+    monkeypatch.setattr(
+        payment_routes.sumspay_collections,
+        'initiate_payment',
+        rate_limit,
+    )
+    response = app.test_client().post(
+        '/api/payments/sumspay/stk-push',
+        json={'order_id': order_id, 'phone': '254712345678'},
+        headers={'Authorization': 'Bearer sumspay-rate-limit-test-token'},
+    )
+
+    assert response.status_code == 429
+    assert response.headers['Retry-After'] == '30'
+    assert response.get_json()['retry_after'] == '30'
+    with app.app_context():
+        attempt = SumsPayPaymentAttempt.query.filter_by(order_id=order_id).one()
+        assert attempt.internal_status == 'PROCESSING'
+        assert attempt.idempotency_key
+        assert db.session.get(Order, order_id).payment_status == 'PENDING'
 
 
-def test_sumspay_oauth_uses_documented_basic_auth_and_reuses_token(monkeypatch):
+def test_sumspay_api_key_auth_is_direct_and_preserves_collection_contract(monkeypatch):
     for name, value in sumspay_test_configuration().items():
         monkeypatch.setenv(name, value)
-    now = [100.0]
+    api_key = sumspay_test_configuration()['SUMSPAY_API_KEY']
 
-    class TokenResponse:
-        status_code = 200
+    class Response:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self.payload = payload
+            self.headers = {}
 
         def json(self):
-            return {
-                'access_token': 'opaque-access-token',
-                'token_type': 'Bearer',
-                'expires_in': 3600,
-            }
+            return self.payload
 
     class Session:
         def __init__(self):
             self.calls = []
 
         def post(self, url, **kwargs):
-            self.calls.append((url, kwargs))
-            return TokenResponse()
+            self.calls.append(('POST', url, kwargs))
+            return Response(201, {
+                'id': 'collection-id',
+                'status': 'pending',
+                'amount': 150000,
+                'currency': 'KES',
+                'collection_reference': 'ORDER-10-1',
+                'wallet_account': '254700000000',
+            })
+
+        def get(self, url, **kwargs):
+            self.calls.append(('GET', url, kwargs))
+            return Response(200, {
+                'id': 'collection-id',
+                'status': 'confirmed',
+                'amount': 150000,
+                'confirmed_amount': 150000,
+                'currency': 'KES',
+            })
 
     session = Session()
-    oauth = SumsPayOAuthClient(session=session, clock=lambda: now[0])
-    assert oauth.get_access_token() == 'opaque-access-token'
-    assert oauth.get_access_token() == 'opaque-access-token'
-    assert len(session.calls) == 1
-    url, options = session.calls[0]
-    assert url == 'https://sandbox.provider.example/v1/oauth/token'
-    assert options['auth'] == (
-        'test-consumer-key',
-        'test-consumer-secret',
+    service = SumsPayCollectionsService(session=session)
+    created = service.initiate_payment(
+        amount_minor=150000,
+        phone='254712345678',
+        source_ref='5b0c1e0e-3d1a-4a52-9a52-0c3f3f1f6a11',
+        collection_reference='ORDER-10-1',
+        idempotency_key='attempt-key',
     )
-    assert options['data'] == {'grant_type': 'client_credentials'}
-    assert 'params' not in options
-    assert options['timeout'] == (5, 10)
-    assert 'Idempotency-Key' not in options['headers']
+    status = service.get_payment_status(created['id'])
 
-    now[0] = 3650.0
-    assert oauth.get_access_token() == 'opaque-access-token'
-    assert len(session.calls) == 2
-
-
-def test_sumspay_oauth_handles_invalid_credentials_and_timeout(monkeypatch):
-    for name, value in sumspay_test_configuration().items():
-        monkeypatch.setenv(name, value)
-
-    class RejectedResponse:
-        status_code = 401
-
-    class RejectedSession:
-        def post(self, *args, **kwargs):
-            return RejectedResponse()
-
-    with pytest.raises(SumsPayAuthError, match='rejected'):
-        SumsPayOAuthClient(session=RejectedSession()).get_access_token()
-
-    class TimeoutSession:
-        def post(self, *args, **kwargs):
-            raise requests.Timeout()
-
-    with pytest.raises(SumsPayHTTPError, match='timed out') as error:
-        SumsPayOAuthClient(session=TimeoutSession()).get_access_token()
-    assert error.value.status_code == 503
+    assert [call[1] for call in session.calls] == [
+        'https://pay-api.sumspos.com/v1/collections',
+        'https://pay-api.sumspos.com/v1/collections/collection-id',
+    ]
+    assert all('/v1/oauth/token' not in call[1] for call in session.calls)
+    for _, _, options in session.calls:
+        assert options['headers']['Authorization'] == f'Bearer {api_key}'
+        assert 'auth' not in options
+        assert 'data' not in options
+    create_call = session.calls[0][2]
+    assert create_call['headers']['Idempotency-Key'] == 'attempt-key'
+    assert create_call['json'] == {
+        'amount': 150000,
+        'currency': 'KES',
+        'payer_phone': '254712345678',
+        'source': 'eshop',
+        'payment_method': 'MPESA_KEN',
+        'source_ref': '5b0c1e0e-3d1a-4a52-9a52-0c3f3f1f6a11',
+        'collection_reference': 'ORDER-10-1',
+    }
+    assert status['status'] == 'confirmed'
 
 
 @pytest.mark.parametrize(
-    ('status_code', 'payload', 'expected_code'),
+    ('status_code', 'error_code'),
     [
-        (401, {'error': 'invalid_client'}, 'invalid_client'),
-        (401, {'error': 'invalid_api_key'}, 'invalid_api_key'),
-        (403, {'error': 'address_needed'}, 'address_needed'),
-        (
-            403,
-            {'type': 'authorization_error', 'code': 'scope_denied'},
-            'scope_denied',
-        ),
+        (401, 'invalid_api_key'),
+        (403, 'scope_denied'),
+        (403, 'address_needed'),
     ],
 )
-def test_sumspay_oauth_captures_distinct_provider_errors(
-    monkeypatch, status_code, payload, expected_code,
+def test_sumspay_direct_auth_reports_key_scope_and_address_errors(
+    monkeypatch, status_code, error_code,
 ):
     for name, value in sumspay_test_configuration().items():
         monkeypatch.setenv(name, value)
+    api_key = sumspay_test_configuration()['SUMSPAY_API_KEY']
 
-    class RejectedResponse:
+    class Response:
         def __init__(self):
             self.status_code = status_code
-
-        def json(self):
-            return payload
-
-    class RejectedSession:
-        def post(self, *args, **kwargs):
-            return RejectedResponse()
-
-    with pytest.raises(SumsPayAuthError) as error:
-        SumsPayOAuthClient(session=RejectedSession()).get_access_token()
-
-    assert error.value.provider_status_code == status_code
-    assert error.value.error_code == expected_code
-
-
-def test_sumspay_oauth_error_details_redact_credentials(monkeypatch):
-    for name, value in sumspay_test_configuration().items():
-        monkeypatch.setenv(name, value)
-
-    class RejectedResponse:
-        status_code = 401
+            self.headers = {}
 
         def json(self):
             return {
-                'error': 'invalid_client',
-                'error_description': 'Rejected test-consumer-secret',
-                'request_id': 'request-123',
+                'type': 'provider_error',
+                'code': error_code,
+                'message': f'Rejected Bearer {api_key}',
             }
 
-    class RejectedSession:
-        def post(self, *args, **kwargs):
-            return RejectedResponse()
+    class Session:
+        def post(self, _url, **kwargs):
+            assert kwargs['headers']['Authorization'] == f'Bearer {api_key}'
+            return Response()
 
+    service = SumsPayCollectionsService(session=Session())
     with pytest.raises(SumsPayAuthError) as error:
-        SumsPayOAuthClient(session=RejectedSession()).get_access_token()
+        service.initiate_payment(
+            amount_minor=150000,
+            phone='254712345678',
+            source_ref=str(uuid4()),
+            collection_reference='ORDER-13-1',
+            idempotency_key='attempt-key',
+        )
 
-    assert error.value.provider_message == 'Rejected [REDACTED]'
-    assert error.value.request_id == 'request-123'
-    assert 'test-consumer-secret' not in str(error.value)
+    assert error.value.provider_status_code == status_code
+    assert error.value.error_code == error_code
+    assert api_key not in str(error.value)
+    assert api_key not in (error.value.provider_message or '')
 
 
-def test_sumspay_oauth_exposes_safe_rate_limit_and_address_errors(monkeypatch):
+def test_sumspay_rate_limit_preserves_retry_after_without_retrying(monkeypatch):
     for name, value in sumspay_test_configuration().items():
         monkeypatch.setenv(name, value)
 
-    class StatusResponse:
-        def __init__(self, status_code):
-            self.status_code = status_code
+    class Response:
+        status_code = 429
+        headers = {'Retry-After': '30'}
 
-    class StatusSession:
-        def __init__(self, status_code):
-            self.status_code = status_code
+        def json(self):
+            return {'code': 'rate_limited'}
 
-        def post(self, *args, **kwargs):
-            return StatusResponse(self.status_code)
+    class Session:
+        def __init__(self):
+            self.calls = 0
 
-    with pytest.raises(SumsPayAuthError, match='HTTP 403'):
-        SumsPayOAuthClient(session=StatusSession(403)).get_access_token()
-    with pytest.raises(SumsPayHTTPError, match='rate limited') as error:
-        SumsPayOAuthClient(session=StatusSession(429)).get_access_token()
+        def post(self, *_args, **_kwargs):
+            self.calls += 1
+            return Response()
+
+    session = Session()
+    service = SumsPayCollectionsService(session=session)
+    with pytest.raises(SumsPayHTTPError) as error:
+        service.initiate_payment(
+            amount_minor=150000,
+            phone='254712345678',
+            source_ref=str(uuid4()),
+            collection_reference='ORDER-14-1',
+            idempotency_key='same-attempt-key',
+        )
+
     assert error.value.status_code == 429
+    assert error.value.retry_after == '30'
+    assert session.calls == 1
 
 
 def test_sumspay_collections_use_documented_payload_and_status_url(monkeypatch):
@@ -593,13 +667,6 @@ def test_sumspay_collections_use_documented_payload_and_status_url(monkeypatch):
 
         def json(self):
             return self.payload
-
-    class OAuth:
-        def validate_configuration(self):
-            return load_sumspay_configuration()
-
-        def get_access_token(self):
-            return 'test-access-token'
 
     class Session:
         def __init__(self):
@@ -638,11 +705,7 @@ def test_sumspay_collections_use_documented_payload_and_status_url(monkeypatch):
             })
 
     session = Session()
-    service = SumsPayCollectionsService(
-        oauth_client=OAuth(),
-        session=session,
-        sleeper=lambda _delay: None,
-    )
+    service = SumsPayCollectionsService(session=session, sleeper=lambda _delay: None)
     created = service.initiate_payment(
         amount_minor=150000,
         phone='254712345678',
@@ -653,8 +716,10 @@ def test_sumspay_collections_use_documented_payload_and_status_url(monkeypatch):
     polled = service.get_payment_status(created['id'])
 
     create_call = next(call for call in session.calls if call[0] == 'POST')
-    assert create_call[1] == 'https://sandbox.provider.example/v1/collections'
-    assert create_call[2]['headers']['Authorization'] == 'Bearer test-access-token'
+    assert create_call[1] == 'https://pay-api.sumspos.com/v1/collections'
+    assert create_call[2]['headers']['Authorization'] == (
+        'Bearer sp_test_sk_test-only-key'
+    )
     assert create_call[2]['headers']['Idempotency-Key'] == 'attempt-key'
     assert create_call[2]['json'] == {
         'amount': 150000,
@@ -690,26 +755,13 @@ def test_sumspay_collections_reject_disabled_or_unsupported_network(monkeypatch)
                 'prefixes': [],
             }
 
-    class OAuth:
-        def validate_configuration(self):
-            return load_sumspay_configuration()
-
-        def get_access_token(self):
-            return 'test-access-token'
-
     class Session:
         def get(self, *args, **kwargs):
             return Response()
 
-    service = SumsPayCollectionsService(OAuth(), session=Session())
+    service = SumsPayCollectionsService(session=Session())
     with pytest.raises(SumsPayHTTPError) as error:
-        service.initiate_payment(
-            amount_minor=150000,
-            phone='254712345678',
-            source_ref=str(uuid4()),
-            collection_reference='ORDER-11-1',
-            idempotency_key='attempt-key',
-        )
+        service.validate_mpesa_network('254712345678')
     assert error.value.status_code == 422
 
 
@@ -731,13 +783,6 @@ def test_sumspay_collection_error_captures_metadata_without_logging_bearer(
         def json(self):
             return self.payload
 
-    class OAuth:
-        def validate_configuration(self):
-            return load_sumspay_configuration()
-
-        def get_access_token(self):
-            return 'test-access-token'
-
     class Session:
         def get(self, url, **kwargs):
             return Response(200, {
@@ -754,12 +799,12 @@ def test_sumspay_collection_error_captures_metadata_without_logging_bearer(
             return Response(status_code, {
                 'type': 'provider_error',
                 'code': error_code,
-                'message': 'Rejected Bearer test-access-token',
+                'message': 'Rejected Bearer sp_test_sk_test-only-key',
                 'request_id': 'request-789',
             })
 
-    service = SumsPayCollectionsService(OAuth(), session=Session())
-    with pytest.raises(SumsPayHTTPError) as error:
+    service = SumsPayCollectionsService(session=Session())
+    with pytest.raises(SumsPayAuthError) as error:
         service.initiate_payment(
             amount_minor=150000,
             phone='254712345678',
@@ -772,7 +817,7 @@ def test_sumspay_collection_error_captures_metadata_without_logging_bearer(
     assert error.value.error_code == error_code
     assert error.value.request_id == 'request-789'
     assert error.value.provider_message == 'Rejected Bearer [REDACTED]'
-    assert 'test-access-token' not in str(error.value)
+    assert 'sp_test_sk_test-only-key' not in str(error.value)
 
 
 def test_sumspay_collection_timeout_retries_with_same_idempotency_key(monkeypatch):
@@ -793,13 +838,6 @@ def test_sumspay_collection_timeout_retries_with_same_idempotency_key(monkeypatc
                 'prefixes': [{'from': '0700', 'to': '0729', 'network': 'mpesa'}],
             }
 
-    class OAuth:
-        def validate_configuration(self):
-            return load_sumspay_configuration()
-
-        def get_access_token(self):
-            return 'test-access-token'
-
     class Session:
         def __init__(self):
             self.posts = []
@@ -813,7 +851,7 @@ def test_sumspay_collection_timeout_retries_with_same_idempotency_key(monkeypatc
 
     session = Session()
     service = SumsPayCollectionsService(
-        OAuth(), session=session, sleeper=lambda _delay: None,
+        session=session, sleeper=lambda _delay: None,
     )
     with pytest.raises(SumsPayHTTPError) as error:
         service.initiate_payment(
@@ -839,7 +877,6 @@ def _signed_sumspay_webhook(payload, secret='test-webhook-secret'):
     return raw_body, f't={timestamp},v1={signature}'
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_rejects_invalid_signature(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -856,7 +893,6 @@ def test_sumspay_webhook_rejects_invalid_signature(monkeypatch):
         assert SumsPayWebhookEvent.query.count() == 0
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_missing_secret_fails_closed_and_logs_no_secret(caplog, monkeypatch):
     def missing_secret():
         raise SumsPayConfigurationError(
@@ -884,7 +920,6 @@ def test_sumspay_webhook_missing_secret_fails_closed_and_logs_no_secret(caplog, 
     assert 'test-only-secret' not in caplog.text
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_rejects_wrong_secret_missing_header_and_modified_body(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'configured-test-secret')
     app = create_app()
@@ -951,7 +986,6 @@ def test_sumspay_webhook_signature_accepts_rotation_signatures_and_rejects_stale
     )
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_processes_success_idempotently(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -1005,7 +1039,6 @@ def test_sumspay_webhook_processes_success_idempotently(monkeypatch):
         ).count() == 1
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_handles_failed_late_success_expiry_and_reversal(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -1078,7 +1111,6 @@ def test_sumspay_webhook_handles_failed_late_success_expiry_and_reversal(monkeyp
         ).one().processing_status == 'IGNORED_OUT_OF_ORDER'
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_webhook_rolls_back_when_database_commit_fails(monkeypatch):
     monkeypatch.setenv('SUMSPAY_WEBHOOK_SECRET', 'test-webhook-secret')
     app = create_app()
@@ -1126,7 +1158,6 @@ def test_sumspay_webhook_rolls_back_when_database_commit_fails(monkeypatch):
         ).one().internal_status == 'CREATED'
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_status_requires_customer_authentication():
     app = create_app()
     with app.app_context():
@@ -1233,6 +1264,42 @@ def test_guest_sumspay_initiate_uses_payment_service_and_reuses_active_attempt(m
         assert attempt.amount == 1500
 
 
+def test_guest_sumspay_initiate_rejects_phone_not_matching_order(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        order = Order(
+            order_number='SUMSPAY-GUEST-PHONE-MISMATCH',
+            customer_phone='254712345678',
+            total=1500,
+            order_status='PENDING_CONFIRMATION',
+            payment_status='PENDING',
+        )
+        db.session.add(order)
+        db.session.commit()
+        order_id = order.id
+
+    calls = []
+
+    def initiate_payment(**kwargs):
+        calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(
+        payment_routes.sumspay_collections,
+        'initiate_payment',
+        initiate_payment,
+    )
+    response = app.test_client().post(
+        '/api/payments/sumspay/initiate',
+        json={'order_id': order_id, 'phone': '254722222222'},
+    )
+
+    assert response.status_code == 403
+    assert calls == []
+    with app.app_context():
+        assert SumsPayPaymentAttempt.query.filter_by(order_id=order_id).count() == 0
+
+
 def test_guest_sumspay_initiate_returns_configuration_error_without_500(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1265,7 +1332,7 @@ def test_guest_sumspay_initiate_returns_configuration_error_without_500(monkeypa
         assert attempt.failure_code == 'CONFIGURATION_ERROR'
 
 
-def test_guest_sumspay_oauth_failure_logs_provider_details_and_keeps_order_pending(
+def test_guest_sumspay_api_key_failure_logs_provider_details_and_keeps_order_pending(
     monkeypatch, caplog,
 ):
     app = create_app()
@@ -1283,11 +1350,11 @@ def test_guest_sumspay_oauth_failure_logs_provider_details_and_keeps_order_pendi
 
     def reject_payment(**_kwargs):
         raise SumsPayAuthError(
-            'SumsPay rejected the configured credentials.',
+            'SumsPay rejected the configured API key.',
             status_code=401,
-            error_type='invalid_client',
-            error_code='invalid_client',
-            provider_message='Invalid consumer key or secret.',
+            error_type='authentication_error',
+            error_code='invalid_api_key',
+            provider_message='Invalid API key.',
             request_id='request-456',
         )
 
@@ -1304,17 +1371,16 @@ def test_guest_sumspay_oauth_failure_logs_provider_details_and_keeps_order_pendi
 
     assert response.status_code == 502
     assert 'provider_http_status=401' in caplog.text
-    assert 'error_code=invalid_client' in caplog.text
+    assert 'error_code=invalid_api_key' in caplog.text
     assert 'request_id=request-456' in caplog.text
     with app.app_context():
         order = db.session.get(Order, order_id)
         attempt = SumsPayPaymentAttempt.query.filter_by(order_id=order_id).one()
         assert order.payment_status == 'PENDING'
         assert order.order_status == 'PENDING_CONFIRMATION'
-        assert attempt.failure_code == 'AUTHENTICATION_FAILED'
+        assert attempt.failure_code == 'INVALID_API_KEY'
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_stk_push_is_idempotent_per_active_order(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1374,7 +1440,6 @@ def test_sumspay_stk_push_is_idempotent_per_active_order(monkeypatch):
         assert order.payment_status == 'PENDING'
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_failed_attempt_retries_with_a_new_collection_reference(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1432,7 +1497,6 @@ def test_sumspay_failed_attempt_retries_with_a_new_collection_reference(monkeypa
         assert db.session.get(Order, order_id).payment_status == 'PENDING'
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_amount_mismatch_never_marks_order_paid(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1475,7 +1539,6 @@ def test_sumspay_amount_mismatch_never_marks_order_paid(monkeypatch):
         assert OrderPaymentVerification.query.filter_by(order_id=order_id).count() == 0
 
 
-@pytest.mark.skip(reason='SumsPay payment endpoints are disabled pending provider verification.')
 def test_sumspay_status_polls_owner_order_and_reconciles_verified_amount(monkeypatch):
     app = create_app()
     with app.app_context():
@@ -1531,7 +1594,7 @@ def test_sumspay_status_polls_owner_order_and_reconciles_verified_amount(monkeyp
 
     assert first.status_code == 200
     assert first.get_json()['payment']['internal_status'] == 'SUCCESS'
-    assert first.get_json()['order_payment_status'] == 'PAID'
+    assert first.get_json()['payment_status'] == 'PAID'
     assert second.status_code == 200
     assert collections.calls == 1
     with app.app_context():
@@ -1539,6 +1602,56 @@ def test_sumspay_status_polls_owner_order_and_reconciles_verified_amount(monkeyp
             order_id=order_id,
             verification_source='sumspay_webhook',
         ).count() == 1
+
+
+def test_sumspay_status_scope_denial_identifies_collections_read(monkeypatch):
+    app = create_app()
+    with app.app_context():
+        customer = Customer(
+            full_name='Status scope customer',
+            phone='254712345678',
+            auth_token='sumspay-status-scope-token',
+        )
+        order = Order(
+            order_number='SUMSPAY-STATUS-SCOPE',
+            customer_phone='254712345678',
+            total=1500,
+        )
+        db.session.add_all([customer, order])
+        db.session.flush()
+        db.session.add(SumsPayPaymentAttempt(
+            order_id=order.id,
+            provider_payment_id='collection-status-scope',
+            provider_reference=f'ORDER-{order.id}-1',
+            source_ref=str(uuid4()),
+            idempotency_key=str(uuid4()),
+            amount=1500,
+            phone_masked='254****678',
+            internal_status='PENDING',
+        ))
+        db.session.commit()
+        order_id = order.id
+
+    class Collections:
+        def get_payment_status(self, _collection_id):
+            raise SumsPayAuthError(
+                'SumsPay denied this API request.',
+                status_code=403,
+                error_code='scope_denied',
+            )
+
+    monkeypatch.setattr(payment_routes, 'sumspay_collections', Collections())
+    response = app.test_client().get(
+        f'/api/payments/sumspay/orders/{order_id}/status',
+        headers={'Authorization': 'Bearer sumspay-status-scope-token'},
+    )
+
+    assert response.status_code == 502
+    assert response.get_json() == {
+        'error': 'The SumsPay API key is missing the required collections:read permission.',
+    }
+    with app.app_context():
+        assert db.session.get(Order, order_id).payment_status == 'PENDING'
 
 
 def test_public_deals_uses_only_active_admin_offers_not_legacy_deals():

@@ -2,9 +2,9 @@ import hashlib
 import hmac
 import os
 import re
-import threading
 import time
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 from urllib.parse import urlparse
 from uuid import UUID
@@ -66,6 +66,7 @@ class SumsPayProviderError(Exception):
         error_code=None,
         provider_message=None,
         request_id=None,
+        retry_after=None,
     ):
         super().__init__(message)
         self.status_code = status_code
@@ -74,6 +75,7 @@ class SumsPayProviderError(Exception):
         self.error_code = error_code
         self.provider_message = provider_message
         self.request_id = request_id
+        self.retry_after = retry_after
 
 
 class SumsPayAuthError(SumsPayProviderError):
@@ -100,7 +102,7 @@ def _safe_provider_text(value, *, sensitive_values=(), limit=300, identifier=Fal
     text = re.sub(r'(?i)\bBearer\s+[^\s,;]+', 'Bearer [REDACTED]', text)
     text = re.sub(r'(?i)\bBasic\s+[^\s,;]+', 'Basic [REDACTED]', text)
     text = re.sub(
-        r'(?i)\b(authorization|access_token|consumer_secret|password)'
+        r'(?i)\b(authorization|access_token|api_key|consumer_secret|password)'
         r'(\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)',
         r'\1\2[REDACTED]',
         text,
@@ -141,6 +143,18 @@ def _provider_error_details(response, *, sensitive_values=()):
         or error_details.get('message')
     )
     request_id = payload.get('request_id') or payload.get('requestId')
+    retry_after = getattr(response, 'headers', {}).get('Retry-After')
+    if isinstance(retry_after, str):
+        retry_after = retry_after.strip()
+        if not retry_after or len(retry_after) > 100 or '\r' in retry_after or '\n' in retry_after:
+            retry_after = None
+        elif not retry_after.isdigit():
+            try:
+                parsedate_to_datetime(retry_after)
+            except (TypeError, ValueError, OverflowError):
+                retry_after = None
+    else:
+        retry_after = None
     details.update({
         'error_type': _safe_provider_text(
             error_type, sensitive_values=sensitive_values, limit=80, identifier=True,
@@ -154,66 +168,59 @@ def _provider_error_details(response, *, sensitive_values=()):
         'request_id': _safe_provider_text(
             request_id, sensitive_values=sensitive_values, limit=100, identifier=True,
         ),
+        'retry_after': retry_after,
     })
     return details
+
+
+def _raise_provider_error(response, operation, *, sensitive_values=()):
+    details = _provider_error_details(
+        response,
+        sensitive_values=sensitive_values,
+    )
+    status_code = details.get('status_code')
+    error_code = (details.get('error_code') or '').lower()
+    if status_code in {401, 403}:
+        messages = {
+            'invalid_api_key': 'SumsPay rejected the configured API key.',
+            'address_needed': 'SumsPay rejected the request because the server address is not allowlisted.',
+            'scope_denied': 'The configured SumsPay API key does not have permission for this operation.',
+        }
+        raise SumsPayAuthError(
+            messages.get(error_code, 'SumsPay denied this API request.'),
+            **details,
+        )
+
+    details.pop('status_code', None)
+    raise SumsPayHTTPError(
+        status_code,
+        f'SumsPay {operation} failed (HTTP {status_code}).',
+        provider_status_code=status_code,
+        **details,
+    )
 
 
 @dataclass(frozen=True)
 class SumsPayConfiguration:
     environment: str
     base_url: str
-    consumer_key: str = field(repr=False)
-    consumer_secret: str = field(repr=False)
+    api_key: str = field(repr=False)
     wallet_number: str = field(default='', repr=False)
     webhook_secret: str = field(default='', repr=False)
-
-
-class AccessTokenCache:
-    def __init__(self, clock=None):
-        self._clock = clock or time.monotonic
-        self._lock = threading.Lock()
-        self._token = None
-        self._expires_at = 0.0
-
-    def get(self):
-        with self._lock:
-            if not self._token or self._clock() >= self._expires_at:
-                self._token = None
-                self._expires_at = 0.0
-                return None
-            return self._token
-
-    def store(self, token, expires_at):
-        if not isinstance(token, str) or not token.strip():
-            raise ValueError('An access token is required.')
-        if not isinstance(expires_at, (int, float)) or expires_at <= self._clock():
-            raise ValueError('The token expiration must be in the future.')
-        with self._lock:
-            self._token = token.strip()
-            self._expires_at = float(expires_at)
-
-    def clear(self):
-        with self._lock:
-            self._token = None
-            self._expires_at = 0.0
 
 
 def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
     values = os.environ if environ is None else environ
     environment = str(values.get('SUMSPAY_ENVIRONMENT', '')).strip().lower()
     base_url = str(values.get('SUMSPAY_BASE_URL', '')).strip().rstrip('/')
-    consumer_key = _read_sumspay_credential('SUMSPAY_CONSUMER_KEY', values)
-    consumer_secret = _read_sumspay_credential(
-        'SUMSPAY_CONSUMER_SECRET', values
-    )
+    api_key = _read_sumspay_credential('SUMSPAY_API_KEY', values)
     wallet_number = str(values.get('SUMSPAY_WALLET_NUMBER', '')).strip()
     webhook_secret = _read_sumspay_webhook_secret(values)
 
     required = {
         'SUMSPAY_ENVIRONMENT': environment,
         'SUMSPAY_BASE_URL': base_url,
-        'SUMSPAY_CONSUMER_KEY': consumer_key,
-        'SUMSPAY_CONSUMER_SECRET': consumer_secret,
+        'SUMSPAY_API_KEY': api_key,
     }
     if require_payment_settings:
         required.update({
@@ -224,157 +231,67 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
         raise SumsPayConfigurationError(
             'SumsPay configuration is incomplete. Missing: ' + ', '.join(missing) + '.'
         )
-    if environment not in {'sandbox', 'production'}:
+    if environment not in {'test', 'sandbox', 'production'}:
         raise SumsPayConfigurationError(
-            'SUMSPAY_ENVIRONMENT must be sandbox or production.'
+            'SUMSPAY_ENVIRONMENT must be test, sandbox, or production.'
         )
-    if consumer_key.lower().startswith(('sp_live_', 'sp_test_')):
+    if api_key.startswith(('sp_live_at_', 'sp_test_at_')):
         raise SumsPayConfigurationError(
-            'SUMSPAY_CONSUMER_KEY must be the OAuth consumer key, not a bearer API key.'
+            'SUMSPAY_API_KEY must be a combined secret key, not an access token.'
+        )
+    expected_prefix = (
+        'sp_live_sk_' if environment == 'production' else 'sp_test_sk_'
+    )
+    if not api_key.startswith(expected_prefix):
+        raise SumsPayConfigurationError(
+            'SUMSPAY_API_KEY must be a combined secret key matching SUMSPAY_ENVIRONMENT.'
         )
 
     parsed_url = urlparse(base_url)
+    try:
+        base_url_port = parsed_url.port
+    except ValueError as error:
+        raise SumsPayConfigurationError(
+            'SUMSPAY_BASE_URL must be https://pay-api.sumspos.com.'
+        ) from error
     if (
         parsed_url.scheme != 'https'
-        or not parsed_url.hostname
+        or parsed_url.hostname != 'pay-api.sumspos.com'
         or parsed_url.username
         or parsed_url.password
+        or base_url_port
+        or parsed_url.path
+        or parsed_url.query
+        or parsed_url.fragment
     ):
         raise SumsPayConfigurationError(
-            'SUMSPAY_BASE_URL must be an HTTPS URL supplied by official SumsPay documentation.'
+            'SUMSPAY_BASE_URL must be https://pay-api.sumspos.com.'
         )
 
     return SumsPayConfiguration(
         environment=environment,
         base_url=base_url,
-        consumer_key=consumer_key,
-        consumer_secret=consumer_secret,
+        api_key=api_key,
         wallet_number=wallet_number,
         webhook_secret=webhook_secret,
     )
 
 
-class SumsPayOAuthClient:
-    """OAuth client for the documented SumsPay client-credentials flow."""
-
-    def __init__(self, session=None, clock=None, token_cache=None):
-        self.session = session or requests.Session()
-        self.clock = clock or time.monotonic
-        self.token_cache = token_cache or AccessTokenCache(clock=self.clock)
-        self._request_lock = threading.Lock()
+class SumsPayAPIKeyClient:
+    """Loads the combined secret key for direct server-to-server Bearer auth."""
 
     def validate_configuration(self):
         return load_sumspay_configuration(require_payment_settings=False)
 
-    def get_access_token(self):
-        configuration = self.validate_configuration()
-        with self._request_lock:
-            cached_token = self.token_cache.get()
-            if cached_token:
-                return cached_token
-            try:
-                response = self.session.post(
-                    f'{configuration.base_url}/v1/oauth/token',
-                    auth=(configuration.consumer_key, configuration.consumer_secret),
-                    data={'grant_type': 'client_credentials'},
-                    headers={'Accept': 'application/json'},
-                    timeout=(5, 10),
-                    allow_redirects=False,
-                )
-            except requests.Timeout as error:
-                raise SumsPayHTTPError(
-                    503, 'SumsPay authentication timed out.'
-                ) from error
-            except requests.RequestException as error:
-                raise SumsPayHTTPError(
-                    502, 'SumsPay authentication is temporarily unavailable.'
-                ) from error
-
-            provider_details = _provider_error_details(
-                response,
-                sensitive_values=(
-                    configuration.consumer_key,
-                    configuration.consumer_secret,
-                ),
-            )
-            if response.status_code == 401:
-                raise SumsPayAuthError(
-                    'SumsPay rejected the configured credentials.',
-                    **provider_details,
-                )
-            if response.status_code == 429:
-                raise SumsPayHTTPError(
-                    429,
-                    'SumsPay authentication is rate limited.',
-                    provider_status_code=response.status_code,
-                    **{
-                        key: value for key, value in provider_details.items()
-                        if key != 'status_code'
-                    },
-                )
-            if response.status_code >= 500:
-                raise SumsPayHTTPError(
-                    response.status_code,
-                    'SumsPay authentication is temporarily unavailable.',
-                    provider_status_code=response.status_code,
-                    **{
-                        key: value for key, value in provider_details.items()
-                        if key != 'status_code'
-                    },
-                )
-            if response.status_code >= 400:
-                raise SumsPayAuthError(
-                    f'SumsPay rejected the token request (HTTP {response.status_code}).',
-                    **provider_details,
-                )
-
-            try:
-                payload = response.json()
-            except (TypeError, ValueError) as error:
-                raise SumsPayAuthError(
-                    'SumsPay returned an invalid authentication response.'
-                ) from error
-            if not isinstance(payload, dict):
-                raise SumsPayAuthError(
-                    'SumsPay returned an invalid authentication response.'
-                )
-
-            access_token = payload.get('access_token')
-            token_type = payload.get('token_type')
-            expires_in = payload.get('expires_in')
-            if not isinstance(access_token, str) or not access_token.strip():
-                raise SumsPayAuthError(
-                    'SumsPay authentication response omitted an access token.'
-                )
-            if not isinstance(token_type, str) or token_type.lower() != 'bearer':
-                raise SumsPayAuthError(
-                    'SumsPay returned an unsupported authentication token type.'
-                )
-            if (
-                isinstance(expires_in, bool)
-                or not isinstance(expires_in, (int, float))
-                or expires_in <= 0
-            ):
-                raise SumsPayAuthError(
-                    'SumsPay authentication response omitted token expiration.'
-                )
-
-            refresh_skew = min(60.0, float(expires_in) * 0.10)
-            self.token_cache.store(
-                access_token,
-                self.clock() + max(0.1, float(expires_in) - refresh_skew),
-            )
-            return access_token.strip()
-
-    def clear_access_token(self):
-        self.token_cache.clear()
+    def get_api_key(self):
+        return self.validate_configuration().api_key
 
 
 class SumsPayCollectionsService:
     """Documented SumsPay M-Pesa collections API."""
 
-    def __init__(self, oauth_client=None, session=None, sleeper=None):
-        self.oauth_client = oauth_client or SumsPayOAuthClient()
+    def __init__(self, api_key_client=None, session=None, sleeper=None):
+        self.api_key_client = api_key_client or SumsPayAPIKeyClient()
         self.session = session or requests.Session()
         self.sleeper = sleeper or time.sleep
 
@@ -398,18 +315,12 @@ class SumsPayCollectionsService:
     def _request_headers(self, idempotency_key=None):
         headers = {
             'Accept': 'application/json',
-            'Authorization': f'Bearer {self.oauth_client.get_access_token()}',
+            'Authorization': f'Bearer {self.api_key_client.get_api_key()}',
         }
         if idempotency_key:
             headers['Idempotency-Key'] = idempotency_key
             headers['Content-Type'] = 'application/json'
         return headers
-
-    @staticmethod
-    def _bearer_token(headers):
-        authorization = headers.get('Authorization', '')
-        prefix = 'Bearer '
-        return authorization[len(prefix):] if authorization.startswith(prefix) else ''
 
     def initiate_payment(
         self,
@@ -466,7 +377,6 @@ class SumsPayCollectionsService:
         }
         url = f'{configuration.base_url}/v1/collections'
         headers = self._request_headers(idempotency_key)
-        self.validate_mpesa_network(phone)
 
         for attempt in range(2):
             try:
@@ -494,22 +404,12 @@ class SumsPayCollectionsService:
                 self.sleeper(0.25)
                 continue
             if response.status_code not in {200, 201}:
-                provider_details = _provider_error_details(
+                _raise_provider_error(
                     response,
                     sensitive_values=(
-                        configuration.consumer_key,
-                        configuration.consumer_secret,
-                        self._bearer_token(headers),
+                        configuration.api_key,
                     ),
-                )
-                raise SumsPayHTTPError(
-                    response.status_code,
-                    f'SumsPay rejected the collection request (HTTP {response.status_code}).',
-                    provider_status_code=response.status_code,
-                    **{
-                        key: value for key, value in provider_details.items()
-                        if key != 'status_code'
-                    },
+                    operation='collection request',
                 )
 
             result = self._safe_response_payload(response)
@@ -538,7 +438,7 @@ class SumsPayCollectionsService:
         raise SumsPayHTTPError(503, 'SumsPay is temporarily unavailable.')
 
     def get_payment_status(self, provider_payment_id):
-        configuration = self.oauth_client.validate_configuration()
+        configuration = self.api_key_client.validate_configuration()
         if not isinstance(provider_payment_id, str) or not provider_payment_id.strip():
             raise ValueError('A SumsPay collection ID is required.')
         headers = self._request_headers()
@@ -556,22 +456,12 @@ class SumsPayCollectionsService:
                 502, 'SumsPay is temporarily unavailable.'
             ) from error
         if response.status_code != 200:
-            provider_details = _provider_error_details(
+            _raise_provider_error(
                 response,
                 sensitive_values=(
-                    configuration.consumer_key,
-                    configuration.consumer_secret,
-                    self._bearer_token(headers),
+                    configuration.api_key,
                 ),
-            )
-            raise SumsPayHTTPError(
-                response.status_code,
-                f'SumsPay status check failed (HTTP {response.status_code}).',
-                provider_status_code=response.status_code,
-                **{
-                    key: value for key, value in provider_details.items()
-                    if key != 'status_code'
-                },
+                operation='collection status request',
             )
 
         result = self._safe_response_payload(response)
@@ -599,7 +489,7 @@ class SumsPayCollectionsService:
         return result
 
     def validate_mpesa_network(self, phone):
-        configuration = self.oauth_client.validate_configuration()
+        configuration = self.api_key_client.validate_configuration()
         try:
             response = self.session.get(
                 f'{configuration.base_url}/v1/payment_networks',
@@ -614,9 +504,10 @@ class SumsPayCollectionsService:
                 502, 'SumsPay is temporarily unavailable.'
             ) from error
         if response.status_code != 200:
-            raise SumsPayHTTPError(
-                response.status_code,
-                f'SumsPay network check failed (HTTP {response.status_code}).',
+            _raise_provider_error(
+                response,
+                sensitive_values=(configuration.api_key,),
+                operation='payment network request',
             )
         result = self._safe_response_payload(response)
         networks = result.get('networks') if isinstance(result, dict) else None
@@ -651,8 +542,8 @@ class SumsPayCollectionsService:
         return mpesa
 
 
-sumspay_oauth = SumsPayOAuthClient()
-sumspay_collections = SumsPayCollectionsService(sumspay_oauth)
+sumspay_api_key = SumsPayAPIKeyClient()
+sumspay_collections = SumsPayCollectionsService(sumspay_api_key)
 
 
 def sumspay_collections_initiate_payment(*, amount_minor, phone, source_ref, collection_reference, idempotency_key):
