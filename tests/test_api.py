@@ -49,6 +49,7 @@ from app.sumspay import (
     verify_sumspay_webhook_signature,
 )
 from app.config import Config, _normalize_database_url, _postgres_engine_options
+import app.config as app_config
 from app.extensions import db
 from app.models import (
     AdminSetting,
@@ -175,6 +176,112 @@ def sumspay_test_configuration():
         'SUMSPAY_WALLET_NUMBER': '254700000000',
         'SUMSPAY_WEBHOOK_SECRET': 'test-webhook-secret',
     }
+
+
+def test_sumspay_startup_diagnostics_report_metadata_without_values(monkeypatch):
+    monkeypatch.setattr(app_config, '_IS_RENDER_RUNTIME', True)
+    monkeypatch.setenv('SUMSPAY_CONSUMER_KEY', 'diagnostic-key')
+    monkeypatch.setenv('SUMSPAY_CONSUMER_SECRET', 'diagnostic-secret')
+
+    diagnostics = app_config.sumspay_startup_diagnostics()
+
+    assert diagnostics['runtime'] == 'render'
+    assert diagnostics['credential_sources_match'] is True
+    assert diagnostics['consumer_key'] == {
+        'source': 'render_environment',
+        'present': True,
+        'length': len('diagnostic-key'),
+        'outer_whitespace': False,
+        'wrapped_in_quotes': False,
+    }
+    assert diagnostics['consumer_secret']['source'] == 'render_environment'
+    assert diagnostics['consumer_secret']['length'] == len('diagnostic-secret')
+    assert 'diagnostic-key' not in repr(diagnostics)
+    assert 'diagnostic-secret' not in repr(diagnostics)
+
+
+def test_render_diagnostics_do_not_fall_back_to_dotenv(monkeypatch):
+    monkeypatch.setattr(app_config, '_IS_RENDER_RUNTIME', True)
+    monkeypatch.delenv('SUMSPAY_CONSUMER_KEY', raising=False)
+    monkeypatch.delenv('SUMSPAY_CONSUMER_SECRET', raising=False)
+
+    diagnostics = app_config.sumspay_startup_diagnostics()
+
+    assert diagnostics['consumer_key']['source'] == 'missing'
+    assert diagnostics['consumer_key']['present'] is False
+    assert diagnostics['consumer_secret']['source'] == 'missing'
+    assert diagnostics['consumer_secret']['present'] is False
+    assert diagnostics['credential_sources_match'] is False
+
+
+def test_app_startup_logs_sumspay_diagnostics_without_credentials(
+    monkeypatch, caplog,
+):
+    key = 'startup-diagnostic-key'
+    secret = 'startup-diagnostic-secret'
+    monkeypatch.setenv('SUMSPAY_CONSUMER_KEY', key)
+    monkeypatch.setenv('SUMSPAY_CONSUMER_SECRET', secret)
+
+    with caplog.at_level('INFO'):
+        create_app()
+
+    assert 'SumsPay startup configuration diagnostics' in caplog.text
+    assert f"'length': {len(key)}" in caplog.text
+    assert f"'length': {len(secret)}" in caplog.text
+    assert key not in caplog.text
+    assert secret not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ('name', 'value', 'error_message'),
+    [
+        (
+            'SUMSPAY_CONSUMER_KEY',
+            ' diagnostic-key',
+            'surrounding whitespace',
+        ),
+        (
+            'SUMSPAY_CONSUMER_KEY',
+            '"diagnostic-key"',
+            'quotation marks',
+        ),
+        (
+            'SUMSPAY_CONSUMER_SECRET',
+            'diagnostic-secret ',
+            'surrounding whitespace',
+        ),
+        (
+            'SUMSPAY_CONSUMER_SECRET',
+            "'diagnostic-secret'",
+            'quotation marks',
+        ),
+    ],
+)
+def test_sumspay_configuration_rejects_credential_whitespace_and_quotes(
+    name, value, error_message,
+):
+    configuration = sumspay_test_configuration()
+    configuration[name] = value
+
+    with pytest.raises(SumsPayConfigurationError, match=error_message):
+        load_sumspay_configuration(configuration)
+
+
+def test_sumspay_configuration_does_not_accept_legacy_credential_names():
+    configuration = {
+        'SUMSPAY_ENVIRONMENT': 'production',
+        'SUMSPAY_BASE_URL': 'https://pay-api.sumspos.com',
+        'SUMS_PAY_CONSUMER_KEY': 'legacy-key',
+        'SUMS_PAY_CONSUMER_SECRET': 'legacy-secret',
+        'SUMSPAY_API_KEY': 'legacy-api-key',
+        'SUMSPAY_WALLET_NUMBER': 'wallet',
+    }
+
+    with pytest.raises(
+        SumsPayConfigurationError,
+        match='SUMSPAY_CONSUMER_KEY, SUMSPAY_CONSUMER_SECRET',
+    ):
+        load_sumspay_configuration(configuration)
 
 
 def test_sumspay_configuration_requires_all_backend_settings():

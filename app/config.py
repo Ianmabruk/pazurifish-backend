@@ -1,9 +1,103 @@
 import os
+from pathlib import Path
 from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
-load_dotenv()
+
+_SUMSPAY_ENV_KEYS = (
+    'SUMSPAY_ENVIRONMENT',
+    'SUMSPAY_BASE_URL',
+    'SUMSPAY_CONSUMER_KEY',
+    'SUMSPAY_CONSUMER_SECRET',
+    'SUMSPAY_WALLET_NUMBER',
+    'SUMSPAY_WEBHOOK_SECRET',
+)
+_RENDER_ENV_MARKERS = (
+    'RENDER',
+    'RENDER_SERVICE_ID',
+    'RENDER_INSTANCE_ID',
+    'RENDER_GIT_COMMIT',
+)
+_BACKEND_DOTENV_PATH = Path(__file__).resolve().parents[1] / '.env'
+
+
+def _is_render_runtime(environ=None):
+    values = os.environ if environ is None else environ
+    return (
+        Path('/opt/render/project').is_dir()
+        or any(values.get(name) for name in _RENDER_ENV_MARKERS)
+    )
+
+
+_IS_RENDER_RUNTIME = _is_render_runtime()
+_LOCAL_DOTENV_VALUES = {}
+if not _IS_RENDER_RUNTIME:
+    if _BACKEND_DOTENV_PATH.is_file():
+        _LOCAL_DOTENV_VALUES = dotenv_values(_BACKEND_DOTENV_PATH)
+    load_dotenv(dotenv_path=_BACKEND_DOTENV_PATH, override=False)
+    for _name in _SUMSPAY_ENV_KEYS:
+        _value = _LOCAL_DOTENV_VALUES.get(_name)
+        if _value is not None:
+            os.environ[_name] = _value
+
+
+def _sumspay_value_source(name):
+    if _IS_RENDER_RUNTIME:
+        return 'render_environment' if name in os.environ else 'missing'
+    if (
+        name in _LOCAL_DOTENV_VALUES
+        and _LOCAL_DOTENV_VALUES[name] is not None
+        and os.environ.get(name) == _LOCAL_DOTENV_VALUES[name]
+    ):
+        return 'backend_dotenv'
+    return 'process_environment' if name in os.environ else 'missing'
+
+
+def sumspay_startup_diagnostics():
+    credential_details = {}
+    for label, name in (
+        ('consumer_key', 'SUMSPAY_CONSUMER_KEY'),
+        ('consumer_secret', 'SUMSPAY_CONSUMER_SECRET'),
+    ):
+        value = os.environ.get(name, '')
+        wrapped_in_quotes = (
+            len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in {'"', "'"}
+        )
+        credential_details[label] = {
+            'source': _sumspay_value_source(name),
+            'present': bool(value),
+            'length': len(value),
+            'outer_whitespace': value != value.strip(),
+            'wrapped_in_quotes': wrapped_in_quotes,
+        }
+
+    mode = os.environ.get('SUMSPAY_ENVIRONMENT', '').strip().lower()
+    base_url_host = urlparse(os.environ.get('SUMSPAY_BASE_URL', '')).hostname
+    host = (base_url_host or '').lower()
+    return {
+        'runtime': 'render' if _IS_RENDER_RUNTIME else 'local',
+        'mode': mode or 'missing',
+        'mode_source': _sumspay_value_source('SUMSPAY_ENVIRONMENT'),
+        'base_url_host': base_url_host or 'missing',
+        'base_url_source': _sumspay_value_source('SUMSPAY_BASE_URL'),
+        'mode_url_mismatch': (
+            (mode == 'production' and ('sandbox' in host or 'test' in host))
+            or (mode == 'sandbox' and host == 'pay-api.sumspos.com')
+        ),
+        'credential_sources_match': (
+            credential_details['consumer_key']['source']
+            == credential_details['consumer_secret']['source']
+            and credential_details['consumer_key']['present']
+            and credential_details['consumer_secret']['present']
+        ),
+        'consumer_key_is_bearer_key': os.environ.get(
+            'SUMSPAY_CONSUMER_KEY', ''
+        ).lower().startswith(('sp_live_', 'sp_test_')),
+        **credential_details,
+    }
 
 
 def _normalize_database_url(database_url):
