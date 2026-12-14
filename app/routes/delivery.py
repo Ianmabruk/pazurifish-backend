@@ -1,3 +1,5 @@
+import math
+
 from flask import Blueprint, jsonify, request
 
 from app.extensions import db
@@ -173,12 +175,18 @@ def delivery_calculate():
     )
     
     return jsonify({
-        'success': True,
+        'success': result.within_max_radius,
         'distance_km': result.distance_km,
         'distance_miles': result.distance_miles,
         'zone_number': result.zone_number,
         'delivery_fee': result.delivery_fee,
         'currency': result.currency,
+        'within_max_radius': result.within_max_radius,
+        'max_radius_miles': result.max_radius_miles,
+        'error': (
+            None if result.within_max_radius
+            else f'Delivery location is outside the current delivery area (max {result.max_radius_miles:g} miles from shop).'
+        ),
         'shop_coordinates': {
             'latitude': result.shop_coordinates.latitude,
             'longitude': result.shop_coordinates.longitude,
@@ -461,6 +469,22 @@ def admin_update_circular_config():
         else:
             setting = AdminSetting(key='delivery_zone_price_per_interval', value=str(price))
             db.session.add(setting)
+
+    if 'max_radius_miles' in payload:
+        try:
+            max_radius = float(payload.get('max_radius_miles'))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Maximum radius must be a valid number.'}), 400
+        if not math.isfinite(max_radius) or max_radius <= 0:
+            return jsonify({'error': 'Maximum radius must be positive.'}), 400
+        setting = AdminSetting.query.filter_by(key='delivery_zone_max_radius_miles').first()
+        if setting:
+            setting.value = str(max_radius)
+        else:
+            db.session.add(AdminSetting(
+                key='delivery_zone_max_radius_miles',
+                value=str(max_radius),
+            ))
     
     if 'shop_latitude' in payload:
         try:
@@ -533,6 +557,8 @@ def admin_test_distance():
         'zone_number': result.zone_number,
         'delivery_fee': result.delivery_fee,
         'currency': result.currency,
+        'within_max_radius': result.within_max_radius,
+        'max_radius_miles': result.max_radius_miles,
         'shop_coordinates': {
             'latitude': result.shop_coordinates.latitude,
             'longitude': result.shop_coordinates.longitude,

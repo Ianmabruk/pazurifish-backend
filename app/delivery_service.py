@@ -35,6 +35,8 @@ class DeliveryZoneResult:
     delivery_fee: int
     currency: str
     shop_coordinates: ShopCoordinates
+    within_max_radius: bool
+    max_radius_miles: float
     destination_name: str = ""
     destination_address: str = ""
 
@@ -79,6 +81,7 @@ def get_delivery_config() -> dict:
     return {
         'interval_miles': get_float('delivery_zone_interval_miles', 2.0),
         'price_per_interval': get_int('delivery_zone_price_per_interval', 100),
+        'max_radius_miles': get_float('delivery_zone_max_radius_miles', 12.0),
     }
 
 
@@ -238,6 +241,7 @@ def calculate_delivery_zone(
     
     interval_miles = config['interval_miles']
     price_per_interval = config['price_per_interval']
+    max_radius_miles = config['max_radius_miles']
     
     # Calculate zone: CEIL(distance_miles / interval_miles)
     # Zone 1: 0-2 miles, Zone 2: 2-4 miles, etc.
@@ -258,6 +262,8 @@ def calculate_delivery_zone(
         shop_coordinates=shop,
         destination_name=destination_name,
         destination_address=destination_address,
+        within_max_radius=distance_miles <= max_radius_miles,
+        max_radius_miles=max_radius_miles,
     )
 
 

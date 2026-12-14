@@ -31,6 +31,7 @@ from app.category_names import (
     reconcile_approved_categories,
 )
 import app.business_reset as business_reset
+import app.delivery_service as delivery_service
 import app.order_notifications as order_notifications
 import app.routes.orders as order_routes
 import app.routes.payments as payment_routes
@@ -1822,6 +1823,65 @@ def test_order_uses_destination_fee_and_rejects_unrecognized_location():
     invalid = create_order(client, payload)
     assert invalid.status_code == 400
     assert 'landmark' in invalid.get_json()['error'].lower()
+
+
+def test_gps_order_rejects_locations_beyond_configured_radius(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    monkeypatch.setattr(order_routes, 'business_hours_status', lambda: {
+        'is_open': True,
+        'can_order': True,
+        'next_open_at': None,
+    })
+    monkeypatch.setattr(
+        delivery_service,
+        'get_shop_coordinates',
+        lambda: delivery_service.ShopCoordinates(0, 0, 'Test shop'),
+    )
+    monkeypatch.setattr(delivery_service, 'get_delivery_config', lambda: {
+        'interval_miles': 2.0,
+        'price_per_interval': 100,
+        'max_radius_miles': 12.0,
+    })
+    monkeypatch.setattr(
+        delivery_service,
+        'get_driving_distance_km',
+        lambda *_args: 11.9 * delivery_service.MILES_TO_KM,
+    )
+
+    in_range = client.post('/api/delivery/calculate', json={
+        'latitude': 1,
+        'longitude': 2,
+    })
+    assert in_range.status_code == 200
+    assert in_range.get_json()['success'] is True
+    assert in_range.get_json()['within_max_radius'] is True
+
+    monkeypatch.setattr(
+        delivery_service,
+        'get_driving_distance_km',
+        lambda *_args: 13 * delivery_service.MILES_TO_KM,
+    )
+
+    delivery_response = client.post('/api/delivery/calculate', json={
+        'latitude': 1,
+        'longitude': 2,
+    })
+    assert delivery_response.status_code == 200
+    assert delivery_response.get_json()['success'] is False
+    assert delivery_response.get_json()['max_radius_miles'] == 12.0
+
+    response = create_order(client, {
+        'items': [{'product_id': 1, 'quantity': 1}],
+        'latitude': 1,
+        'longitude': 2,
+        'customer': {'name': 'Jane Doe', 'phone': '+254700000001'},
+    })
+
+    assert response.status_code == 400
+    assert response.get_json()['max_radius_miles'] == 12.0
+    with app.app_context():
+        assert Order.query.count() == 0
 
 
 def test_hero_and_offer_endpoints_expose_content():
