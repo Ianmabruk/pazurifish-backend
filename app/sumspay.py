@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -33,14 +34,107 @@ def load_sumspay_webhook_secret(environ=None):
     return secret
 
 
-class SumsPayAuthError(Exception):
-    pass
-
-
-class SumsPayHTTPError(Exception):
-    def __init__(self, status_code, message):
+class SumsPayProviderError(Exception):
+    def __init__(
+        self,
+        message,
+        *,
+        status_code=None,
+        provider_status_code=None,
+        error_type=None,
+        error_code=None,
+        provider_message=None,
+        request_id=None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.provider_status_code = provider_status_code
+        self.error_type = error_type
+        self.error_code = error_code
+        self.provider_message = provider_message
+        self.request_id = request_id
+
+
+class SumsPayAuthError(SumsPayProviderError):
+    def __init__(self, message, **provider_details):
+        provider_details.setdefault(
+            'provider_status_code', provider_details.get('status_code')
+        )
+        super().__init__(message, **provider_details)
+
+
+class SumsPayHTTPError(SumsPayProviderError):
+    def __init__(self, status_code, message, **provider_details):
+        super().__init__(message, status_code=status_code, **provider_details)
+
+
+def _safe_provider_text(value, *, sensitive_values=(), limit=300, identifier=False):
+    if not isinstance(value, str):
+        return None
+
+    text = value.strip()
+    for sensitive_value in sensitive_values:
+        if isinstance(sensitive_value, str) and sensitive_value:
+            text = text.replace(sensitive_value, '[REDACTED]')
+    text = re.sub(r'(?i)\bBearer\s+[^\s,;]+', 'Bearer [REDACTED]', text)
+    text = re.sub(r'(?i)\bBasic\s+[^\s,;]+', 'Basic [REDACTED]', text)
+    text = re.sub(
+        r'(?i)\b(authorization|access_token|consumer_secret|password)'
+        r'(\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)',
+        r'\1\2[REDACTED]',
+        text,
+    )
+    text = ' '.join(text.split())
+    if identifier:
+        text = re.sub(r'[^A-Za-z0-9._:-]', '', text)
+    return text[:limit] or None
+
+
+def _provider_error_details(response, *, sensitive_values=()):
+    details = {'status_code': getattr(response, 'status_code', None)}
+    try:
+        payload = response.json()
+    except (AttributeError, TypeError, ValueError):
+        payload = None
+    if not isinstance(payload, dict):
+        return details
+
+    error = payload.get('error')
+    error_details = error if isinstance(error, dict) else {}
+    error_type = (
+        payload.get('type')
+        or payload.get('error_type')
+        or error_details.get('type')
+        or (error if isinstance(error, str) else None)
+    )
+    error_code = (
+        payload.get('code')
+        or payload.get('error_code')
+        or error_details.get('code')
+        or (error if isinstance(error, str) else None)
+    )
+    provider_message = (
+        payload.get('message')
+        or payload.get('error_description')
+        or payload.get('description')
+        or error_details.get('message')
+    )
+    request_id = payload.get('request_id') or payload.get('requestId')
+    details.update({
+        'error_type': _safe_provider_text(
+            error_type, sensitive_values=sensitive_values, limit=80, identifier=True,
+        ),
+        'error_code': _safe_provider_text(
+            error_code, sensitive_values=sensitive_values, limit=80, identifier=True,
+        ),
+        'provider_message': _safe_provider_text(
+            provider_message, sensitive_values=sensitive_values,
+        ),
+        'request_id': _safe_provider_text(
+            request_id, sensitive_values=sensitive_values, limit=100, identifier=True,
+        ),
+    })
+    return details
 
 
 @dataclass(frozen=True)
@@ -173,18 +267,42 @@ class SumsPayOAuthClient:
                     502, 'SumsPay authentication is temporarily unavailable.'
                 ) from error
 
+            provider_details = _provider_error_details(
+                response,
+                sensitive_values=(
+                    configuration.consumer_key,
+                    configuration.consumer_secret,
+                ),
+            )
             if response.status_code == 401:
-                raise SumsPayAuthError('SumsPay rejected the configured credentials.')
+                raise SumsPayAuthError(
+                    'SumsPay rejected the configured credentials.',
+                    **provider_details,
+                )
             if response.status_code == 429:
-                raise SumsPayHTTPError(429, 'SumsPay authentication is rate limited.')
+                raise SumsPayHTTPError(
+                    429,
+                    'SumsPay authentication is rate limited.',
+                    provider_status_code=response.status_code,
+                    **{
+                        key: value for key, value in provider_details.items()
+                        if key != 'status_code'
+                    },
+                )
             if response.status_code >= 500:
                 raise SumsPayHTTPError(
                     response.status_code,
                     'SumsPay authentication is temporarily unavailable.',
+                    provider_status_code=response.status_code,
+                    **{
+                        key: value for key, value in provider_details.items()
+                        if key != 'status_code'
+                    },
                 )
             if response.status_code >= 400:
                 raise SumsPayAuthError(
-                    f'SumsPay rejected the token request (HTTP {response.status_code}).'
+                    f'SumsPay rejected the token request (HTTP {response.status_code}).',
+                    **provider_details,
                 )
 
             try:
@@ -263,6 +381,12 @@ class SumsPayCollectionsService:
             headers['Idempotency-Key'] = idempotency_key
             headers['Content-Type'] = 'application/json'
         return headers
+
+    @staticmethod
+    def _bearer_token(headers):
+        authorization = headers.get('Authorization', '')
+        prefix = 'Bearer '
+        return authorization[len(prefix):] if authorization.startswith(prefix) else ''
 
     def initiate_payment(
         self,
@@ -347,9 +471,22 @@ class SumsPayCollectionsService:
                 self.sleeper(0.25)
                 continue
             if response.status_code not in {200, 201}:
+                provider_details = _provider_error_details(
+                    response,
+                    sensitive_values=(
+                        configuration.consumer_key,
+                        configuration.consumer_secret,
+                        self._bearer_token(headers),
+                    ),
+                )
                 raise SumsPayHTTPError(
                     response.status_code,
                     f'SumsPay rejected the collection request (HTTP {response.status_code}).',
+                    provider_status_code=response.status_code,
+                    **{
+                        key: value for key, value in provider_details.items()
+                        if key != 'status_code'
+                    },
                 )
 
             result = self._safe_response_payload(response)
@@ -381,10 +518,11 @@ class SumsPayCollectionsService:
         configuration = self.oauth_client.validate_configuration()
         if not isinstance(provider_payment_id, str) or not provider_payment_id.strip():
             raise ValueError('A SumsPay collection ID is required.')
+        headers = self._request_headers()
         try:
             response = self.session.get(
                 f'{configuration.base_url}/v1/collections/{quote(provider_payment_id, safe="")}',
-                headers=self._request_headers(),
+                headers=headers,
                 timeout=(5, 10),
                 allow_redirects=False,
             )
@@ -395,9 +533,22 @@ class SumsPayCollectionsService:
                 502, 'SumsPay is temporarily unavailable.'
             ) from error
         if response.status_code != 200:
+            provider_details = _provider_error_details(
+                response,
+                sensitive_values=(
+                    configuration.consumer_key,
+                    configuration.consumer_secret,
+                    self._bearer_token(headers),
+                ),
+            )
             raise SumsPayHTTPError(
                 response.status_code,
                 f'SumsPay status check failed (HTTP {response.status_code}).',
+                provider_status_code=response.status_code,
+                **{
+                    key: value for key, value in provider_details.items()
+                    if key != 'status_code'
+                },
             )
 
         result = self._safe_response_payload(response)
