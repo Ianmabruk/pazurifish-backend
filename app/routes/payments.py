@@ -51,6 +51,19 @@ def _payment_response(payment, order, message=None):
     return jsonify(result)
 
 
+def _log_sumspay_provider_error(stage, error):
+    current_app.logger.error(
+        'SumsPay request failed: stage=%s provider_http_status=%s '
+        'error_type=%s error_code=%s request_id=%s message=%s',
+        stage,
+        error.provider_status_code or 'unknown',
+        error.error_type or 'unknown',
+        error.error_code or 'unknown',
+        error.request_id or 'unknown',
+        error.provider_message or str(error),
+    )
+
+
 def _payment_amount_due(order):
     paid = db.session.query(
         db.func.coalesce(db.func.sum(OrderPaymentVerification.amount), 0)
@@ -126,10 +139,7 @@ def _initiate_attempt(payment, phone):
         db.session.commit()
         return jsonify({'error': 'SumsPay is not configured for payments.'}), 503
     except SumsPayAuthError as error:
-        current_app.logger.error(
-            'SumsPay OAuth authentication failed: %s',
-            error,
-        )
+        _log_sumspay_provider_error('oauth', error)
         _provider_failure(
             payment, 'FAILED', 'AUTHENTICATION_FAILED',
             'SumsPay authentication failed.',
@@ -141,6 +151,7 @@ def _initiate_attempt(payment, phone):
         db.session.commit()
         return jsonify({'error': str(error)}), 400
     except SumsPayHTTPError as error:
+        _log_sumspay_provider_error('collection', error)
         if error.status_code == 409:
             _provider_failure(
                 payment, 'PROCESSING', 'RECONCILIATION_REQUIRED',
@@ -344,10 +355,12 @@ def sumspay_order_status(order_id):
             except SumsPayConfigurationError:
                 db.session.rollback()
                 return jsonify({'error': 'SumsPay is not configured for status checks.'}), 503
-            except SumsPayAuthError:
+            except SumsPayAuthError as error:
+                _log_sumspay_provider_error('status', error)
                 db.session.rollback()
                 return jsonify({'error': 'SumsPay authentication failed.'}), 502
             except SumsPayHTTPError as error:
+                _log_sumspay_provider_error('status', error)
                 db.session.rollback()
                 return jsonify({
                     'error': 'SumsPay status is temporarily unavailable.',
