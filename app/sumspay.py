@@ -11,6 +11,8 @@ from uuid import UUID
 
 import requests
 
+from app.services.sumspay_oauth import SumsPayOAuthClient, SumsPayOAuthError
+
 
 COLLECTION_STATUSES = {'pending', 'confirmed', 'failed', 'expired', 'reversed'}
 
@@ -204,7 +206,8 @@ def _raise_provider_error(response, operation, *, sensitive_values=()):
 class SumsPayConfiguration:
     environment: str
     base_url: str
-    api_key: str = field(repr=False)
+    consumer_key: str = field(repr=False)
+    consumer_secret: str = field(repr=False)
     wallet_number: str = field(default='', repr=False)
     webhook_secret: str = field(default='', repr=False)
 
@@ -213,14 +216,16 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
     values = os.environ if environ is None else environ
     environment = str(values.get('SUMSPAY_ENVIRONMENT', '')).strip().lower()
     base_url = str(values.get('SUMSPAY_BASE_URL', '')).strip().rstrip('/')
-    api_key = _read_sumspay_credential('SUMSPAY_API_KEY', values)
+    consumer_key = _read_sumspay_credential('SUMSPAY_CONSUMER_KEY', values)
+    consumer_secret = _read_sumspay_credential('SUMSPAY_CONSUMER_SECRET', values)
     wallet_number = str(values.get('SUMSPAY_WALLET_NUMBER', '')).strip()
     webhook_secret = _read_sumspay_webhook_secret(values)
 
     required = {
         'SUMSPAY_ENVIRONMENT': environment,
         'SUMSPAY_BASE_URL': base_url,
-        'SUMSPAY_API_KEY': api_key,
+        'SUMSPAY_CONSUMER_KEY': consumer_key,
+        'SUMSPAY_CONSUMER_SECRET': consumer_secret,
     }
     if require_payment_settings:
         required.update({
@@ -235,18 +240,6 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
         raise SumsPayConfigurationError(
             'SUMSPAY_ENVIRONMENT must be test, sandbox, or production.'
         )
-    if api_key.startswith(('sp_live_at_', 'sp_test_at_')):
-        raise SumsPayConfigurationError(
-            'SUMSPAY_API_KEY must be a combined secret key, not an access token.'
-        )
-    expected_prefix = (
-        'sp_live_sk_' if environment == 'production' else 'sp_test_sk_'
-    )
-    if not api_key.startswith(expected_prefix):
-        raise SumsPayConfigurationError(
-            'SUMSPAY_API_KEY must be a combined secret key matching SUMSPAY_ENVIRONMENT.'
-        )
-
     parsed_url = urlparse(base_url)
     try:
         base_url_port = parsed_url.port
@@ -271,20 +264,27 @@ def load_sumspay_configuration(environ=None, *, require_payment_settings=True):
     return SumsPayConfiguration(
         environment=environment,
         base_url=base_url,
-        api_key=api_key,
+        consumer_key=consumer_key,
+        consumer_secret=consumer_secret,
         wallet_number=wallet_number,
         webhook_secret=webhook_secret,
     )
 
 
 class SumsPayAPIKeyClient:
-    """Loads the combined secret key for direct server-to-server Bearer auth."""
+    """OAuth-backed client retained for existing collection service compatibility."""
+
+    def __init__(self):
+        self.oauth = SumsPayOAuthClient()
 
     def validate_configuration(self):
         return load_sumspay_configuration(require_payment_settings=False)
 
     def get_api_key(self):
-        return self.validate_configuration().api_key
+        try:
+            return self.oauth.get_access_token()
+        except SumsPayOAuthError as error:
+            raise SumsPayConfigurationError(str(error)) from error
 
 
 class SumsPayCollectionsService:
@@ -407,7 +407,7 @@ class SumsPayCollectionsService:
                 _raise_provider_error(
                     response,
                     sensitive_values=(
-                        configuration.api_key,
+                        configuration.consumer_secret,
                     ),
                     operation='collection request',
                 )
@@ -459,7 +459,7 @@ class SumsPayCollectionsService:
             _raise_provider_error(
                 response,
                 sensitive_values=(
-                    configuration.api_key,
+                    configuration.consumer_secret,
                 ),
                 operation='collection status request',
             )
@@ -506,7 +506,7 @@ class SumsPayCollectionsService:
         if response.status_code != 200:
             _raise_provider_error(
                 response,
-                sensitive_values=(configuration.api_key,),
+                sensitive_values=(configuration.consumer_secret,),
                 operation='payment network request',
             )
         result = self._safe_response_payload(response)

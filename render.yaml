@@ -38,10 +38,7 @@ services:
       - key: SUMSPAY_BASE_URL
         value: "https://pay-api.sumspos.com"
       - key: SUMSPAY_ENVIRONMENT
-        sync: false
-      - key: SUMSPAY_API_KEY
-        sync: false
-      # Retained for rollback only; direct API-key payments do not read these.
+        value: "production"
       - key: SUMSPAY_CONSUMER_KEY
         sync: false
       - key: SUMSPAY_CONSUMER_SECRET

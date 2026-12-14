@@ -74,41 +74,42 @@ def _sumspay_value_source(name):
 
 
 def sumspay_startup_diagnostics():
-    api_key = os.environ.get('SUMSPAY_API_KEY', '')
     mode = os.environ.get('SUMSPAY_ENVIRONMENT', '').strip().lower()
     base_url_host = urlparse(os.environ.get('SUMSPAY_BASE_URL', '')).hostname
-    expected_prefix = {
-        'production': 'sp_live_sk_',
-        'test': 'sp_test_sk_',
-        'sandbox': 'sp_test_sk_',
-    }.get(mode)
-    api_key_details = {
-        'source': _sumspay_value_source('SUMSPAY_API_KEY'),
-        'present': bool(api_key),
-        'length': len(api_key),
-        'outer_whitespace': api_key != api_key.strip(),
-        'wrapped_in_quotes': (
-            len(api_key) >= 2
-            and api_key[0] == api_key[-1]
-            and api_key[0] in {'"', "'"}
-        ),
-        'is_combined_secret_key': api_key.startswith(
-            ('sp_live_sk_', 'sp_test_sk_')
-        ),
-        'looks_like_access_token': api_key.startswith(
-            ('sp_live_at_', 'sp_test_at_')
-        ),
-        'mode_matches_key': (
-            expected_prefix is not None and api_key.startswith(expected_prefix)
-        ),
-    }
+    consumer_key = os.environ.get('SUMSPAY_CONSUMER_KEY', '')
+    consumer_secret = os.environ.get('SUMSPAY_CONSUMER_SECRET', '')
+    wallet_number = os.environ.get('SUMSPAY_WALLET_NUMBER', '')
+    webhook_secret = os.environ.get('SUMSPAY_WEBHOOK_SECRET', '')
     return {
         'runtime': 'render' if _IS_RENDER_RUNTIME else 'local',
         'mode': mode or 'missing',
         'mode_source': _sumspay_value_source('SUMSPAY_ENVIRONMENT'),
         'base_url_host': base_url_host or 'missing',
         'base_url_source': _sumspay_value_source('SUMSPAY_BASE_URL'),
-        'api_key': api_key_details,
+        'consumer_key': {
+            'source': _sumspay_value_source('SUMSPAY_CONSUMER_KEY'),
+            'present': bool(consumer_key),
+            'length': len(consumer_key),
+            'outer_whitespace': consumer_key != consumer_key.strip(),
+            'wrapped_in_quotes': (
+                len(consumer_key) >= 2
+                and consumer_key[0] == consumer_key[-1]
+                and consumer_key[0] in {'"', "'"}
+            ),
+        },
+        'consumer_secret': {
+            'source': _sumspay_value_source('SUMSPAY_CONSUMER_SECRET'),
+            'present': bool(consumer_secret),
+            'outer_whitespace': consumer_secret != consumer_secret.strip(),
+        },
+        'wallet_number': {
+            'source': _sumspay_value_source('SUMSPAY_WALLET_NUMBER'),
+            'present': bool(wallet_number),
+        },
+        'webhook_secret': {
+            'source': _sumspay_value_source('SUMSPAY_WEBHOOK_SECRET'),
+            'present': bool(webhook_secret),
+        },
     }
 
 
