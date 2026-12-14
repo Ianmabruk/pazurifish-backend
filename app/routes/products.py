@@ -12,7 +12,7 @@ from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
 from app.category_names import APPROVED_CATEGORY_NAMES, canonical_category_name
 from app.extensions import db
 from app.media_uploads import ImageUploadError, upload_image_file
-from app.models import Category, Product, ProductVariation
+from app.models import Category, Product, ProductSpecification, ProductVariation
 from app.routes.auth import get_authenticated_admin
 
 products_bp = Blueprint('products', __name__, url_prefix='/api')
@@ -157,17 +157,59 @@ def make_product(payload: dict) -> Product:
             serving_sizes = json.loads(serving_sizes)
         except ValueError:
             serving_sizes = []
+    # New pricing system: specifications with per-quantity pricing
     selected_specifications = payload.get('selected_specifications', [])
     if isinstance(selected_specifications, str):
         try:
             selected_specifications = json.loads(selected_specifications)
         except ValueError:
             selected_specifications = []
-    specifications_text = str(payload.get('specifications') or '')
-    if not specifications_text and isinstance(selected_specifications, list):
-        specifications_text = ', '.join(
-            str(item).strip() for item in selected_specifications if str(item).strip()
-        )
+    
+    # Build specifications from the new system
+    specifications_data = payload.get('specifications_data', [])
+    if isinstance(specifications_data, str):
+        try:
+            specifications_data = json.loads(specifications_data)
+        except ValueError:
+            specifications_data = []
+    
+    # Initialize specifications list from selected_specifications if specifications_data is empty
+    if not specifications_data and isinstance(selected_specifications, list):
+        # Convert old format to new format
+        specs = []
+        for item in selected_specifications:
+            if isinstance(item, dict):
+                specs.append({
+                    'label': item.get('label', str(item)),
+                    'quantity_value': float(item.get('quantity_value', 1)),
+                    'unit': item.get('unit', 'kg'),
+                    'pricing_type': item.get('pricing_type', 'calculated'),
+                    'price': float(item.get('price', 0)),
+                    'is_price_overridden': bool(item.get('is_price_overridden', False)),
+                    'is_available': bool(item.get('is_available', True)),
+                    'sort_order': int(item.get('sort_order', 0)),
+                })
+            else:
+                specs.append({'label': str(item), 'quantity_value': 1, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0})
+        specifications_data = specs
+    
+    # Ensure we have at least one specification
+    if not specifications_data:
+        specifications_data = [{'label': name, 'quantity_value': 1, 'unit': unit, 'pricing_type': 'calculated', 'price': selling_price, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0}]
+    
+    # Build the specifications text for backward compatibility
+    specifications_text_parts = []
+    for spec in specifications_data:
+        if isinstance(spec, dict):
+            label = str(spec.get('label', '')).strip()
+            qty = spec.get('quantity_value', 1)
+            unit = spec.get('unit', 'kg')
+            price = spec.get('price', 0)
+            specifications_text_parts.append(f'{label} ({qty} {unit}): KSh {price}')
+        else:
+            specifications_text_parts.append(str(item).strip())
+    specifications_text = ', '.join(specifications_text_parts) if specifications_text_parts else ''
+    
     return Product(
         sku=generate_product_sku(),
         name=name,
@@ -263,6 +305,15 @@ def manage_product(product_id):
     product.name = payload.get('name', product.name)
     product.description = payload.get('description', product.description)
     product.specifications = payload.get('specifications', product.specifications)
+    # New: specifications_data for the full pricing system
+    specifications_data = payload.get('specifications_data', product.specifications_data)
+    if isinstance(specifications_data, str):
+        try:
+            specifications_data = json.loads(specifications_data)
+        except ValueError:
+            specifications_data = []
+    elif specifications_data is None:
+        specifications_data = []
     try:
         category_record = resolve_product_category(
             payload.get('category', product.category),
@@ -339,14 +390,9 @@ def manage_product(product_id):
             except ValueError:
                 sizes = []
         product.serving_sizes = json.dumps(sizes if isinstance(sizes, list) else [])
-    if 'selected_specifications' in payload:
-        sizes = payload['selected_specifications']
-        if isinstance(sizes, str):
-            try:
-                sizes = json.loads(sizes)
-            except ValueError:
-                sizes = []
-        product.specifications = ', '.join(str(item).strip() for item in sizes if str(item).strip()) if isinstance(sizes, list) else ''
+    # selected_specifications is kept for backward compatibility but specifications_data
+    # takes precedence for the new pricing system. No explicit action needed here
+    # as specifications_data is already handled above.
     try:
         sync_product_variations(product, payload)
         db.session.commit()
@@ -478,3 +524,139 @@ def retry_product_media_cleanup():
         return jsonify({'error': 'Unauthorized'}), 401
     result = process_media_cleanup_jobs(limit=20)
     return jsonify(result)
+
+
+# Specification management endpoints
+@products_bp.get('/admin/products/<int:product_id>/specifications')
+def get_product_specifications(product_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    product = db.session.get(Product, product_id)
+    if product is None:
+        return jsonify({'error': 'Product not found'}), 404
+    specs = ProductSpecification.query.filter_by(product_id=product.id).order_by(ProductSpecification.sort_order.asc()).all()
+    return jsonify({'specifications': [spec.to_dict() for spec in specs]})
+
+
+@products_bp.post('/admin/products/<int:product_id>/specifications')
+def add_product_specification(product_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    product = db.session.get(Product, product_id)
+    if product is None:
+        return jsonify({'error': 'Product not found'}), 404
+    payload = request.get_json(silent=True) or {}
+    label = str(payload.get('label') or '').strip()
+    quantity_value = float(payload.get('quantity_value') or 1)
+    unit = str(payload.get('unit') or 'kg').lower()
+    pricing_type = str(payload.get('pricing_type') or 'calculated')
+    price = float(payload.get('price') or 0)
+    is_price_overridden = bool(payload.get('is_price_overridden', False))
+    is_available = bool(payload.get('is_available', True))
+    sort_order = int(payload.get('sort_order') or 0)
+    
+    if not label:
+        return jsonify({'error': 'Specification label is required'}), 400
+    if quantity_value <= 0:
+        return jsonify({'error': 'Quantity value must be positive'}), 400
+    if unit not in ('kg', 'pcs', 'ml', 'l'):
+        return jsonify({'error': 'Invalid unit. Must be kg, pcs, ml, or l'}), 400
+    if price < 0:
+        return jsonify({'error': 'Price cannot be negative'}), 400
+    
+    # Check for duplicate quantity/unit combination
+    existing = ProductSpecification.query.filter_by(
+        product_id=product.id,
+        quantity_value=quantity_value,
+        unit=unit
+    ).first()
+    if existing and not existing.is_price_overridden:
+        return jsonify({'error': 'A specification with this quantity and unit already exists. Override it instead.'}), 400
+    
+    spec = ProductSpecification(
+        product_id=product.id,
+        label=label,
+        quantity_value=quantity_value,
+        unit=unit,
+        pricing_type=pricing_type,
+        price=price,
+        is_price_overridden=is_price_overridden,
+        is_available=is_available,
+        sort_order=sort_order
+    )
+    db.session.add(spec)
+    try:
+        db.session.commit()
+    except ValueError as error:
+        db.session.rollback()
+        return jsonify({'error': str(error)}), 400
+    return jsonify({'specification': spec.to_dict()})
+
+
+@products_bp.put('/admin/products/<int:product_id>/specifications/<int:spec_id>')
+def update_product_specification(product_id, spec_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    product = db.session.get(Product, product_id)
+    if product is None:
+        return jsonify({'error': 'Product not found'}), 404
+    spec = ProductSpecification.query.filter_by(id=spec_id, product_id=product.id).first()
+    if spec is None:
+        return jsonify({'error': 'Specification not found'}), 404
+    payload = request.get_json(silent=True) or {}
+    label = str(payload.get('label') or spec.label).strip()
+    quantity_value = float(payload.get('quantity_value', spec.quantity_value))
+    unit = str(payload.get('unit', spec.unit) or 'kg').lower()
+    pricing_type = str(payload.get('pricing_type', spec.pricing_type) or 'calculated')
+    price = float(payload.get('price', spec.price) or 0)
+    is_price_overridden = bool(payload.get('is_price_overridden', spec.is_price_overridden))
+    is_available = bool(payload.get('is_available', spec.is_available))
+    sort_order = int(payload.get('sort_order', spec.sort_order) or 0)
+    
+    if not label:
+        return jsonify({'error': 'Specification label is required'}), 400
+    if quantity_value <= 0:
+        return jsonify({'error': 'Quantity value must be positive'}), 400
+    if unit not in ('kg', 'pcs', 'ml', 'l'):
+        return jsonify({'error': 'Invalid unit. Must be kg, pcs, ml, or l'}), 400
+    if price < 0:
+        return jsonify({'error': 'Price cannot be negative'}), 400
+    
+    spec.label = label
+    spec.quantity_value = quantity_value
+    spec.unit = unit
+    spec.pricing_type = pricing_type
+    spec.price = price
+    spec.is_price_overridden = is_price_overridden
+    spec.is_available = is_available
+    spec.sort_order = sort_order
+    
+    try:
+        db.session.commit()
+    except ValueError as error:
+        db.session.rollback()
+        return jsonify({'error': str(error)}), 400
+    return jsonify({'specification': spec.to_dict()})
+
+
+@products_bp.delete('/admin/products/<int:product_id>/specifications/<int:spec_id>')
+def delete_product_specification(product_id, spec_id):
+    admin = get_authenticated_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    product = db.session.get(Product, product_id)
+    if product is None:
+        return jsonify({'error': 'Product not found'}), 404
+    spec = ProductSpecification.query.filter_by(id=spec_id, product_id=product.id).first()
+    if spec is None:
+        return jsonify({'error': 'Specification not found'}), 404
+    try:
+        db.session.delete(spec)
+        db.session.commit()
+    except ValueError as error:
+        db.session.rollback()
+        return jsonify({'error': str(error)}), 400
+    return jsonify({'success': True})

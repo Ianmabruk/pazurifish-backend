@@ -60,12 +60,28 @@ class Product(db.Model):
             serving_sizes = []
         if not isinstance(serving_sizes, list):
             serving_sizes = []
+        specs = []
+        if self.specifications:
+            try:
+                for spec in json.loads(self.specifications):
+                    if isinstance(spec, dict):
+                        specs.append(spec)
+                    else:
+                        specs.append({'label': str(spec), 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0})
+            except (TypeError, ValueError):
+                specs = [{'label': self.specifications or '', 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0}]
+        
+        # Also load explicit specifications from the new model
+        explicit_specs = ProductSpecification.query.filter_by(product_id=self.id, is_available=True).order_by(ProductSpecification.sort_order.asc()).all()
+        for spec in explicit_specs:
+            specs.append(spec.to_dict())
+        
         return {
             'id': self.id,
             'sku': self.sku,
             'name': self.name,
             'description': self.description,
-            'specifications': self.specifications or '',
+            'specifications': specs or [],
             'category': self.category,
             'category_id': self.category_id,
             'price': float(self.selling_price),
@@ -118,6 +134,42 @@ class ProductVariation(db.Model):
             'stock_quantity': int(self.stock_quantity),
             'is_active': bool(self.is_active),
             'display_order': int(self.display_order),
+        }
+
+
+class ProductSpecification(db.Model):
+    __tablename__ = 'product_specifications'
+
+    id = db.Column(db.Integer, primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False, index=True)
+    label = db.Column(db.String(200), nullable=False, default='')
+    quantity_value = db.Column(db.Float, nullable=False, default=1.0)
+    unit = db.Column(db.String(50), nullable=False, default='kg')
+    pricing_type = db.Column(db.String(20), nullable=False, default='calculated')
+    price = db.Column(db.Float, nullable=False, default=0.0)
+    is_price_overridden = db.Column(db.Boolean, nullable=False, default=False)
+    is_available = db.Column(db.Boolean, nullable=False, default=True)
+    sort_order = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        db.Index('ix_product_spec_product_active', 'product_id', 'is_available'),
+        db.Index('ix_product_spec_product_sort', 'product_id', 'sort_order'),
+    )
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'product_id': self.product_id,
+            'label': self.label,
+            'quantity_value': float(self.quantity_value),
+            'unit': self.unit,
+            'pricing_type': self.pricing_type,
+            'price': float(self.price),
+            'is_price_overridden': bool(self.is_price_overridden),
+            'is_available': bool(self.is_available),
+            'sort_order': int(self.sort_order),
         }
 
 
