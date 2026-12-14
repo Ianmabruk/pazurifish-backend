@@ -1,0 +1,695 @@
+.prepaid-page {
+  min-height: 100vh;
+  background: var(--color-background);
+  color: var(--navy);
+}
+
+/* Welcome Page */
+.prepaid-welcome {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.prepaid-welcome-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--color-surface);
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  padding: 32px;
+  box-shadow: 0 4px 24px rgba(7, 29, 44, 0.08);
+}
+
+.prepaid-welcome-brand {
+  text-align: center;
+  margin-bottom: 24px;
+}
+
+.prepaid-welcome-logo {
+  margin-bottom: 16px;
+}
+
+.prepaid-welcome-brand h1 {
+  margin: 0 0 8px 0;
+  font-size: 1.75rem;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.prepaid-welcome-tagline {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
+
+.prepaid-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 24px;
+  background: var(--color-background);
+  border-radius: 12px;
+  padding: 4px;
+}
+
+.prepaid-tabs button {
+  flex: 1;
+  padding: 12px 16px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.9rem;
+  font-weight: 600;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.prepaid-tabs button.active {
+  background: var(--color-surface);
+  color: var(--navy);
+  box-shadow: 0 2px 8px rgba(7, 29, 44, 0.08);
+}
+
+.prepaid-tabs button:hover:not(.active) {
+  color: var(--navy);
+}
+
+.prepaid-phone-form {
+  display: grid;
+  gap: 16px;
+}
+
+.form-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--navy);
+}
+
+.phone-input-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.phone-prefix {
+  position: absolute;
+  left: 14px;
+  font-size: 1rem;
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}
+
+.phone-input-wrapper input {
+  padding-left: 70px !important;
+}
+
+.pin-input-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.pin-toggle {
+  position: absolute;
+  right: 12px;
+  background: none;
+  border: none;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  padding: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pin-toggle:hover {
+  color: var(--navy);
+}
+
+.checkbox-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.checkbox-label input {
+  margin-top: 2px;
+  accent-color: var(--primary);
+}
+
+.checkbox-label a {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.form-error {
+  margin: 0;
+  color: var(--color-error);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.prepaid-welcome-note {
+  margin: 16px 0 0 0;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--color-text-secondary);
+}
+
+.btn-link {
+  background: none;
+  border: none;
+  color: var(--primary);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  padding: 0;
+  font-size: inherit;
+}
+
+.btn-link:hover {
+  color: var(--primary-hover);
+}
+
+/* Prepaid Page Layout */
+.prepaid-header {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--border);
+  padding: 16px 24px;
+}
+
+.prepaid-header-inner {
+  max-width: 1200px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.prepaid-header-brand {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.prepaid-header-logo {
+  flex-shrink: 0;
+}
+
+.prepaid-header-brand h1 {
+  margin: 0 0 2px 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.prepaid-header-subtitle {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--color-text-secondary);
+}
+
+.prepaid-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.prepaid-main {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+.prepaid-section {
+  margin-bottom: 24px;
+}
+
+/* Balance Card */
+.prepaid-balance-card {
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 24px;
+  background: linear-gradient(135deg, var(--color-surface) 0%, #f8fbfd 100%);
+  box-shadow: 0 2px 16px rgba(7, 29, 44, 0.06);
+}
+
+.prepaid-balance-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.prepaid-balance-header h2 {
+  margin: 0 0 4px 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--color-text-secondary);
+}
+
+.prepaid-balance-subtitle {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--color-text-secondary);
+}
+
+.prepaid-balance-amount {
+  font-size: 3rem;
+  font-weight: 800;
+  color: var(--navy);
+  font-family: 'SF Mono', 'Monaco', monospace;
+  line-height: 1;
+}
+
+.prepaid-balance-actions {
+  margin-top: 20px;
+}
+
+.prepaid-balance-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+  margin-top: 24px;
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+}
+
+.prepaid-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prepaid-stat-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-secondary);
+}
+
+.prepaid-stat-value {
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: var(--navy);
+  font-family: 'SF Mono', 'Monaco', monospace;
+}
+
+/* Info Card */
+.prepaid-info-card {
+  border: 1px solid var(--border);
+  border-radius: 16px;
+}
+
+.prepaid-section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 20px 0;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.prepaid-section-title svg {
+  color: var(--primary);
+}
+
+.prepaid-info-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 16px;
+}
+
+.prepaid-info-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px;
+  background: var(--color-background);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.prepaid-info-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-secondary);
+}
+
+.prepaid-info-item strong {
+  font-size: 1rem;
+  color: var(--navy);
+}
+
+/* Tabs */
+.prepaid-tabs-container {
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  overflow: hidden;
+  background: var(--color-surface);
+}
+
+.prepaid-tab-list {
+  display: flex;
+  border-bottom: 1px solid var(--border);
+  background: var(--color-background);
+}
+
+.prepaid-tab-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 20px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  border-bottom: 3px solid transparent;
+  margin-bottom: -1px;
+}
+
+.prepaid-tab-trigger:hover {
+  color: var(--navy);
+  background: var(--color-surface);
+}
+
+.prepaid-tab-trigger[data-state="active"] {
+  color: var(--primary);
+  border-bottom-color: var(--primary);
+  background: var(--color-surface);
+}
+
+.prepaid-tab-content {
+  padding: 24px;
+}
+
+/* Empty State */
+.prepaid-empty-state {
+  text-align: center;
+  padding: 60px 24px;
+}
+
+.prepaid-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: var(--color-background);
+  border: 1px solid var(--border);
+  color: var(--color-text-secondary);
+  margin-bottom: 20px;
+}
+
+.prepaid-empty-state h3 {
+  margin: 0 0 8px 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.prepaid-empty-state p {
+  margin: 0 0 24px 0;
+  color: var(--color-text-secondary);
+  line-height: 1.6;
+}
+
+/* Table Container */
+.prepaid-table-container {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.prepaid-table-container table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.prepaid-table-container th,
+.prepaid-table-container td {
+  padding: 12px 16px;
+  text-align: left;
+  font-size: 0.85rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.prepaid-table-container th {
+  background: var(--color-background);
+  font-weight: 700;
+  color: var(--color-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: 0.7rem;
+}
+
+.prepaid-table-container td {
+  color: var(--navy);
+}
+
+.prepaid-table-container tr:last-child td {
+  border-bottom: none;
+}
+
+.prepaid-table-container .numeric {
+  text-align: right;
+  font-family: 'SF Mono', 'Monaco', monospace;
+  font-weight: 600;
+}
+
+/* Badge */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.badge-success {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.badge-warning {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.badge-error {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.badge-default {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.badge-blue {
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+.badge-orange {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+.badge-green {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.badge-gray {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+/* Balance Card Stats */
+.prepaid-stat {
+  text-align: center;
+}
+
+/* Recharge Modal */
+.prepaid-recharge-modal {
+  max-width: 420px;
+}
+
+.prepaid-recharge-modal h2 {
+  margin: 0 0 8px 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--navy);
+  text-align: center;
+}
+
+.prepaid-recharge-subtitle {
+  margin: 0 0 24px 0;
+  text-align: center;
+  color: var(--color-text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.6;
+}
+
+.prepaid-recharge-modal .form-label {
+  margin-bottom: 8px;
+}
+
+.prepaid-recharge-modal input,
+.prepaid-recharge-modal select {
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 1rem;
+  background: var(--color-surface);
+  color: var(--navy);
+}
+
+.prepaid-recharge-modal input:focus,
+.prepaid-recharge-modal select:focus {
+  border-color: var(--primary);
+  outline: 3px solid rgba(15, 114, 184, 0.12);
+}
+
+.modal-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.modal-actions button {
+  flex: 1;
+}
+
+/* Auth Modal */
+.prepaid-auth-modal {
+  max-width: 420px;
+}
+
+.prepaid-auth-modal .prepaid-tabs {
+  margin-bottom: 24px;
+}
+
+.prepaid-phone-form {
+  display: grid;
+  gap: 16px;
+}
+
+.prepaid-phone-form .phone-input-wrapper input {
+  padding-left: 70px !important;
+}
+
+.prepaid-phone-form .pin-input-wrapper {
+  position: relative;
+}
+
+/* Loading State */
+.loading-state {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 48px;
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .prepaid-header {
+    padding: 12px 16px;
+  }
+  
+  .prepaid-header-brand h1 {
+    font-size: 1.1rem;
+  }
+  
+  .prepaid-main {
+    padding: 16px;
+  }
+  
+  .prepaid-balance-card {
+    padding: 20px;
+  }
+  
+  .prepaid-balance-amount {
+    font-size: 2.5rem;
+  }
+  
+  .prepaid-balance-stats {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  
+  .prepaid-tab-trigger {
+    padding: 12px 14px;
+    font-size: 0.85rem;
+  }
+  
+  .prepaid-tab-content {
+    padding: 16px;
+  }
+  
+  .prepaid-table-container th,
+  .prepaid-table-container td {
+    padding: 10px 12px;
+    font-size: 0.8rem;
+  }
+}
+
+@media (max-width: 520px) {
+  .prepaid-header {
+    padding: 12px 16px;
+  }
+  
+  .prepaid-header-brand {
+    gap: 12px;
+  }
+  
+  .prepaid-header-logo svg {
+    width: 32px;
+    height: 32px;
+  }
+  
+  .prepaid-balance-amount {
+    font-size: 2rem;
+  }
+  
+  .prepaid-tab-trigger {
+    padding: 10px 10px;
+    font-size: 0.8rem;
+  }
+  
+  .prepaid-tab-trigger svg {
+    width: 14px;
+    height: 14px;
+  }
+}

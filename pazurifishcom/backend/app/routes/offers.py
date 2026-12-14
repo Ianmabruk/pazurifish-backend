@@ -31,6 +31,37 @@ def list_offers():
                 offer_data['product_name'] = product.name
                 offer_data['product_image_url'] = product.image_url
         active.append(offer_data)
+
+    deal_promotions = Deal.query.filter(
+        Deal.is_active.is_(True),
+        Deal.display_location == 'offers',
+        db.or_(Deal.start_date.is_(None), Deal.start_date <= now),
+        db.or_(Deal.end_date.is_(None), Deal.end_date >= now),
+    ).order_by(Deal.display_order.asc(), Deal.id.desc()).all()
+    for deal in deal_promotions:
+        product_ids = deal.to_dict()['product_ids']
+        product = Product.query.get(product_ids[0]) if product_ids else None
+        active.append({
+            'id': -deal.id,
+            'title': deal.title,
+            'description': deal.description or '',
+            'image_url': deal.image_url,
+            'badge': 'DEAL',
+            'discount_type': 'amount',
+            'discount_value': deal.to_dict()['discount_percentage'],
+            'original_price': float(deal.original_price or 0),
+            'promo_price': float(deal.deal_price or 0),
+            'product_id': product.id if product else None,
+            'product_name': product.name if product else None,
+            'product_image_url': product.image_url if product else None,
+            'product': product.to_dict() if product else None,
+            'start_date': deal.start_date.isoformat() if deal.start_date else None,
+            'expiry_date': deal.end_date.isoformat() if deal.end_date else None,
+            'cta_label': 'Shop Deal',
+            'cta_url': '#deals',
+            'display_location': 'offers',
+            'is_published': True,
+        })
     return jsonify({'offers': active})
 
 
@@ -41,7 +72,9 @@ def admin_offers():
 
     if request.method == 'POST':
         payload = request.get_json(silent=True) or {}
-        display_location = 'offers'
+        display_location = str(payload.get('display_location') or 'offers').strip()
+        if display_location not in {'offers', 'deals'}:
+            return jsonify({'error': 'Display location must be Offers or Deals of the Week.'}), 400
         product_id = payload.get('product_id')
         if product_id and Product.query.get(product_id) is None:
             return jsonify({'error': 'Product not found.'}), 404
@@ -81,7 +114,11 @@ def manage_offer(offer_id):
         payload = request.get_json(silent=True) or {}
         if payload.get('product_id') and Product.query.get(payload['product_id']) is None:
             return jsonify({'error': 'Product not found.'}), 404
-        offer.display_location = 'offers'
+        if 'display_location' in payload:
+            display_location = str(payload.get('display_location') or '').strip()
+            if display_location not in {'offers', 'deals'}:
+                return jsonify({'error': 'Display location must be Offers or Deals of the Week.'}), 400
+            offer.display_location = display_location
         offer.product_id = payload.get('product_id', offer.product_id)
         offer.title = payload.get('title', offer.title)
         offer.description = payload.get('description', offer.description)

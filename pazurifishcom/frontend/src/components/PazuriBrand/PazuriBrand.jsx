@@ -11,17 +11,17 @@ export function PazuriFishIcon({ className = '' }) {
   )
 }
 
-export default function PazuriBrand({ iconSize = 64, className = '', light = false }) {
+export default function PazuriBrand({ className = '', light = false }) {
   return (
     <span
       className={`pazuri-brand${light ? ' pazuri-brand-light' : ''}${className ? ` ${className}` : ''}`}
       role="img"
-      aria-label="Pazuri Fish - Fresh Delivery Everyday"
+      aria-label="Pazuri Fish - Fresh Delivery Every Day"
     >
-      <PazuriFishIcon size={iconSize} />
+      <PazuriFishIcon />
       <span className="pazuri-brand-copy" aria-hidden="true">
         <strong>Pazuri Fish</strong>
-        <small>Fresh Delivery Everyday</small>
+        <small>Fresh Delivery Every Day</small>
       </span>
     </span>
   )

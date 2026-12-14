@@ -1,5 +1,289 @@
-import { forwardRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type TextareaHTMLAttributes, type SelectHTMLAttributes, type ReactNode, type FC } from 'react'
-import { X, Loader2 } from 'lucide-react'
+import {
+  createContext,
+  forwardRef,
+  useContext,
+  type ButtonHTMLAttributes,
+  type HTMLAttributes,
+  type InputHTMLAttributes,
+  type TextareaHTMLAttributes,
+  type SelectHTMLAttributes,
+  type ReactNode,
+  type FC,
+  useMemo,
+  useState,
+} from 'react'
+import { X, Loader2, ChevronDown, Plus, ShoppingBag, Home, Package, Gift, Tag, Search } from 'lucide-react'
+import { StorefrontImage, type Product } from '../storefront/shared'
+
+// ============================================================
+// PRODUCT CATALOG SECTION - Reference Implementation
+// ============================================================
+
+export interface ProductCatalogSectionProps {
+  categories: string[]
+  products: Product[]
+  onAddToCart: (product: Product) => void
+  onViewDetails?: (product: Product) => void
+  showSort?: boolean
+  defaultSort?: 'default' | 'price-asc' | 'price-desc' | 'title-asc'
+  id?: string
+  className?: string
+  loading?: boolean
+  skeletonCount?: number
+}
+
+export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
+  categories = ['All Products'],
+  products = [],
+  onAddToCart,
+  onViewDetails,
+  showSort = true,
+  defaultSort = 'default',
+  id,
+  className = '',
+  loading = false,
+  skeletonCount = 8,
+}) => {
+  const [activeCategory, setActiveCategory] = useState(categories[0] || 'All Products')
+  const [sortBy, setSortBy] = useState(defaultSort)
+
+  const visibleProducts = useMemo(() => {
+    const filtered =
+      activeCategory === 'All Products'
+        ? [...products]
+        : products.filter(
+            (item) => item.category?.toLowerCase() === activeCategory.toLowerCase()
+          )
+
+    if (sortBy === 'price-asc') {
+      filtered.sort((a, b) => (a.selling_price ?? a.price ?? 0) - (b.selling_price ?? b.price ?? 0))
+    } else if (sortBy === 'price-desc') {
+      filtered.sort((a, b) => (b.selling_price ?? b.price ?? 0) - (a.selling_price ?? a.price ?? 0))
+    } else if (sortBy === 'title-asc') {
+      filtered.sort((a, b) => a.name.localeCompare(b.name))
+    }
+
+    return filtered
+  }, [products, activeCategory, sortBy])
+
+  if (loading) {
+    return (
+      <section id={id} className={`product-catalog-section ${className}`.trim()} aria-label="Product catalog" aria-busy="true">
+        <h2 className="featured-products-heading">Featured Products</h2>
+        <div className="product-catalog-toolbar">
+          <div role="tablist" aria-label="Product categories" className="product-category-tabs">
+            {categories.map((category) => {
+              const isActive = activeCategory === category
+              return (
+                <button
+                  key={category}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => setActiveCategory(category)}
+                  className={`product-category-tab ${isActive ? 'active' : ''}`}
+                  disabled
+                >
+                  {category}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+        <div className="product-catalog-grid category-product-grid">
+          {Array.from({ length: skeletonCount }, (_, i) => (
+            <article key={`skeleton-${i}`} className="product-catalog-card skeleton">
+              <div className="product-catalog-image-wrap">
+                <div className="skeleton-image" aria-hidden="true" />
+              </div>
+              <div className="skeleton-text" style={{ height: '24px', width: '60%', margin: '12px 0 8px' }} aria-hidden="true" />
+              <div className="skeleton-text" style={{ height: '16px', width: '40%' }} aria-hidden="true" />
+              <div className="skeleton-text" style={{ height: '16px', width: '30%' }} aria-hidden="true" />
+              <div className="skeleton-button" style={{ height: '40px', width: '100%' }} aria-hidden="true" />
+            </article>
+          ))}
+        </div>
+      </section>
+    )
+  }
+
+  return (
+    <section id={id} className={`product-catalog-section ${className}`.trim()} aria-label="Product catalog">
+      <h2 className="featured-products-heading">Featured Products</h2>
+      <div className="product-catalog-toolbar">
+        <div role="tablist" aria-label="Product categories" className="product-category-tabs">
+          {categories.map((category) => {
+            const isActive = activeCategory === category
+            return (
+              <button
+                key={category}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => setActiveCategory(category)}
+                className={`product-category-tab ${isActive ? 'active' : ''}`}
+              >
+                {category}
+              </button>
+            )
+          })}
+        </div>
+
+        {showSort && (
+          <label className="product-sort-label">
+            <span className="sr-only">Sort products</span>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+              className="product-sort-select"
+            >
+              <option value="default">Default sorting</option>
+              <option value="price-asc">Price: low to high</option>
+              <option value="price-desc">Price: high to low</option>
+              <option value="title-asc">Name: A to Z</option>
+            </select>
+          </label>
+        )}
+      </div>
+
+      {visibleProducts.length === 0 ? (
+        <div className="product-catalog-empty">
+          <p>No products found in this category.</p>
+        </div>
+      ) : (
+        <div className="product-catalog-grid category-product-grid">
+          {visibleProducts.map((item) => {
+            const listedPrice = Number(item.selling_price ?? item.price ?? 0)
+            const discountPrice = Number(item.discount_price)
+            const hasDiscount = Number.isFinite(discountPrice) && discountPrice > 0 && discountPrice < listedPrice
+            const currentPrice = hasDiscount ? discountPrice : listedPrice
+            const originalPrice = hasDiscount ? listedPrice : undefined
+
+            return (
+              <article key={item.id} className="product-catalog-card">
+                <div className="product-catalog-image-wrap">
+                  {onViewDetails ? (
+                    <button
+                      type="button"
+                      className="product-catalog-view-btn"
+                      onClick={() => onViewDetails?.(item)}
+                      aria-label={`View ${item.name}`}
+                      style={{ width: '100%', height: '100%', padding: 0, border: 0, background: 'transparent' }}
+                    >
+                      <StorefrontImage
+                        source={item.image_url || item.image}
+                        alt={item.name}
+                        className="product-catalog-image"
+                        loading="lazy"
+                        sizes="(max-width: 760px) 90vw, (max-width: 1024px) 45vw, 30vw"
+                      />
+                    </button>
+                  ) : (
+                    <StorefrontImage
+                      source={item.image_url || item.image}
+                      alt={item.name}
+                      className="product-catalog-image"
+                      loading="lazy"
+                      sizes="(max-width: 760px) 90vw, (max-width: 1024px) 45vw, 30vw"
+                    />
+                  )}
+                </div>
+
+                <h3 className="product-catalog-title">{item.name.toUpperCase()}</h3>
+
+                <div className="product-catalog-price-row">
+                  {hasDiscount ? (
+                    <>
+                      <span className="product-catalog-original-price">
+                        KSh {originalPrice?.toLocaleString()}
+                      </span>
+                      <span className="product-catalog-sale-price">
+                        KSh {currentPrice.toLocaleString()}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="product-catalog-price">
+                      KSh {currentPrice.toLocaleString()}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className="product-catalog-add-btn"
+                  onClick={() => onAddToCart(item)}
+                  disabled={item.is_available === false || Number(item.stock_quantity ?? 0) <= 0}
+                >
+                  Add to Cart
+                </button>
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
+}
+
+// ============================================================
+// FLOATING MOBILE NAVIGATION - Full Width Implementation
+// ============================================================
+
+export interface FloatingMobileNavItem {
+  id: string
+  label: string
+  icon: ReactNode
+  badge?: number
+  href?: string
+  onClick?: () => void
+}
+
+export interface FloatingMobileNavProps {
+  items: FloatingMobileNavItem[]
+  activeId: string
+  onSelect: (id: string) => void
+}
+
+export const FloatingMobileNav: FC<FloatingMobileNavProps> = ({
+  items = [],
+  activeId,
+  onSelect,
+}) => {
+  return (
+    <nav
+      className="floating-mobile-nav"
+      aria-label="Mobile bottom navigation"
+    >
+      <div className="floating-mobile-nav-inner">
+        <div className="floating-mobile-nav-pill">
+          {items.map((item) => {
+            const isActive = item.id === activeId
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-label={item.badge === undefined
+                  ? item.label
+                  : `${item.label}, ${item.badge} ${item.badge === 1 ? 'item' : 'items'}`}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => onSelect(item.id)}
+                className={`floating-mobile-nav-item ${isActive ? 'active' : ''}`}
+              >
+                <span className="floating-mobile-nav-icon" aria-hidden="true">
+                  {item.icon}
+                  {item.badge !== undefined && (
+                    <span className="floating-mobile-nav-badge">{item.badge > 99 ? '99+' : item.badge}</span>
+                  )}
+                </span>
+                <span className="floating-mobile-nav-label">{item.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+    </nav>
+  )
+}
 
 // ============================================================
 // BUTTON COMPONENTS
@@ -60,15 +344,16 @@ Button.displayName = 'Button'
 // INPUT COMPONENTS
 // ============================================================
 
-export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
+export interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'size'> {
   label?: string
   error?: string
   hint?: string
   size?: 'sm' | 'md' | 'lg'
+  endIcon?: ReactNode
 }
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(
-  ({ label, error, hint, size = 'md', className = '', id, ...props }, ref) => {
+  ({ label, error, hint, size = 'md', className = '', id, endIcon, ...props }, ref) => {
     const inputId = id || label?.toLowerCase().replace(/\s+/g, '-')
 
     const sizeClasses = {
@@ -80,14 +365,17 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
     return (
       <div className="form-group">
         {label && <label htmlFor={inputId} className="form-label">{label}</label>}
-        <input
-          ref={ref}
-          id={inputId}
-          className={`form-input ${sizeClasses[size]} ${error ? 'border-error' : ''} ${className}`}
-          aria-invalid={error ? 'true' : 'false'}
-          aria-describedby={error ? `${inputId}-error` : hint ? `${inputId}-hint` : undefined}
-          {...props}
-        />
+        <div className={endIcon ? 'input-with-end-icon' : undefined}>
+          <input
+            ref={ref}
+            id={inputId}
+            className={`form-input ${sizeClasses[size]} ${error ? 'border-error' : ''} ${endIcon ? 'has-end-icon' : ''} ${className}`}
+            aria-invalid={error ? 'true' : 'false'}
+            aria-describedby={error ? `${inputId}-error` : hint ? `${inputId}-hint` : undefined}
+            {...props}
+          />
+          {endIcon && <span className="input-end-icon">{endIcon}</span>}
+        </div>
         {error && <p id={`${inputId}-error`} className="form-error" role="alert">{error}</p>}
         {hint && !error && <p id={`${inputId}-hint`} className="form-hint">{hint}</p>}
       </div>
@@ -454,15 +742,16 @@ export interface EmptyStateProps {
   icon?: ReactNode
   title: string
   message?: string
+  description?: string
   action?: { label: string; onClick: () => void }
 }
 
-export const EmptyState: FC<EmptyStateProps> = ({ icon, title, message, action }) => {
+export const EmptyState: FC<EmptyStateProps> = ({ icon, title, message, description, action }) => {
   return (
     <div className="empty-state card p-12 text-center">
       {icon && <div className="empty-state-icon mb-4 text-tertiary">{icon}</div>}
       <h3 className="text-lg font-medium mb-2">{title}</h3>
-      {message && <p className="text-tertiary mb-6">{message}</p>}
+      {(message || description) && <p className="text-tertiary mb-6">{message || description}</p>}
       {action && <Button onClick={action.onClick}>{action.label}</Button>}
     </div>
   )
@@ -616,74 +905,98 @@ export const Section: FC<SectionProps> = ({ children, className = '', padded = t
 // TABS COMPONENT
 // ============================================================
 
-export interface TabsProps {
+export interface TabsProps extends HTMLAttributes<HTMLDivElement> {
   value: string
   onValueChange: (value: string) => void
-  children: ReactNode
-  className?: string
 }
 
-export const Tabs: FC<TabsProps> = ({ value, onValueChange, children, className = '' }) => {
+interface TabsContextValue {
+  value: string
+  onValueChange: (value: string) => void
+}
+
+const TabsContext = createContext<TabsContextValue | null>(null)
+
+const useTabsContext = () => {
+  const context = useContext(TabsContext)
+  if (!context) throw new Error('Tabs components must be used within a Tabs component.')
+  return context
+}
+
+export const Tabs: FC<TabsProps> = ({
+  value,
+  onValueChange,
+  children,
+  className = '',
+  ...props
+}) => {
   return (
-    <div className={`tabs ${className}`} data-value={value}>
-      {React.Children.map(children, (child) => {
-        if (!React.isValidElement(child)) return child
-        return React.cloneElement(child, { value, onValueChange } as any)
-      })}
-    </div>
+    <TabsContext.Provider value={{ value, onValueChange }}>
+      <div {...props} className={`tabs ${className}`} data-value={value}>
+        {children}
+      </div>
+    </TabsContext.Provider>
   )
 }
 
-export interface TabListProps {
-  children: ReactNode
-  className?: string
+export type TabListProps = HTMLAttributes<HTMLDivElement>
+
+export const TabList: FC<TabListProps> = ({ children, className = '', ...props }) => {
+  return <div {...props} className={`tab-list ${className}`} role="tablist">{children}</div>
 }
 
-export const TabList: FC<TabListProps> = ({ children, className = '' }) => {
-  return <div className={`tab-list ${className}`} role="tablist">{children}</div>
-}
-
-export interface TabTriggerProps {
+export interface TabTriggerProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'value'> {
   value: string
-  children: ReactNode
-  className?: string
-  disabled?: boolean
 }
 
-export const TabTrigger: FC<TabTriggerProps> = ({ value, children, className = '', disabled = false, ...props }) => {
-  const isActive = props['data-value'] === value
+export const TabTrigger: FC<TabTriggerProps> = ({
+  value,
+  children,
+  className = '',
+  disabled = false,
+  onClick,
+  type,
+  ...props
+}) => {
+  const tabs = useTabsContext()
+  const isActive = tabs.value === value
+
   return (
     <button
+      {...props}
+      type={type ?? 'button'}
       role="tab"
       aria-selected={isActive}
       aria-controls={`panel-${value}`}
       id={`tab-${value}`}
       disabled={disabled}
       className={`tab-trigger ${isActive ? 'active' : ''} ${className}`}
-      onClick={() => !disabled && props.onValueChange(value)}
-      {...props}
+      onClick={(event) => {
+        onClick?.(event)
+        if (!disabled && !event.defaultPrevented) tabs.onValueChange(value)
+      }}
     >
       {children}
     </button>
   )
 }
 
-export interface TabContentProps {
+export interface TabContentProps extends Omit<HTMLAttributes<HTMLDivElement>, 'value'> {
   value: string
-  children: ReactNode
-  className?: string
 }
 
 export const TabContent: FC<TabContentProps> = ({ value, children, className = '', ...props }) => {
-  const isActive = props['data-value'] === value
+  const tabs = useTabsContext()
+  const isActive = tabs.value === value
+
   return (
     <div
+      {...props}
       role="tabpanel"
       id={`panel-${value}`}
       aria-labelledby={`tab-${value}`}
       hidden={!isActive}
       className={`tab-content ${className}`}
-      {...props}
     >
       {children}
     </div>
@@ -714,9 +1027,6 @@ export const Container: FC<ContainerProps> = ({ children, size = 'default', clas
     </div>
   )
 }
-
-// Import Package icon for EmptyState
-import { Package } from 'lucide-react'
 
 // Re-export PaymentSuccessAnimation
 export { PaymentSuccessAnimation } from './PaymentSuccessAnimation'

@@ -10,8 +10,8 @@
 .pazuri-fish-icon {
   display: block;
   width: auto;
-  height: 60px;
-  max-width: 120px;
+  height: 40px;
+  max-width: 81px;
   flex: 0 0 auto;
   object-fit: contain;
   object-position: center;
@@ -27,18 +27,18 @@
 }
 
 .pazuri-brand-copy strong {
-  color: #0066CC;
-  font-family: 'Poppins', sans-serif;
+  color: var(--brand-blue);
+  font-family: var(--font-display);
   font-size: 1.38rem;
-  font-weight: 800;
+  font-weight: 600;
   letter-spacing: -0.04em;
   white-space: nowrap;
 }
 
 .pazuri-brand-copy small {
   margin-top: 0.32rem;
-  color: #FF9500;
-  font-family: 'Poppins', sans-serif;
+  color: var(--brand-orange);
+  font-family: var(--font-display);
   font-size: 0.72rem;
   font-weight: 500;
   letter-spacing: 0.02em;
@@ -54,8 +54,8 @@
 @media (max-width: 760px) {
   .pazuri-fish-icon,
   .site-logo {
-    height: 48px;
-    max-width: 100px;
+    height: 34px;
+    max-width: 71px;
   }
 
   .pazuri-brand {

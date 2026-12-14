@@ -1,11 +1,20 @@
 import type { ImgHTMLAttributes } from 'react'
 import { publicApi, authApi, customerApi, walletApi, loyaltyApi, adminApi, apiUrl, clearApiCache, type ApiError } from '../lib/api'
 
-export type Category = 'All Products' | 'Raw Fish Butchery' | 'Fish and Craft Kitchen' | 'Combos' | 'Others'
+export const APPROVED_PRODUCT_CATEGORIES = [
+  'Raw Fish Butchery',
+  'Cooked Fish & Kraft Kitchen',
+  'Combos & Snacks',
+  'Others',
+] as const
+
+export type Category = 'All Products' | typeof APPROVED_PRODUCT_CATEGORIES[number]
 
 export type HomepageCategory = {
   id: number
   name: string
+  description?: string
+  slug?: string
   image_url: string
   display_order: number
   is_active: boolean
@@ -17,6 +26,7 @@ export type Product = {
   sku?: string
   name: string
   category: string
+  category_id?: number | null
   description: string
   price?: number
   selling_price?: number
@@ -32,10 +42,32 @@ export type Product = {
   status?: 'Active' | 'Draft' | 'Out of Stock'
   discount_price?: number | null
   serving_sizes?: string[]
+  variations?: ProductVariation[]
+}
+
+export const KITCHEN_SERVING_SIZE_OPTIONS = [
+  '1 Person',
+  '2–3 People',
+  '4–5 People',
+  '6–7 People',
+] as const
+
+export type ProductVariation = {
+  id: number
+  product_id: number
+  name: string
+  size_label: string
+  selling_price: number
+  price: number
+  stock_quantity: number
+  is_active: boolean
+  display_order: number
 }
 
 export type CartItem = Product & {
   quantity: number
+  variation_id?: number
+  variation_name?: string
 }
 
 export const CART_STORAGE_KEY = 'pazuri-cart-v1'
@@ -43,17 +75,18 @@ export const CART_STORAGE_KEY = 'pazuri-cart-v1'
 export const normalizeCartItems = (value: unknown): CartItem[] => {
   if (!Array.isArray(value)) return []
 
-  const normalized = new Map<number, CartItem>()
+  const normalized = new Map<string, CartItem>()
   value.forEach((entry) => {
     if (!entry || typeof entry !== 'object') return
     const item = entry as CartItem
     if (!Number.isInteger(item.id) || item.id <= 0) return
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1))
-    const existing = normalized.get(item.id)
+    const cartKey = `${item.id}:${item.variation_id || 0}`
+    const existing = normalized.get(cartKey)
     if (existing) {
       existing.quantity += quantity
     } else {
-      normalized.set(item.id, { ...item, quantity })
+      normalized.set(cartKey, { ...item, quantity })
     }
   })
   return Array.from(normalized.values())
@@ -109,8 +142,31 @@ export type Offer = {
   expiry_date?: string
   cta_label?: string
   cta_url?: string
+  display_location?: 'offers' | 'deals'
   product?: Product
   demo_only?: boolean
+}
+
+export type Deal = {
+  id: number
+  title: string
+  description: string
+  image_url?: string
+  deal_type: string
+  product_ids: number[]
+  original_price: number
+  deal_price: number
+  discount_amount: number
+  discount_percentage: number
+  discount_info: string
+  start_date?: string | null
+  end_date?: string | null
+  is_active: boolean
+  is_featured: boolean
+  display_order: number
+  display_location?: 'offers' | 'deals'
+  created_at?: string | null
+  updated_at?: string | null
 }
 
 export type HeroContent = {
@@ -307,8 +363,20 @@ export type Order = {
   discount: number
   delivery_fee: number
   total: number
+  amount_paid?: number
+  amount_due?: number
   order_status: string
   payment_status: string
+  payment_history?: Array<{
+    id: number
+    payment_method: string
+    payment_reference: string | null
+    amount: number
+    verification_source: string
+    note: string
+    verified_at: string | null
+    verified_by?: number | null
+  }>
   whatsapp_status: string
   items: Array<{
     id: number
@@ -323,26 +391,118 @@ export type Order = {
     id: number
     status: string
     note: string
+    updated_by?: string
+    admin_id?: number | null
     created_at: string
   }>
+  delivery_zone: string | null
+  destination_name: string | null
+  destination_type: string | null
+  destination_address: string | null
+  additional_location_details: string
+  building_location_details?: string
+  dispatch_hub: string | null
+}
+
+export type DeliveryZone = {
+  id: number
+  code?: string | null
+  name: string
+  fee_kes: number
+  minimum_order_amount?: number
+  dispatch_hub: string
+  is_active: boolean
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type DeliveryDestination = {
+  id: number
+  zone_id: number
+  fee_kes: number
+  name: string
+  type: string
+  corridor?: string
+  address: string
+  latitude: number | null
+  longitude: number | null
+  is_active: boolean
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type DeliveryZoneCalculateRequest = {
+  latitude: number
+  longitude: number
+}
+
+export type DeliveryZoneCalculateResponse = {
+  success: boolean
+  distance_km: number
+  distance_miles: number
+  zone_number: number
+  delivery_fee: number
+  currency: string
+  shop_coordinates: { latitude: number; longitude: number; address: string }
+  error?: string
+  max_radius_miles?: number
+}
+
+export type DeliveryCircularZoneBoundary = {
+  zone: number
+  inner_radius_miles: number
+  outer_radius_miles: number
+  fee: number
+}
+
+export type DeliveryCircularZonesResponse = {
+  shop_coordinates: { latitude: number; longitude: number; address: string }
+  zone_boundaries: DeliveryCircularZoneBoundary[]
+  config: { interval_miles: number; price_per_interval: number; max_radius_miles: number }
+}
+
+export type DeliveryShopCoordinatesResponse = {
+  latitude: number
+  longitude: number
+  address: string
+}
+
+export type BusinessHoursStatus = {
+  timezone: 'Africa/Nairobi'
+  schedule: Record<string, { open: string; close: string }>
+  manual_status: 'AUTO' | 'OPEN' | 'CLOSED'
+  ordering_enabled: boolean
+  is_open: boolean
+  can_order: boolean
+  next_open_at: string | null
+  message: string
 }
 
 // Category name mapping from legacy names to approved categories
 export const CATEGORY_NAME_MAP: Record<string, string> = {
   'fish butchery': 'Raw Fish Butchery',
+  'fish butcheries': 'Raw Fish Butchery',
   'raw fish': 'Raw Fish Butchery',
-  'fish and crustaceans': 'Fish and Craft Kitchen',
-  'fish & crustaceans': 'Fish and Craft Kitchen',
-  'fish & craft': 'Fish and Craft Kitchen',
-  'fish & craft kitchen': 'Fish and Craft Kitchen',
-  'fish and craft': 'Fish and Craft Kitchen',
-  'fish and kitchen': 'Fish and Craft Kitchen',
-  'kitchen': 'Fish and Craft Kitchen',
-  'drinks': 'Others',
+  'raw fish butchery': 'Raw Fish Butchery',
+  'fish and craft': 'Cooked Fish & Kraft Kitchen',
+  'fish & craft': 'Cooked Fish & Kraft Kitchen',
+  'fish and craft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'fish & craft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'fish and kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'fish & kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'cooked fish and kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'cooked fish & kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'fish and kitchen': 'Cooked Fish & Kraft Kitchen',
+  'kitchen': 'Cooked Fish & Kraft Kitchen',
+  'combos': 'Combos & Snacks',
+  'combos and snacks': 'Combos & Snacks',
+  'combos & snacks': 'Combos & Snacks',
+  'others': 'Others',
   'other': 'Others',
   'miscellaneous': 'Others',
   'accessories': 'Others',
   'merchandise': 'Others',
+  'drinks': 'Others',
 }
 
 export const normalizeCategoryName = (name: string): string => {
@@ -352,30 +512,40 @@ export const normalizeCategoryName = (name: string): string => {
 
 export const DEFAULT_SHOP_CATEGORIES: HomepageCategory[] = [
   { id: -1, name: 'Raw Fish Butchery', image_url: '/images/products/fish-cuts.jpg', display_order: 0, is_active: true, show_on_homepage: true },
-  { id: -2, name: 'Fish and Craft Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 1, is_active: true, show_on_homepage: true },
-  { id: -3, name: 'Combos', image_url: '/images/products/family-combo.jpg', display_order: 2, is_active: true, show_on_homepage: true },
+  { id: -2, name: 'Cooked Fish & Kraft Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 1, is_active: true, show_on_homepage: true },
+  { id: -3, name: 'Combos & Snacks', image_url: '/images/products/family-combo.jpg', display_order: 2, is_active: true, show_on_homepage: true },
   { id: -4, name: 'Others', image_url: '/images/products/fresh-drink.jpg', display_order: 3, is_active: true, show_on_homepage: true },
 ]
 
 export const categorySlugFor = (name: string) =>
-  name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  normalizeCategoryName(name).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 
 export const getShopCategories = (categories: HomepageCategory[], includeHidden = false) => {
-  const normalizedCategories = categories.map(cat => ({
-    ...cat,
-    name: normalizeCategoryName(cat.name)
-  })).filter((category) => DEFAULT_SHOP_CATEGORIES.some((fallback) => fallback.name === category.name))
-  const activeCategories = normalizedCategories.filter((category) => category.is_active !== false)
-  const defaultCategories = DEFAULT_SHOP_CATEGORIES.map((fallback) => {
-    const category = activeCategories.find((item) => item.name.toLowerCase() === fallback.name.toLowerCase())
-    return category ? { ...fallback, ...category, image_url: category.image_url || fallback.image_url } : fallback
-  })
-  const additionalCategories = activeCategories.filter((category) =>
-    (includeHidden || category.show_on_homepage !== false)
-    && !DEFAULT_SHOP_CATEGORIES.some((fallback) => fallback.name.toLowerCase() === category.name.toLowerCase()),
-  )
+  const allowedNames = new Set(DEFAULT_SHOP_CATEGORIES.map((category) => category.name))
+  const normalizedCategories = new Map<string, { category: HomepageCategory; isCanonicalName: boolean }>()
 
-  return [...defaultCategories, ...additionalCategories]
+  categories.forEach((category) => {
+    const name = normalizeCategoryName(category.name)
+    if (
+      !allowedNames.has(name)
+      || category.is_active === false
+      || (!includeHidden && category.show_on_homepage === false)
+    ) return
+
+    const current = normalizedCategories.get(name)
+    const isCanonicalName = category.name.trim() === name
+    if (!current || (isCanonicalName && !current.isCanonicalName)) {
+      normalizedCategories.set(name, {
+        category: { ...category, name },
+        isCanonicalName,
+      })
+    }
+  })
+
+  return Array.from(normalizedCategories.values(), ({ category }) => {
+    const fallback = DEFAULT_SHOP_CATEGORIES.find((item) => item.name === category.name)
+    return { ...fallback, ...category, image_url: category.image_url || fallback?.image_url || '' }
+  })
 }
 
 export const formatInteger = (value: number | string) =>

@@ -73,6 +73,28 @@ describe('authApi', () => {
     expect(fetchMock.mock.calls[0][1].cache).toBe('no-store')
   })
 
+  it('does not share authenticated GET responses between customer tokens', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const authorization = new Headers(init?.headers).get('Authorization')
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ authorization }),
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(api.get('customer/orders', {
+      headers: { Authorization: 'Bearer customer-one' },
+    })).resolves.toEqual({ authorization: 'Bearer customer-one' })
+    await expect(api.get('customer/orders', {
+      headers: { Authorization: 'Bearer customer-two' },
+    })).resolves.toEqual({ authorization: 'Bearer customer-two' })
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it('fetches admin offers without using a cached list', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
