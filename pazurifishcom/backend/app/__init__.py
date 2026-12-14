@@ -12,13 +12,12 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
-from app.config import Config, _is_production_runtime, sumspay_startup_diagnostics
+from app.config import Config, _is_production_runtime
 from app.extensions import db
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation,
-    SumsPayPayment, SumsPayWebhookEvent,
 )
 from app.category_names import (
     FISH_BUTCHERIES,
@@ -41,8 +40,6 @@ from app.routes.deals import deals_bp
 from app.routes.delivery import delivery_bp
 from app.routes.offers import offers_bp
 from app.routes.orders import orders_bp
-from app.routes.payments import payments_bp  # SumsPay STK Push integration
-from app.routes.sumspay_webhook import sumspay_webhook_bp  # SumsPay webhook handler
 from app.routes.notifications import notifications_bp
 from app.routes.products import products_bp
 from app.routes.settings import settings_bp
@@ -540,10 +537,6 @@ def migrate_fish_kraft_category_name():
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
-    app.logger.info(
-        'SumsPay startup configuration diagnostics: %s',
-        sumspay_startup_diagnostics(),
-    )
 
     db.init_app(app)
 
@@ -1029,8 +1022,6 @@ def create_app():
     app.register_blueprint(loyalty_bp)
     app.register_blueprint(legal_bp)
     app.register_blueprint(wallet_bp)
-    app.register_blueprint(payments_bp)  # SumsPay STK Push integration
-    app.register_blueprint(sumspay_webhook_bp)  # SumsPay webhook handler
     @app.route('/api/health')
     def health():
         """Liveness probe - basic application health"""
