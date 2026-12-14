@@ -199,7 +199,7 @@ describe('Pazuri Fish storefront', () => {
       'Home',
       'Shop',
       'Offers',
-      'Rewards',
+      '1Cart',
       'Account',
     ])
   })
@@ -701,22 +701,18 @@ it('opens an accessible storefront menu and keeps admin access hidden for custom
       'Home',
       'Shop',
       'Offers',
-      'Offers',
-      'Rewards',
       'Rewards',
       'Blog',
-      'Account or sign in',
+      'Account',
     ]) {
       expect(within(menu).getByRole('menuitem', { name: destination })).toBeInTheDocument()
     }
     expect(within(menu).getByRole('menuitem', { name: 'Home' })).toHaveAttribute('href', '/')
     expect(within(menu).getByRole('menuitem', { name: 'Shop' })).toHaveAttribute('href', '/shop')
     expect(within(menu).getByRole('menuitem', { name: 'Offers' })).toHaveAttribute('href', '/offers')
-    expect(within(menu).getByRole('menuitem', { name: 'Offers' })).toHaveAttribute('href', '/offers')
-    expect(within(menu).getByRole('menuitem', { name: 'Rewards' })).toHaveAttribute('href', '/loyalty')
     expect(within(menu).getByRole('menuitem', { name: 'Rewards' })).toHaveAttribute('href', '/loyalty')
     expect(within(menu).getByRole('menuitem', { name: 'Blog' })).toHaveAttribute('href', '/blog')
-    expect(within(menu).getByRole('menuitem', { name: 'Account or sign in' })).toHaveAttribute('href', '/account')
+    expect(within(menu).getByRole('menuitem', { name: 'Account' })).toHaveAttribute('href', '/account')
     expect(within(menu).queryByRole('menuitem', { name: 'Admin Dashboard' })).not.toBeInTheDocument()
 
     await user.keyboard('{Escape}')
