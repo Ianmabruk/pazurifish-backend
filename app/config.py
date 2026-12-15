@@ -5,6 +5,15 @@ from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
 from dotenv import dotenv_values, load_dotenv
 
 
+_SUMSPAY_ENV_KEYS = (
+    'SUMSPAY_ENVIRONMENT',
+    'SUMSPAY_BASE_URL',
+    'SUMSPAY_API_KEY',
+    'SUMSPAY_CONSUMER_KEY',
+    'SUMSPAY_CONSUMER_SECRET',
+    'SUMSPAY_WALLET_NUMBER',
+    'SUMSPAY_WEBHOOK_SECRET',
+)
 _RENDER_ENV_MARKERS = (
     'RENDER',
     'RENDER_SERVICE_ID',
@@ -46,6 +55,62 @@ if not _IS_RENDER_RUNTIME:
     if _BACKEND_DOTENV_PATH.is_file():
         _LOCAL_DOTENV_VALUES = dotenv_values(_BACKEND_DOTENV_PATH)
     load_dotenv(dotenv_path=_BACKEND_DOTENV_PATH, override=False)
+    for _name in _SUMSPAY_ENV_KEYS:
+        _value = _LOCAL_DOTENV_VALUES.get(_name)
+        if _value is not None:
+            os.environ[_name] = _value
+
+
+def _sumspay_value_source(name):
+    if _IS_RENDER_RUNTIME:
+        return 'render_environment' if name in os.environ else 'missing'
+    if (
+        name in _LOCAL_DOTENV_VALUES
+        and _LOCAL_DOTENV_VALUES[name] is not None
+        and os.environ.get(name) == _LOCAL_DOTENV_VALUES[name]
+    ):
+        return 'backend_dotenv'
+    return 'process_environment' if name in os.environ else 'missing'
+
+
+def sumspay_startup_diagnostics():
+    mode = os.environ.get('SUMSPAY_ENVIRONMENT', '').strip().lower()
+    base_url_host = urlparse(os.environ.get('SUMSPAY_BASE_URL', '')).hostname
+    consumer_key = os.environ.get('SUMSPAY_CONSUMER_KEY', '')
+    consumer_secret = os.environ.get('SUMSPAY_CONSUMER_SECRET', '')
+    wallet_number = os.environ.get('SUMSPAY_WALLET_NUMBER', '')
+    webhook_secret = os.environ.get('SUMSPAY_WEBHOOK_SECRET', '')
+    return {
+        'runtime': 'render' if _IS_RENDER_RUNTIME else 'local',
+        'mode': mode or 'missing',
+        'mode_source': _sumspay_value_source('SUMSPAY_ENVIRONMENT'),
+        'base_url_host': base_url_host or 'missing',
+        'base_url_source': _sumspay_value_source('SUMSPAY_BASE_URL'),
+        'consumer_key': {
+            'source': _sumspay_value_source('SUMSPAY_CONSUMER_KEY'),
+            'present': bool(consumer_key),
+            'length': len(consumer_key),
+            'outer_whitespace': consumer_key != consumer_key.strip(),
+            'wrapped_in_quotes': (
+                len(consumer_key) >= 2
+                and consumer_key[0] == consumer_key[-1]
+                and consumer_key[0] in {'"', "'"}
+            ),
+        },
+        'consumer_secret': {
+            'source': _sumspay_value_source('SUMSPAY_CONSUMER_SECRET'),
+            'present': bool(consumer_secret),
+            'outer_whitespace': consumer_secret != consumer_secret.strip(),
+        },
+        'wallet_number': {
+            'source': _sumspay_value_source('SUMSPAY_WALLET_NUMBER'),
+            'present': bool(wallet_number),
+        },
+        'webhook_secret': {
+            'source': _sumspay_value_source('SUMSPAY_WEBHOOK_SECRET'),
+            'present': bool(webhook_secret),
+        },
+    }
 
 
 def _normalize_database_url(database_url):
