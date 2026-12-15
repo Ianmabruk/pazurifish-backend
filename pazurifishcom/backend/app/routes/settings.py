@@ -28,12 +28,36 @@ DEFAULT_SETTINGS = {
     'social_media': '{}',
     'currency': 'KES',
     'delivery_fee': '0',
+    'featured_menu_config': json.dumps({
+        'brand_heading': 'Pazuri Fish',
+        'delivery_tagline': 'Fresh Delivery Every Day',
+        'section_title': 'Our Best Sellers & Combos',
+        'cta_text': 'Shop All Meals →',
+        'cta_url': '/shop',
+        'footer_note': 'Free delivery on orders over Ksh 2,000. Delivered fresh daily.',
+        'items': [
+            {'id': 1, 'name': 'Fish & Chips', 'price': 675, 'image_url': '/images/menu/fish-chips.jpg', 'visible': True, 'display_order': 1},
+            {'id': 2, 'name': 'Fillet & Chips', 'price': 600, 'image_url': '/images/menu/fillet-chips.jpg', 'visible': True, 'display_order': 2},
+            {'id': 3, 'name': 'Tilapia Wet Fry with Ugali & Spinach', 'price': 700, 'image_url': '/images/menu/tilapia-wet-fry.jpg', 'visible': True, 'display_order': 3},
+            {'id': 4, 'name': 'Chips & Fish Fingers', 'price': 370, 'image_url': '/images/menu/chips-fish-fingers.jpg', 'visible': True, 'display_order': 4},
+        ],
+        'next_id': 5,
+    }),
 }
 
 
 def settings_dict():
     values = {setting.key: setting.value for setting in AdminSetting.query.all()}
-    return {key: values.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
+    result = {key: values.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
+    
+    # Parse featured_menu_config JSON string to object
+    if 'featured_menu_config' in result and isinstance(result['featured_menu_config'], str):
+        try:
+            result['featured_menu_config'] = json.loads(result['featured_menu_config'])
+        except json.JSONDecodeError:
+            result['featured_menu_config'] = DEFAULT_SETTINGS['featured_menu_config']
+    
+    return result
 
 
 @settings_bp.get('/settings')
@@ -85,6 +109,35 @@ def manage_settings():
                 normalized_values['ordering_enabled'] = enabled.lower()
             else:
                 return jsonify({'error': 'ordering_enabled must be true or false.'}), 400
+
+        if 'featured_menu_config' in payload:
+            config = payload['featured_menu_config']
+            if not isinstance(config, dict):
+                return jsonify({'error': 'featured_menu_config must be an object.'}), 400
+            
+            # Validate required fields
+            required_fields = ['brand_heading', 'delivery_tagline', 'section_title', 'cta_text', 'cta_url', 'footer_note', 'items']
+            for field in required_fields:
+                if field not in config:
+                    return jsonify({'error': f'featured_menu_config missing required field: {field}'}), 400
+            
+            # Validate items array
+            if not isinstance(config['items'], list):
+                return jsonify({'error': 'featured_menu_config.items must be an array.'}), 400
+            
+            for i, item in enumerate(config['items']):
+                if not isinstance(item, dict):
+                    return jsonify({'error': f'Item {i} must be an object.'}), 400
+                if 'name' not in item or not str(item['name']).strip():
+                    return jsonify({'error': f'Item {i} must have a non-empty name.'}), 400
+                if 'price' not in item or not isinstance(item['price'], (int, float)) or item['price'] < 0:
+                    return jsonify({'error': f'Item {i} must have a valid non-negative price.'}), 400
+                if 'visible' in item and not isinstance(item['visible'], bool):
+                    return jsonify({'error': f'Item {i} visible must be a boolean.'}), 400
+                if 'display_order' in item and not isinstance(item['display_order'], (int, float)):
+                    return jsonify({'error': f'Item {i} display_order must be a number.'}), 400
+            
+            normalized_values['featured_menu_config'] = json.dumps(config)
 
         for key, value in payload.items():
             if key in normalized_values:

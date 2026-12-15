@@ -77,6 +77,11 @@ import {
   Shield,
   ClipboardList,
   Printer,
+  Utensils,
+  GripVertical,
+  Monitor,
+  Smartphone,
+  Save,
 } from 'lucide-react'
 import { FaFacebookF, FaInstagram, FaTiktok } from 'react-icons/fa6'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
@@ -218,6 +223,8 @@ function StorefrontPage() {
   const [heroSwipeStart, setHeroSwipeStart] = useState<number | null>(null)
   const [homepageCategories, setHomepageCategories] = useState<HomepageCategory[]>(DEFAULT_SHOP_CATEGORIES)
   const [businessPhone, setBusinessPhone] = useState('+254792198117')
+  const [featuredMenu, setFeaturedMenu] = useState<FeaturedMenuConfig | null>(null)
+  const [featuredMenuLoading, setFeaturedMenuLoading] = useState(true)
   const [cart, setCart] = useState<CartItem[]>(() => {
     return readCartItems()
   })
@@ -560,11 +567,33 @@ function StorefrontPage() {
         const settings = settingsResult.value?.settings
         const configuredPhone = String(settings?.contact_phone || '').trim()
         if (configuredPhone) setBusinessPhone(configuredPhone)
+        if (settings?.featured_menu_config) {
+          try {
+            const parsed = typeof settings.featured_menu_config === 'string' 
+              ? JSON.parse(settings.featured_menu_config) 
+              : settings.featured_menu_config
+            setFeaturedMenu(parsed as FeaturedMenuConfig)
+          } catch (e) {
+            console.error('Failed to parse featured_menu_config:', e)
+          }
+        }
+        setFeaturedMenuLoading(false)
+      } else {
+        setFeaturedMenuLoading(false)
       }
     }
 
     void loadContent()
   }, [productsRetryCount])
+
+  // Listen for featured menu updates from admin
+  useEffect(() => {
+    const handleMenuUpdate = (event: CustomEvent<FeaturedMenuConfig>) => {
+      setFeaturedMenu(event.detail)
+    }
+    window.addEventListener('pazuri-menu-updated', handleMenuUpdate as EventListener)
+    return () => window.removeEventListener('pazuri-menu-updated', handleMenuUpdate as EventListener)
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -1258,28 +1287,75 @@ function StorefrontPage() {
           </div>
         </section>
 
-        {/* BOTTOM PROMO SECTION - Redesigned */}
-        <section className="bottom-promo-redesigned" aria-label="Ready to check out">
-          <StorefrontImage
-            className="bottom-promo-image"
-            source="/images/products/family-combo.jpg"
-            alt=""
-            aria-hidden="true"
-            fallback={defaultHero.image_url}
-            sizes="(max-width: 760px) 70vw, 40vw"
-          />
-          <div className="bottom-promo-content">
-            <p className="bottom-promo-kicker">FRESH DELIVERY EVERY DAY</p>
-            <h2>Ready to Check Out?</h2>
-            <p>Order your fresh fish online and enjoy convenient delivery straight to your doorstep.</p>
-            <button
-              type="button"
-              className="bottom-promo-btn"
-              onClick={() => navigate('/shop/raw-fish-butchery')}
-            >
-              Shop Now <ArrowRight size={15} />
-            </button>
-          </div>
+        {/* FEATURED MENU SECTION */}
+        <section className="featured-menu-section" id="featured-menu" aria-label="Our Best Sellers & Combos">
+          {featuredMenuLoading ? (
+            <div className="featured-menu-loading" role="status">
+              <div className="loading-skeleton header-skeleton" />
+              <div className="loading-skeleton title-skeleton" />
+              <div className="loading-skeleton grid-skeleton">
+                <div className="loading-skeleton card-skeleton" />
+                <div className="loading-skeleton card-skeleton" />
+              </div>
+              <div className="loading-skeleton grid-skeleton">
+                <div className="loading-skeleton card-skeleton" />
+                <div className="loading-skeleton card-skeleton" />
+              </div>
+              <div className="loading-skeleton footer-skeleton" />
+            </div>
+          ) : featuredMenu ? (
+            <>
+              <div className="featured-menu-header">
+                <PazuriBrand iconSize={56} className="featured-menu-brand" />
+                <p className="featured-menu-tagline">{featuredMenu.delivery_tagline}</p>
+              </div>
+              <h2 className="featured-menu-title">{featuredMenu.section_title}</h2>
+              <div className="featured-menu-grid">
+                {(() => {
+                  const activeItems = featuredMenu.items
+                    .filter(item => item.visible && item.name.trim() && item.price > 0)
+                    .sort((a, b) => (a.display_order || 999) - (b.display_order || 999))
+                    .slice(0, 4)
+                  
+                  return activeItems.length > 0 ? (
+                    activeItems.map((item) => (
+                      <article key={item.id} className="featured-menu-card">
+                        <div className="featured-menu-image-wrap">
+                          {item.image_url ? (
+                            <img src={item.image_url} alt={item.name} className="featured-menu-image" loading="lazy" />
+                          ) : (
+                            <div className="featured-menu-image placeholder">🍽️</div>
+                          )}
+                        </div>
+                        <div className="featured-menu-info">
+                          <h3 className="featured-menu-name">{item.name}</h3>
+                          <p className="featured-menu-price">Ksh {item.price.toLocaleString()}</p>
+                        </div>
+                      </article>
+                    ))
+                  ) : (
+                    <div className="featured-menu-empty" style={{ gridColumn: '1 / -1' }}>
+                      <p>No featured meals available at the moment.</p>
+                    </div>
+                  )
+                })()}
+              </div>
+              <div className="featured-menu-footer">
+                <button
+                  type="button"
+                  className="featured-menu-cta"
+                  onClick={() => navigate(featuredMenu.cta_url || '/shop')}
+                >
+                  {featuredMenu.cta_text || 'Shop All Meals →'}
+                </button>
+                <p className="featured-menu-footer-note">{featuredMenu.footer_note}</p>
+              </div>
+            </>
+          ) : (
+            <div className="featured-menu-empty-state">
+              <p>Featured menu is not configured yet.</p>
+            </div>
+          )}
         </section>
       </main>
 
@@ -4835,6 +4911,7 @@ function AdminDashboardPage() {
     { id: 'Products', icon: Box, label: 'Products' },
     { id: 'Orders', icon: ShoppingBag, label: 'Orders' },
     { id: 'Offers', icon: Tag, label: 'Offers' },
+    { id: 'Featured Menu', icon: Utensils, label: 'Featured Menu' },
     { id: 'Categories', icon: Layers, label: 'Categories' },
     { id: 'Loyalty', icon: Gift, label: 'Loyalty' },
     { id: 'Blog', icon: Newspaper, label: 'Blog' },
@@ -4866,7 +4943,7 @@ function AdminDashboardPage() {
           </div>
           <div className="sidebar-nav-group">
             <span className="sidebar-group-label">Content</span>
-            {adminSections.slice(4, 7).map((item) => (
+            {adminSections.slice(5, 8).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -4882,7 +4959,7 @@ function AdminDashboardPage() {
           </div>
           <div className="sidebar-nav-group">
             <span className="sidebar-group-label">Settings</span>
-            {adminSections.slice(7).map((item) => (
+            {adminSections.slice(8).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -4939,6 +5016,7 @@ function AdminDashboardPage() {
             {section === 'Products' && <ProductsSection />}
             {section === 'Orders' && <OrdersSection />}
             {section === 'Offers' && <OffersSection />}
+            {section === 'Featured Menu' && <FeaturedMenuSection />}
             {section === 'Categories' && <CategoriesSection />}
             {section === 'Loyalty' && <LoyaltyEnrollmentSection />}
             {section === 'Blog' && <BlogAdminSection />}
@@ -7255,6 +7333,460 @@ function SettingsSection() {
           </div>
         </form>
       </Card>
+    </div>
+  )
+}
+
+function FeaturedMenuSection() {
+  const [config, setConfig] = useState<FeaturedMenuConfig>({
+    brand_heading: 'Pazuri Fish',
+    delivery_tagline: 'Fresh Delivery Every Day',
+    section_title: 'Our Best Sellers & Combos',
+    cta_text: 'Shop All Meals →',
+    cta_url: '/shop',
+    footer_note: 'Free delivery on orders over Ksh 2,000. Delivered fresh daily.',
+    items: [],
+    next_id: 5,
+  })
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [message, setMessage] = useState('')
+  const [previewMode, setPreviewMode] = useState<'desktop' | 'mobile'>('desktop')
+
+  useEffect(() => {
+    const loadConfig = async () => {
+      try {
+        const token = localStorage.getItem('pazuri-admin-token')
+        if (!token) return
+        const response = await fetch(apiUrl('settings'), { headers: { Authorization: `Bearer ${token}` } })
+        const payload = await response.json()
+        if (payload.settings?.featured_menu_config) {
+          const fm = payload.settings.featured_menu_config
+          setConfig(prev => ({
+            ...prev,
+            ...fm,
+            items: fm.items || prev.items,
+          }))
+        }
+      } catch (error) {
+        console.error('Failed to load featured menu config:', error)
+      } finally {
+        setLoading(false)
+      }
+    }
+    loadConfig()
+  }, [])
+
+  const updateConfig = (updates: Partial<FeaturedMenuConfig>) => {
+    setConfig(prev => ({ ...prev, ...updates }))
+  }
+
+  const updateItem = (index: number, field: string, value: any) => {
+    setConfig(prev => {
+      const newItems = [...prev.items]
+      newItems[index] = { ...newItems[index], [field]: value }
+      return { ...prev, items: newItems }
+    })
+  }
+
+  const addItem = () => {
+    setConfig(prev => ({
+      ...prev,
+      items: [
+        ...prev.items,
+        { id: prev.next_id, name: '', price: 0, image_url: '', visible: true, display_order: prev.items.length + 1 }
+      ],
+      next_id: prev.next_id + 1,
+    }))
+  }
+
+  const removeItem = (index: number) => {
+    setConfig(prev => ({
+      ...prev,
+      items: prev.items.filter((_, i) => i !== index).map((item, i) => ({ ...item, display_order: i + 1 }))
+    }))
+  }
+
+  const moveItem = (fromIndex: number, toIndex: number) => {
+    setConfig(prev => {
+      const newItems = [...prev.items]
+      const [removed] = newItems.splice(fromIndex, 1)
+      newItems.splice(toIndex, 0, removed)
+      return { ...prev, items: newItems.map((item, i) => ({ ...item, display_order: i + 1 })) }
+    })
+  }
+
+  const handleImageUpload = async (file: File, itemIndex: number) => {
+    const token = localStorage.getItem('pazuri-admin-token')
+    if (!token) return
+    const formData = new FormData()
+    formData.append('file', file)
+    try {
+      const response = await fetch(apiUrl('admin/uploads'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+      })
+      const payload = await response.json()
+      if (payload.image_url) {
+        updateItem(itemIndex, 'image_url', payload.image_url)
+      }
+    } catch (error) {
+      console.error('Image upload failed:', error)
+    }
+  }
+
+  const saveAndPublish = async () => {
+    const token = localStorage.getItem('pazuri-admin-token')
+    if (!token) return
+    
+    // Validate
+    const visibleItems = config.items.filter(item => item.visible && item.name.trim() && item.price > 0)
+    if (visibleItems.length === 0) {
+      setMessage('At least one visible item with name and price is required.')
+      return
+    }
+
+    setSaving(true)
+    setMessage('')
+    try {
+      const response = await fetch(apiUrl('admin/settings'), {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ featured_menu_config: config }),
+      })
+      const payload = await response.json()
+      if (!response.ok) throw new Error(payload.error || 'Save failed')
+      
+      // Dispatch event to refresh storefront
+      window.dispatchEvent(new CustomEvent('pazuri-menu-updated', { detail: config }))
+      setMessage('Featured Menu published successfully!')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Failed to publish')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // Calculate active items for display
+  const activeItems = config.items.filter(item => item.visible && item.name.trim() && item.price > 0)
+  const displayItems = activeItems.slice(0, 4)
+
+  if (loading) {
+    return (
+      <div className="admin-section">
+        <div className="admin-loading">Loading Featured Menu configuration…</div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="section featured-menu-admin">
+      <div className="page-header">
+        <div className="page-header-content">
+          <p className="section-kicker">Featured Menu</p>
+          <h1 className="page-title">Homepage Featured Menu</h1>
+          <p className="page-subtitle">Manage the Best Sellers & Combos section on the homepage</p>
+        </div>
+      </div>
+
+      {message && (
+        <div className={`admin-alert ${message.startsWith('Failed') || message.startsWith('At least') ? 'error' : 'success'}`}>
+          {message}
+        </div>
+      )}
+
+      <div className="admin-grid">
+        {/* Editor Panel */}
+        <div className="admin-neu-card">
+          <h3 className="card-title">Menu Configuration</h3>
+          
+          <div className="form-grid">
+            <div className="form-group">
+              <label className="form-label">Brand Heading</label>
+              <input 
+                type="text" 
+                className="form-input" 
+                value={config.brand_heading} 
+                onChange={(e) => updateConfig({ brand_heading: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">Delivery Tagline</label>
+              <input 
+                type="text" 
+                className="form-input" 
+                value={config.delivery_tagline} 
+                onChange={(e) => updateConfig({ delivery_tagline: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">Section Title</label>
+              <input 
+                type="text" 
+                className="form-input" 
+                value={config.section_title} 
+                onChange={(e) => updateConfig({ section_title: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">CTA Button Text</label>
+              <input 
+                type="text" 
+                className="form-input" 
+                value={config.cta_text} 
+                onChange={(e) => updateConfig({ cta_text: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">CTA Destination URL</label>
+              <input 
+                type="text" 
+                className="form-input" 
+                value={config.cta_url} 
+                onChange={(e) => updateConfig({ cta_url: e.target.value })}
+                placeholder="/shop"
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">Footer Delivery Note</label>
+              <input 
+                type="text" 
+                className="form-input" 
+                value={config.footer_note} 
+                onChange={(e) => updateConfig({ footer_note: e.target.value })}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Menu Items */}
+        <div className="admin-neu-card">
+          <div className="card-header">
+            <h3 className="card-title">Featured Meals</h3>
+            <span className="items-count">
+              {activeItems.length} active {activeItems.length === 1 ? 'item' : 'items'} • {config.items.length} total
+            </span>
+          </div>
+          
+          {config.items.length === 0 ? (
+            <div className="empty-prompt">
+              <p>No meals configured yet. Click "Add Meal" to get started.</p>
+            </div>
+          ) : (
+            <div className="items-list">
+              {config.items.map((item, index) => (
+                <div key={item.id} className="item-row">
+                  <div className="item-drag-handle" onMouseDown={(e) => e.preventDefault()}>
+                    <GripVertical size={18} />
+                  </div>
+                  <div className="item-preview">
+                    {item.image_url ? (
+                      <img src={item.image_url} alt={item.name} className="item-thumb" />
+                    ) : (
+                      <div className="item-thumb placeholder">🍽️</div>
+                    )}
+                  </div>
+                  <div className="item-fields">
+                    <input
+                      type="text"
+                      className="form-input item-name"
+                      placeholder="Meal name"
+                      value={item.name}
+                      onChange={(e) => updateItem(index, 'name', e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      className="form-input item-price"
+                      placeholder="Price (Ksh)"
+                      value={item.price}
+                      onChange={(e) => updateItem(index, 'price', Math.max(0, Number(e.target.value)))}
+                      min="0"
+                    />
+                    <div className="item-image-upload">
+                      <input
+                        type="text"
+                        className="form-input"
+                        placeholder="Image URL"
+                        value={item.image_url}
+                        onChange={(e) => updateItem(index, 'image_url', e.target.value)}
+                      />
+                      <label className="btn btn-secondary btn-sm">
+                        <Upload size={14} />
+                        Upload
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="sr-only"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0]
+                            if (file) handleImageUpload(file, index)
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <label className="item-visibility">
+                      <input
+                        type="checkbox"
+                        checked={item.visible}
+                        onChange={(e) => updateItem(index, 'visible', e.target.checked)}
+                      />
+                      <span>Visible</span>
+                    </label>
+                  </div>
+                  <div className="item-actions">
+                    <button 
+                      type="button" 
+                      className="btn btn-ghost btn-sm" 
+                      onClick={() => moveItem(index, index - 1)}
+                      disabled={index === 0}
+                      aria-label="Move up"
+                    >
+                      <ChevronUp size={14} />
+                    </button>
+                    <button 
+                      type="button" 
+                      className="btn btn-ghost btn-sm" 
+                      onClick={() => moveItem(index, index + 1)}
+                      disabled={index === config.items.length - 1}
+                      aria-label="Move down"
+                    >
+                      <ChevronDown size={14} />
+                    </button>
+                    <button 
+                      type="button" 
+                      className="btn btn-ghost btn-sm btn-error" 
+                      onClick={() => removeItem(index)}
+                      aria-label="Delete meal"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          
+          <div className="card-footer">
+            <button type="button" className="btn btn-secondary" onClick={addItem}>
+              <Plus size={16} />
+              Add Meal
+            </button>
+          </div>
+        </div>
+
+        {/* Live Preview */}
+        <div className="admin-neu-card preview-card">
+          <div className="card-header">
+            <h3 className="card-title">Live Preview</h3>
+            <div className="preview-tabs">
+              <button 
+                className={`preview-tab ${previewMode === 'desktop' ? 'active' : ''}`}
+                onClick={() => setPreviewMode('desktop')}
+              >
+                <Monitor size={14} /> Desktop
+              </button>
+              <button 
+                className={`preview-tab ${previewMode === 'mobile' ? 'active' : ''}`}
+                onClick={() => setPreviewMode('mobile')}
+              >
+                <Smartphone size={14} /> Mobile
+              </button>
+            </div>
+          </div>
+          <div className={`preview-container ${previewMode}`}>
+            <FeaturedMenuPreview 
+              config={config} 
+              displayItems={displayItems}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Save & Publish */}
+      <div className="save-bar">
+        <button 
+          type="button" 
+          className="btn btn-primary btn-lg save-btn" 
+          onClick={saveAndPublish}
+          disabled={saving}
+        >
+          {saving ? (
+            <>
+              <Loader2 size={18} className="animate-spin" />
+              Publishing…
+            </>
+          ) : (
+            <>
+              <Save size={18} />
+              Save & Publish
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// Types and preview component
+type FeaturedMenuConfig = {
+  brand_heading: string
+  delivery_tagline: string
+  section_title: string
+  cta_text: string
+  cta_url: string
+  footer_note: string
+  items: Array<{
+    id: number
+    name: string
+    price: number
+    image_url: string
+    visible: boolean
+    display_order: number
+  }>
+  next_id: number
+}
+
+function FeaturedMenuPreview({ config, displayItems }: { config: FeaturedMenuConfig; displayItems: FeaturedMenuConfig['items'] }) {
+  return (
+    <div className="featured-menu-preview">
+      <div className="preview-header">
+        <PazuriBrand iconSize={48} className="preview-brand" />
+        <p className="preview-tagline">{config.delivery_tagline}</p>
+      </div>
+      <h2 className="preview-section-title">{config.section_title}</h2>
+      <div className="preview-grid">
+        {displayItems.length > 0 ? (
+          displayItems.map((item) => (
+            <article key={item.id} className="preview-card">
+              <div className="preview-image-wrap">
+                {item.image_url ? (
+                  <img src={item.image_url} alt={item.name} className="preview-image" />
+                ) : (
+                  <div className="preview-image placeholder">🍽️</div>
+                )}
+              </div>
+              <div className="preview-info">
+                <h3 className="preview-name">{item.name}</h3>
+                <p className="preview-price">Ksh {item.price.toLocaleString()}</p>
+              </div>
+            </article>
+          ))
+        ) : (
+          <div className="preview-empty" style={{ gridColumn: '1 / -1' }}>
+            <p>No active meals to display.</p>
+          </div>
+        )}
+      </div>
+      <div className="preview-footer">
+        <button 
+          className="preview-cta-btn"
+          onClick={() => window.location.href = config.cta_url}
+        >
+          {config.cta_text}
+        </button>
+        <p className="preview-footer-note">{config.footer_note}</p>
+      </div>
     </div>
   )
 }
