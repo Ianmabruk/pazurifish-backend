@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, ShoppingBag, Tag } from 'lucide-react'
+import { ArrowLeft, Home, ShoppingBag, Tag } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand.jsx'
 import { Button, EmptyState, LoadingState, ProductCatalogSection } from '../components/SharedComponents'
@@ -154,10 +154,15 @@ export default function OffersPage() {
         </button>
         <div className="brand-block"><PazuriBrand iconSize={52} /></div>
         <div className="offers-topbar-actions">
-          <Button variant="secondary" onClick={() => navigate('/shop')}>
-            <ShoppingBag size={16} aria-hidden="true" />
-            Shop
-          </Button>
+          <button
+            type="button"
+            className="topbar-home-btn"
+            onClick={() => navigate('/')}
+            aria-label="Go to homepage"
+            title="Home"
+          >
+            <Home size={20} strokeWidth={2} />
+          </button>
           <Button variant="primary" onClick={() => navigate('/#checkout')} aria-label={`Go to checkout, ${cartCount} cart items`}>
             <ShoppingBag size={16} aria-hidden="true" />
             Cart{cartCount > 0 ? ` (${cartCount})` : ''}

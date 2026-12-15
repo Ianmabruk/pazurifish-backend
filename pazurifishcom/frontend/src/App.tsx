@@ -48,6 +48,8 @@ import {
   MoreHorizontal,
   Image,
   LogOut as LogOutIcon,
+  Pause,
+  Radio,
   Loader2,
   HelpCircle,
   Lock,
@@ -149,6 +151,7 @@ import { chunkProductIds } from './lib/product-delete-batches'
 const LazyCategoryShopPage = lazy(() => import('./storefront/CategoryShopPage'))
 const LazyLoyaltyPage = lazy(() => import('./storefront/LoyaltyPage'))
 const LazyOffersPage = lazy(() => import('./storefront/OffersPage'))
+const LazyDealsOfTheWeekPage = lazy(() => import('./storefront/DealsOfTheWeekPage'))
 
 // Uploads an administrator-selected image file to Cloudinary via the backend
 // and returns the secure image URL. Usable from any dashboard section.
@@ -174,6 +177,7 @@ type HeroSlide = {
   description: string;
   cta_label: string;
   cta_url: string;
+  product_id?: number;
 };
 
 type AdminHeroSlide = HeroContent & {
@@ -183,6 +187,7 @@ type AdminHeroSlide = HeroContent & {
   image_name?: string;
   text_alignment?: string;
   alt_text?: string;
+  product_id?: number | null;
 }
 
 const defaultHero = {
@@ -525,6 +530,7 @@ function StorefrontPage() {
             description: slide.description || 'Order your fresh fish online and enjoy convenient delivery straight to your doorstep.',
             cta_label: slide.cta_label || 'Shop Now',
             cta_url: slide.cta_url || '/shop',
+            product_id: slide.product_id,
           }))
           setHeroSlides(mappedSlides)
         } else {
@@ -966,7 +972,7 @@ function StorefrontPage() {
                   role="menuitem"
                   onClick={() => setMenuOpen(false)}
                 >
-                  <Package size={16} />
+                  <ShoppingBag size={16} />
                   <span>Shop</span>
                 </Link>
                 <Link
@@ -977,6 +983,15 @@ function StorefrontPage() {
                 >
                   <Tag size={16} />
                   <span>Offers</span>
+                </Link>
+                <Link
+                  to="/deals-of-the-week"
+                  className="menu-dropdown-item"
+                  role="menuitem"
+                  onClick={() => setMenuOpen(false)}
+                >
+                  <Star size={16} />
+                  <span>Deals of the Week</span>
                 </Link>
                 <Link
                   to="/loyalty"
@@ -1041,9 +1056,24 @@ function StorefrontPage() {
                   <span key={`${word}-${index}`} style={{ animationDelay: `${1400 + index * 50}ms` }}>{word}</span>
                 ))}
               </p>
-              <a href={hero!.cta_url || '/shop'} className="hero-shop-link">
+              <button
+                type="button"
+                className="hero-shop-link"
+                onClick={() => {
+                  if (hero!.product_id) {
+                    const linkedProduct = products.find((p) => p.id === hero!.product_id)
+                    if (linkedProduct) {
+                      navigate(`/shop/${categorySlugFor(linkedProduct.category)}`)
+                    } else {
+                      navigate(hero!.cta_url || '/shop')
+                    }
+                  } else {
+                    navigate(hero!.cta_url || '/shop')
+                  }
+                }}
+              >
                 {hero!.cta_label || 'Shop Now'} <ArrowRight size={15} />
-              </a>
+              </button>
             </div>
             <div className="freshco-hero-images" aria-label="Pazuri Fish hero slideshow">
               {heroSlides.map((slide, index) => (
@@ -1065,7 +1095,13 @@ function StorefrontPage() {
               <p className="hero-animated-line hero-line-one">Fresh from Lake Victoria</p>
               <h1 className="hero-animated-line hero-line-two">Pazuri Fish</h1>
               <p className="hero-animated-line hero-line-three">Quality fish, delivered to your door.</p>
-              <a href="/shop" className="hero-shop-link">Shop Now <ArrowRight size={15} /></a>
+              <button
+                type="button"
+                className="hero-shop-link"
+                onClick={() => navigate('/shop/raw-fish-butchery')}
+              >
+                Shop Now <ArrowRight size={15} />
+              </button>
             </div>
           </section>
         )}
@@ -1236,16 +1272,20 @@ function StorefrontPage() {
             <p className="bottom-promo-kicker">FRESH DELIVERY EVERY DAY</p>
             <h2>Ready to Check Out?</h2>
             <p>Order your fresh fish online and enjoy convenient delivery straight to your doorstep.</p>
-            <a href="/shop" className="bottom-promo-btn">
+            <button
+              type="button"
+              className="bottom-promo-btn"
+              onClick={() => navigate('/shop/raw-fish-butchery')}
+            >
               Shop Now <ArrowRight size={15} />
-            </a>
+            </button>
           </div>
         </section>
       </main>
 
       <footer className="site-footer freshco-footer" id="contact">
-        <div className="footer-brand"><a className="brand-block" href="#top"><PazuriBrand /></a><p>Fresh Delivery Every Day</p></div>
-        <div className="footer-links"><h4>Explore</h4><ul><li><a href="/">Home</a></li><li><a href="/shop">Shop</a></li><li><a href="/loyalty">My Rewards</a></li><li><a href="/categories">Categories</a></li><li><a href="#offers">Offers</a></li></ul></div>
+        <div className="footer-brand"><Link className="brand-block" to="#top"><PazuriBrand /></Link><p>Fresh Delivery Every Day</p></div>
+        <div className="footer-links"><h4>Explore</h4><ul><li><Link to="/">Home</Link></li><li><Link to="/shop/raw-fish-butchery">Shop</Link></li><li><Link to="/loyalty">My Rewards</Link></li><li><Link to="/categories">Categories</Link></li><li><Link to="#offers">Offers</Link></li></ul></div>
         <div className="footer-contact"><h4>Contact</h4><ul><li><Phone size={15} /><a className="phone-number" href={`tel:${normalizeKenyanPhone(businessPhone) || businessPhone}`}>{formatKenyanPhone(businessPhone)}</a></li><li><MapPin size={15} /><span>Soleri Apartments, Shop No. 3, Maboko Road, Langata, Nairobi</span></li></ul></div>
         <div className="footer-actions"><h4>Follow Us</h4><div className="social-links"><a href="https://www.tiktok.com/@pazurifish?_r=1&_t=ZS-9CAD7R0dJLB" target="_blank" rel="noopener noreferrer" aria-label="Visit Pazuri Fish on TikTok"><FaTiktok aria-hidden="true" /></a><a href="https://www.facebook.com" target="_blank" rel="noopener noreferrer" aria-label="Facebook"><FaFacebookF aria-hidden="true" /></a><a href="https://www.instagram.com/pazurifish?avpt=MW04Mzk1ejU3bnp6aw==" target="_blank" rel="noopener noreferrer" aria-label="Visit Pazuri Fish on Instagram"><FaInstagram aria-hidden="true" /></a></div></div>
         <div className="copyright-bar"><span>© <span className="year-value">2026</span> Pazuri Fish. All rights reserved.</span><div><Link to="/privacy-policy">Privacy Policy</Link><button type="button" className="privacy-settings-link" onClick={() => window.dispatchEvent(new Event(PRIVACY_CONSENT_EVENT))}>Privacy Settings</button><Link to="/terms-and-conditions">Terms and Conditions</Link></div></div>
@@ -1575,8 +1615,7 @@ function StorefrontPage() {
           orderSubtotal={paymentSuccess.subtotal}
           deliveryFee={paymentSuccess.deliveryFee}
           trackingNumber={paymentSuccess.trackingNumber}
-          paymentStatus={paymentSuccess.paymentStatus}
-          paymentMethod={paymentSuccess.paymentMethod}
+          orderStatus={paymentSuccess.paymentStatus}
           createdAt={paymentSuccess.createdAt}
           customerName={paymentSuccess.customerName}
           customerPhone={paymentSuccess.customerPhone}
@@ -1623,6 +1662,7 @@ function MobileBottomNavigation() {
     { id: 'home', label: 'Home', icon: <Home size={22} /> },
     { id: 'shop', label: 'Shop', icon: <ShoppingBag size={22} /> },
     { id: 'offers', label: 'Offers', icon: <Tag size={22} /> },
+    { id: 'deals', label: 'Deals', icon: <Star size={22} /> },
     { id: 'cart', label: 'Cart', icon: <ShoppingCart size={22} strokeWidth={2} />, badge: cartCount > 0 ? cartCount : undefined },
     { id: 'account', label: 'Account', icon: <UserRound size={22} /> },
   ]
@@ -1631,6 +1671,7 @@ function MobileBottomNavigation() {
     if (pathname === '/' && !hash) return 'home'
     if (pathname.startsWith('/shop') || pathname.startsWith('/products/')) return 'shop'
     if (pathname === '/offers') return 'offers'
+    if (pathname === '/deals-of-the-week') return 'deals'
     if (pathname === '/cart') return 'cart'
     if (pathname === '/account' || pathname === '/loyalty') return 'account'
     return 'home'
@@ -1653,6 +1694,9 @@ function MobileBottomNavigation() {
         break
       case 'offers':
         navigate('/offers')
+        break
+      case 'deals':
+        navigate('/deals-of-the-week')
         break
       case 'account':
         navigate('/account')
@@ -2655,6 +2699,8 @@ function OrdersSection() {
     note: '',
     confirm_receipt: false,
   })
+  const [lastOrderId, setLastOrderId] = useState<number | null>(null)
+  const [polling, setPolling] = useState(true)
 
   const load = async () => {
     const token = localStorage.getItem('pazuri-admin-token')
@@ -2665,7 +2711,12 @@ function OrdersSection() {
       const res = await fetch(apiUrl('orders'), { headers: { Authorization: `Bearer ${token}` } })
       const payload = await res.json()
       if (!res.ok) throw new Error(payload.error || 'Unable to load orders.')
-      setOrders(Array.isArray(payload.orders) ? payload.orders : [])
+      const loadedOrders = Array.isArray(payload.orders) ? payload.orders : []
+      setOrders(loadedOrders)
+      if (loadedOrders.length > 0) {
+        const maxId = Math.max(...loadedOrders.map((o: any) => o.id))
+        setLastOrderId(maxId)
+      }
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Unable to load orders.')
     } finally {
@@ -2673,7 +2724,43 @@ function OrdersSection() {
     }
   }
 
-  useEffect(() => { load() }, [])
+  // Poll for new orders in real-time
+  useEffect(() => {
+    const token = localStorage.getItem('pazuri-admin-token')
+    if (!token) return
+
+    let intervalId: ReturnType<typeof setInterval>
+    let isActive = true
+
+    const checkForNewOrders = async () => {
+      if (!isActive || !polling) return
+      try {
+        const response = await fetch(apiUrl(`orders/latest?after_id=${lastOrderId ?? 0}`), {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (response.ok) {
+          const data = await response.json()
+          if (data.newOrdersCount > 0 && data.latestOrderId) {
+            // New orders detected, reload the full list
+            await load()
+          }
+        }
+      } catch (pollError) {
+        console.warn('Order polling failed:', pollError)
+      }
+    }
+
+    // Initial load
+    load()
+
+    // Start polling every 10 seconds
+    intervalId = setInterval(checkForNewOrders, 10000)
+
+    return () => {
+      isActive = false
+      if (intervalId) clearInterval(intervalId)
+    }
+  }, [lastOrderId, polling])
 
   const updateStatus = async (orderId: number, nextStatus: string) => {
     const token = localStorage.getItem('pazuri-admin-token')
@@ -2743,6 +2830,24 @@ function OrdersSection() {
             <option value="">All Statuses</option>
             {statusOptions.map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
+          <button
+            type="button"
+            className={`btn btn-sm ${polling ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setPolling(!polling)}
+            aria-label={polling ? 'Pause real-time polling' : 'Resume real-time polling'}
+          >
+            {polling ? (
+              <>
+                <Radio size={16} aria-hidden="true" />
+                <span>Live</span>
+              </>
+            ) : (
+              <>
+                <Pause size={16} aria-hidden="true" />
+                <span>Paused</span>
+              </>
+            )}
+          </button>
         </div>
       </div>
 
@@ -3297,9 +3402,10 @@ function OffersSection() {
     }
     const payload = {
       ...form,
-      product_id: form.product_id ? Number(form.product_id) : null,
+      product_id: form.product_id ? Number(form.product_id) : undefined,
       promo_price: Number(form.promo_price || 0),
       original_price: Number(form.original_price || 0),
+      display_location: form.display_location as 'deals' | 'offers' | undefined,
     }
     try {
       if (editing) await adminApi.offers.update(token, editing.id, payload)
@@ -3896,6 +4002,7 @@ function DealsSection() {
 }
 function HeroSlidesSection() {
   const [slides, setSlides] = useState<AdminHeroSlide[]>([])
+  const [products, setProducts] = useState<Product[]>([])
   const [editing, setEditing] = useState<number | null>(null)
   const [form, setForm] = useState({
     image_name: '',
@@ -3905,6 +4012,7 @@ function HeroSlidesSection() {
     image_url: '',
     cta_label: '',
     cta_url: '',
+    product_id: '',
     sort_order: '0',
     is_published: true,
     text_alignment: 'left',
@@ -3919,11 +4027,15 @@ function HeroSlidesSection() {
     const token = localStorage.getItem('pazuri-admin-token')
     if (!token) return
     try {
-      const response = await fetch(apiUrl('admin/content/hero'), { headers: { Authorization: `Bearer ${token}` } })
-      if (response.ok) {
-        const payload = await response.json()
+      const [heroPayload, productPayload] = await Promise.all([
+        fetch(apiUrl('admin/content/hero'), { headers: { Authorization: `Bearer ${token}` } }),
+        adminApi.products.list(token),
+      ])
+      if (heroPayload.ok) {
+        const payload = await heroPayload.json()
         setSlides(Array.isArray(payload.slides) ? payload.slides : [])
       }
+      setProducts(Array.isArray(productPayload.products) ? productPayload.products : [])
     } catch {
       setError('Failed to load hero slides')
     }
@@ -3969,6 +4081,7 @@ function HeroSlidesSection() {
       image_url: '',
       cta_label: '',
       cta_url: '',
+      product_id: '',
       sort_order: '0',
       is_published: true,
       text_alignment: 'left',
@@ -4003,6 +4116,7 @@ function HeroSlidesSection() {
       image_url: form.image_url,
       cta_label: form.cta_label,
       cta_url: form.cta_url,
+      product_id: form.product_id ? Number(form.product_id) : null,
       sort_order: Number(form.sort_order || 0),
       is_published: form.is_published,
       text_alignment: form.text_alignment,
@@ -4051,6 +4165,7 @@ function HeroSlidesSection() {
       image_url: slide.image_url || '',
       cta_label: slide.cta_label || '',
       cta_url: slide.cta_url || '',
+      product_id: slide.product_id ? String(slide.product_id) : '',
       sort_order: String(slide.sort_order ?? 0),
       is_published: slide.is_published !== false,
       text_alignment: slide.text_alignment || 'left',
@@ -4189,6 +4304,14 @@ function HeroSlidesSection() {
                 <label className="form-label">Button Destination URL</label>
                 <input type="text" className="form-input form-input-md" value={form.cta_url} onChange={(e) => setForm({ ...form, cta_url: e.target.value })} placeholder="/shop or https://example.com" />
                 <p className="form-hint">Relative path (e.g., /shop) or absolute URL.</p>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Linked Product (Optional)</label>
+                <select className="form-select form-input-md" value={form.product_id} onChange={(e) => setForm({ ...form, product_id: e.target.value })}>
+                  <option value="">No linked product (uses CTA URL)</option>
+                  {products.map((product) => <option key={product.id} value={product.id}>{product.name} — {product.category}</option>)}
+                </select>
+                <p className="form-hint">When selected, the CTA button will navigate to this product's category. Leave empty to use the CTA URL above.</p>
               </div>
               <div className="form-group">
                 <label className="form-label">Text Alignment</label>
@@ -4692,7 +4815,7 @@ function AdminDashboardPage() {
     { id: 'Hero Section', icon: Image, label: 'Hero Section' },
     { id: 'Products', icon: Box, label: 'Products' },
     { id: 'Orders', icon: ShoppingBag, label: 'Orders' },
-    { id: 'Offers & Deals', icon: Tag, label: 'Offers & Deals' },
+    { id: 'Offers', icon: Tag, label: 'Offers' },
     { id: 'Categories', icon: Layers, label: 'Categories' },
     { id: 'Loyalty', icon: Gift, label: 'Loyalty' },
     { id: 'Blog', icon: Newspaper, label: 'Blog' },
@@ -4724,7 +4847,7 @@ function AdminDashboardPage() {
           </div>
           <div className="sidebar-nav-group">
             <span className="sidebar-group-label">Content</span>
-            {adminSections.slice(5, 8).map((item) => (
+            {adminSections.slice(4, 7).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -4740,7 +4863,7 @@ function AdminDashboardPage() {
           </div>
           <div className="sidebar-nav-group">
             <span className="sidebar-group-label">Settings</span>
-            {adminSections.slice(8).map((item) => (
+            {adminSections.slice(7).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -4796,7 +4919,7 @@ function AdminDashboardPage() {
             {section === 'Hero Section' && <HeroSlidesSection />}
             {section === 'Products' && <ProductsSection />}
             {section === 'Orders' && <OrdersSection />}
-            {section === 'Offers & Deals' && <OffersSection />}
+            {section === 'Offers' && <OffersSection />}
             {section === 'Categories' && <CategoriesSection />}
             {section === 'Loyalty' && <LoyaltyEnrollmentSection />}
             {section === 'Blog' && <BlogAdminSection />}
@@ -6955,6 +7078,7 @@ function AppRoot() {
         <Route path="/loyalty" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading loyalty…</p></div>}><LazyLoyaltyPage /></Suspense>} />
         <Route path="/rewards" element={<Navigate to="/loyalty" replace />} />
         <Route path="/offers" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading offers…</p></div>}><LazyOffersPage /></Suspense>} />
+        <Route path="/deals-of-the-week" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading deals…</p></div>}><LazyDealsOfTheWeekPage /></Suspense>} />
         <Route path="/account" element={<Suspense fallback={<div className="empty-state" role="status"><p>Loading account…</p></div>}><LazyLoyaltyPage /></Suspense>} />
         <Route path="/wallet" element={<Navigate to="/account" replace />} />
         <Route path="/orders" element={<Navigate to="/track" replace />} />
