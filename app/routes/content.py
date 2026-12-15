@@ -63,6 +63,7 @@ def admin_hero():
             cta_label=payload.get('cta_label', ''),
             cta_url=payload.get('cta_url', ''),
             image_url=payload.get('image_url') or payload.get('url') or '',
+            product_id=payload.get('product_id'),
             sort_order=int(payload.get('sort_order', 0) or 0),
             is_published=bool(payload.get('is_published', True)),
         )
@@ -99,6 +100,8 @@ def admin_hero():
     slide.cta_label = payload.get('cta_label', slide.cta_label)
     slide.cta_url = payload.get('cta_url', slide.cta_url)
     slide.image_url = payload.get('image_url') or payload.get('url') or slide.image_url
+    if 'product_id' in payload:
+        slide.product_id = payload.get('product_id')
     slide.sort_order = int(payload.get('sort_order', slide.sort_order) or slide.sort_order)
     slide.is_published = payload.get('is_published', slide.is_published)
     slide.updated_at = datetime.utcnow()

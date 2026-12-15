@@ -229,10 +229,13 @@ class HeroContent(db.Model):
     cta_label = db.Column(db.String(80), default='')
     cta_url = db.Column(db.String(500), default='')
     image_url = db.Column(db.String(500), default='')
+    product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=True, index=True)
     sort_order = db.Column(db.Integer, default=0)
     is_published = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    product = db.relationship('Product', backref='hero_slides', lazy=True)
 
     __table_args__ = (
         db.Index('ix_hero_content_published_sort', 'is_published', 'sort_order'),
@@ -247,6 +250,7 @@ class HeroContent(db.Model):
             'cta_label': self.cta_label or '',
             'cta_url': self.cta_url or '',
             'image_url': get_cdn_url(self.image_url or ''),
+            'product_id': self.product_id,
             'sort_order': self.sort_order,
             'is_published': self.is_published,
         }
