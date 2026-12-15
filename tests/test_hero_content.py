@@ -1,9 +1,10 @@
 import os
+from sqlalchemy import inspect, text
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,dickson@gmail.com,noah@gmail.com'
 
-from app import create_app
+from app import create_app, ensure_schema_compatibility
 from app.extensions import db
 from app.models import HeroContent
 
@@ -45,6 +46,36 @@ def _create_slide(client, headers, title, image_url, sort_order, is_published=Tr
     response = client.post('/api/admin/content/hero', headers=headers, json=payload)
     assert response.status_code == 201, response.get_json()
     return response.get_json()['slide']
+
+
+def test_schema_compatibility_adds_missing_hero_content_columns():
+    app = create_app()
+
+    with app.app_context():
+        db.session.execute(text('DROP TABLE hero_content'))
+        db.session.execute(text(
+            'CREATE TABLE hero_content ('
+            'id INTEGER PRIMARY KEY, '
+            'title VARCHAR(200), '
+            'subtitle VARCHAR(200)'
+            ')'
+        ))
+        db.session.commit()
+
+        ensure_schema_compatibility()
+
+        columns = {column['name'] for column in inspect(db.engine).get_columns('hero_content')}
+        assert {
+            'description',
+            'cta_label',
+            'cta_url',
+            'image_url',
+            'product_id',
+            'sort_order',
+            'is_published',
+            'created_at',
+            'updated_at',
+        }.issubset(columns)
 
 
 def test_admin_uploaded_hero_image_is_saved_and_returned_by_public_api(monkeypatch):

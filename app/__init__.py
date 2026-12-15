@@ -217,13 +217,18 @@ def ensure_schema_compatibility():
 
     if 'hero_content' in tables:
         hero_columns = {column['name'] for column in inspector.get_columns('hero_content')}
-        if 'sort_order' not in hero_columns:
-            with db.engine.begin() as conn:
-                conn.execute(text('ALTER TABLE hero_content ADD COLUMN sort_order INTEGER DEFAULT 0'))
         for column_name, ddl in {
+            'title': "ALTER TABLE hero_content ADD COLUMN title VARCHAR(200)",
+            'subtitle': "ALTER TABLE hero_content ADD COLUMN subtitle VARCHAR(200)",
             'description': "ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ''",
             'cta_label': "ALTER TABLE hero_content ADD COLUMN cta_label VARCHAR(80) DEFAULT ''",
             'cta_url': "ALTER TABLE hero_content ADD COLUMN cta_url VARCHAR(500) DEFAULT ''",
+            'image_url': "ALTER TABLE hero_content ADD COLUMN image_url VARCHAR(500) DEFAULT ''",
+            'product_id': 'ALTER TABLE hero_content ADD COLUMN product_id INTEGER',
+            'sort_order': 'ALTER TABLE hero_content ADD COLUMN sort_order INTEGER DEFAULT 0',
+            'is_published': 'ALTER TABLE hero_content ADD COLUMN is_published BOOLEAN DEFAULT TRUE',
+            'created_at': 'ALTER TABLE hero_content ADD COLUMN created_at TIMESTAMP',
+            'updated_at': 'ALTER TABLE hero_content ADD COLUMN updated_at TIMESTAMP',
         }.items():
             if column_name not in hero_columns:
                 with db.engine.begin() as conn:
