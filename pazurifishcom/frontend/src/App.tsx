@@ -3474,16 +3474,26 @@ function OffersSection() {
     }
   }
 
+  const getDiscountPercent = (offer: Offer) => {
+    const original = Number(offer.original_price || 0)
+    const promo = Number(offer.promo_price || 0)
+    if (original > 0 && promo > 0 && promo < original) {
+      return Math.round((1 - promo / original) * 100)
+    }
+    return 0
+  }
+
   return (
-    <div className="section">
+    <div className="section offers-admin-neu">
       <div className="page-header">
         <div>
           <p className="section-kicker">Offers</p>
           <h1 className="page-title">Promotion Management</h1>
+          <p className="page-subtitle">Create and manage promotional offers for customers</p>
         </div>
       </div>
 
-      <div className="card mb-6">
+      <div className="admin-neu-card mb-6">
         <h3 className="text-lg font-medium mb-4">{editing ? 'Edit Promotion' : 'Create Promotion'}</h3>
         <form onSubmit={submit} className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="form-group">
@@ -3565,7 +3575,7 @@ function OffersSection() {
         </form>
       </div>
 
-      <div className="card">
+      <div className="admin-neu-card">
         <div className="flex items-center justify-between gap-3 mb-4">
           <h3 className="text-lg font-medium">Campaigns</h3>
           <button type="button" className="btn btn-error" disabled={selectedOfferIds.length === 0 || bulkDeleting} onClick={() => void removeSelected()}>
@@ -3577,6 +3587,7 @@ function OffersSection() {
         {offersLoading ? <p role="status">Loading promotions…</p> : offers.length === 0 ? (
           !offersError ? (
             <div className="empty-state">
+              <Tag size={32} />
               <p className="text-tertiary">No promotions have been created.</p>
             </div>
           ) : null
@@ -3599,6 +3610,7 @@ function OffersSection() {
                   <th className="table-th">Linked Product</th>
                   <th className="table-th">Promo Price</th>
                   <th className="table-th">Original Price</th>
+                  <th className="table-th">Discount</th>
                   <th className="table-th">Status</th>
                   <th className="table-th">Display Location</th>
                   <th className="table-th">Validity</th>
@@ -3628,6 +3640,13 @@ function OffersSection() {
                     </td>
                     <td className="table-td"><strong>{formatKsh(Number(offer.promo_price || 0))}</strong></td>
                     <td className="table-td"><del>{formatKsh(Number(offer.original_price || 0))}</del></td>
+                    <td className="table-td">
+                      {getDiscountPercent(offer) > 0 ? (
+                        <span className="badge badge-primary">{getDiscountPercent(offer)}% OFF</span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
                     <td className="table-td">
                       <span className={`badge ${offer.is_published ? 'badge-success' : 'badge-neutral'}`}>
                         {offer.is_published ? 'Published' : 'Deactivated'}

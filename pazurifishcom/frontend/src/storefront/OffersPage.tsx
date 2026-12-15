@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, Home, ShoppingBag, Tag } from 'lucide-react'
+import { ArrowLeft, Home, ShoppingBag, Tag, ShoppingCart } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand.jsx'
 import { Button, EmptyState, LoadingState, ProductCatalogSection } from '../components/SharedComponents'
@@ -147,7 +147,7 @@ export default function OffersPage() {
   })
 
   return (
-    <div className="category-shop-page offers-dashboard">
+    <div className="category-shop-page offers-dashboard offers-neu-page">
       <header className="detail-topbar">
         <button className="detail-back-mobile" onClick={() => navigate('/')} aria-label="Back to store homepage">
           <ArrowLeft size={20} strokeWidth={2} />
@@ -163,10 +163,17 @@ export default function OffersPage() {
           >
             <Home size={20} strokeWidth={2} />
           </button>
-          <Button variant="primary" onClick={() => navigate('/#checkout')} aria-label={`Go to checkout, ${cartCount} cart items`}>
-            <ShoppingBag size={16} aria-hidden="true" />
-            Cart{cartCount > 0 ? ` (${cartCount})` : ''}
-          </Button>
+          <button
+            type="button"
+            className="topbar-cart-btn"
+            onClick={() => navigate('/#checkout')}
+            aria-label={`Go to checkout, ${cartCount} cart items`}
+          >
+            <ShoppingCart size={18} strokeWidth={2} aria-hidden="true" />
+            {cartCount > 0 && (
+              <span className="cart-badge" aria-label={`${cartCount} items in cart`}>{cartCount > 99 ? '99+' : cartCount}</span>
+            )}
+          </button>
         </div>
       </header>
 
