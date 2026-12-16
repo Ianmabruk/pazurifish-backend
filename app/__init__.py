@@ -12,7 +12,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
-from app.config import Config, _is_production_runtime, sumspay_startup_diagnostics
+from app.config import Config, _is_production_runtime
 from app.extensions import db
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
@@ -217,18 +217,13 @@ def ensure_schema_compatibility():
 
     if 'hero_content' in tables:
         hero_columns = {column['name'] for column in inspector.get_columns('hero_content')}
+        if 'sort_order' not in hero_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE hero_content ADD COLUMN sort_order INTEGER DEFAULT 0'))
         for column_name, ddl in {
-            'title': "ALTER TABLE hero_content ADD COLUMN title VARCHAR(200)",
-            'subtitle': "ALTER TABLE hero_content ADD COLUMN subtitle VARCHAR(200)",
             'description': "ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ''",
             'cta_label': "ALTER TABLE hero_content ADD COLUMN cta_label VARCHAR(80) DEFAULT ''",
             'cta_url': "ALTER TABLE hero_content ADD COLUMN cta_url VARCHAR(500) DEFAULT ''",
-            'image_url': "ALTER TABLE hero_content ADD COLUMN image_url VARCHAR(500) DEFAULT ''",
-            'product_id': 'ALTER TABLE hero_content ADD COLUMN product_id INTEGER',
-            'sort_order': 'ALTER TABLE hero_content ADD COLUMN sort_order INTEGER DEFAULT 0',
-            'is_published': 'ALTER TABLE hero_content ADD COLUMN is_published BOOLEAN DEFAULT TRUE',
-            'created_at': 'ALTER TABLE hero_content ADD COLUMN created_at TIMESTAMP',
-            'updated_at': 'ALTER TABLE hero_content ADD COLUMN updated_at TIMESTAMP',
         }.items():
             if column_name not in hero_columns:
                 with db.engine.begin() as conn:
@@ -544,10 +539,6 @@ def migrate_fish_kraft_category_name():
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
-    app.logger.info(
-        'SumsPay startup configuration diagnostics: %s',
-        sumspay_startup_diagnostics(),
-    )
 
     db.init_app(app)
 
@@ -627,6 +618,20 @@ def create_app():
         # HSTS (only in production with HTTPS)
         if not app.debug and os.getenv('FLASK_ENV') == 'production':
             response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+        # Add cache control headers
+        # Public endpoints that benefit from caching
+        excluded_paths = ['/api/deals', '/api/admin/.*', '/api/sumspay/.*']
+        import re
+        if not any(re.match(excluded, request.path) for excluded in excluded_paths):
+            # Products and categories can be cached for 5 minutes
+            if request.path.startswith('/api/products') or request.path.startswith('/api/categories'):
+                response.headers['Cache-Control'] = 'public, max-age=300'
+                response.headers['Pragma'] = 'cache'
+            # Blog can be cached for 1 minute
+            elif request.path.startswith('/api/blog'):
+                response.headers['Cache-Control'] = 'public, max-age=60'
+                response.headers['Pragma'] = 'cache'
+
         return response
 
     @app.before_request
