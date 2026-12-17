@@ -19,6 +19,7 @@ from app.models import (
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation,
 )
+from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
 from app.category_names import (
     FISH_BUTCHERIES,
     FISH_AND_CRAFT_KITCHEN,
@@ -50,8 +51,8 @@ from app.routes.customer_auth import customer_auth_bp
 from app.routes.loyalty import loyalty_bp
 from app.routes.legal import legal_bp
 from app.routes.wallet import wallet_bp
-from app.routes.payments import payments_bp
-from app.routes.sumspay_webhook import sumspay_webhook_bp
+from app.payments.kopokopo.routes import kopokopo_bp
+from app.payments.kopokopo.webhook import kopokopo_webhook_bp
 
 def ensure_schema_compatibility():
     inspector = inspect(db.engine)
@@ -1038,8 +1039,8 @@ def create_app():
     app.register_blueprint(loyalty_bp)
     app.register_blueprint(legal_bp)
     app.register_blueprint(wallet_bp)
-    app.register_blueprint(payments_bp)
-    app.register_blueprint(sumspay_webhook_bp)
+    app.register_blueprint(kopokopo_bp)
+    app.register_blueprint(kopokopo_webhook_bp)
     @app.route('/api/health')
     def health():
         """Liveness probe - basic application health"""

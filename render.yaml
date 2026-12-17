@@ -35,20 +35,21 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
-      - key: SUMSPAY_BASE_URL
-        value: "https://pay-api.sumspos.com"
-      - key: SUMSPAY_ENVIRONMENT
+      # Kopo Kopo Payment Gateway Configuration
+      - key: KOPOKOPO_ENVIRONMENT
         value: "production"
-      - key: SUMSPAY_CONSUMER_KEY
+      - key: KOPOKOPO_BASE_URL
+        value: "https://api.kopokopo.com"
+      - key: KOPOKOPO_CLIENT_ID
         sync: false
-      - key: SUMSPAY_CONSUMER_SECRET
+      - key: KOPOKOPO_CLIENT_SECRET
         sync: false
-      - key: SUMSPAY_WALLET_NUMBER
+      - key: KOPOKOPO_API_KEY
         sync: false
-      - key: SUMSPAY_WEBHOOK_SECRET
+      - key: KOPOKOPO_TILL_NUMBER
         sync: false
-      - key: SUMSPAY_WEBHOOK_URL
-        value: "https://pazurifish-backend.onrender.com/api/webhooks/sumspay2"
+      - key: KOPOKOPO_USER_AGENT
+        value: "PazuriFish/1.0 (payment integration)"
       - key: PYTHON_VERSION
         value: "3.11"
     pythonVersion: "3.11"
