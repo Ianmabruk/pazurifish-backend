@@ -5,6 +5,7 @@ High-level business logic for payment operations:
 - Incoming payment (STK Push) initiation
 - Payment status checking
 - Webhook event processing
+- Webhook subscription management
 """
 
 import hashlib
@@ -60,6 +61,19 @@ class PaymentStatus:
     updated_at: datetime
     completed_at: Optional[datetime] = None
     failure_reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class WebhookSubscription:
+    """Webhook subscription information."""
+    id: str
+    event_type: str
+    scope: str
+    scope_reference: str
+    target_url: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
 
 
 class KopokopoPaymentService:
@@ -375,6 +389,154 @@ class KopokopoPaymentService:
                     event_type, event['payment'].payment_id if event['payment'] else 'N/A')
 
         return event
+
+    # --- Webhook Subscription Management ---
+
+    def create_webhook_subscription(
+        self,
+        event_type: str = 'buygoods_transaction_received',
+        scope: str = 'till',
+        scope_reference: Optional[str] = None,
+        target_url: Optional[str] = None,
+    ) -> WebhookSubscription:
+        """
+        Create a webhook subscription for Kopo Kopo events.
+
+        Args:
+            event_type: Type of event to subscribe to (default: buygoods_transaction_received)
+            scope: Scope type ('till' or 'paybill')
+            scope_reference: Till number or paybill number (uses config default if not provided)
+            target_url: Webhook target URL (uses default callback URL if not provided)
+
+        Returns:
+            WebhookSubscription with subscription details
+
+        Raises:
+            KopokopoValidationError: If required parameters are missing
+            KopokopoAPIError: If API request fails
+        """
+        # Use provided scope_reference or config default
+        scope_ref = scope_reference or self.config.till_number
+        if not scope_ref:
+            raise KopokopoValidationError(
+                "Scope reference (till number) is required. Set KOPOKOPO_TILL_NUMBER or provide scope_reference parameter."
+            )
+
+        # Use provided target_url or default callback URL
+        if not target_url:
+            backend_url = self.config.base_url.replace('api.kopokopo.com', '').rstrip('/')
+            # We need to get the actual backend URL from app config, but we don't have it here
+            # The caller should provide the target_url
+            raise KopokopoValidationError(
+                "Target URL is required for webhook subscription. Provide target_url parameter."
+            )
+
+        payload = {
+            "event_type": event_type,
+            "scope": scope,
+            "scope_reference": scope_ref,
+            "target_url": target_url,
+        }
+
+        logger.info(
+            "Creating webhook subscription: event_type=%s, scope=%s, scope_reference=%s, target_url=%s",
+            event_type, scope, scope_ref, target_url
+        )
+
+        response = self.client.post(
+            '/api/v2/webhook_subscriptions',
+            json_data=payload,
+        )
+
+        # Parse response
+        location = response.get('location', '')
+        subscription_id = response.get('id') or (location.rstrip('/').rsplit('/', 1)[-1] if location else '')
+
+        return WebhookSubscription(
+            id=subscription_id,
+            event_type=event_type,
+            scope=scope,
+            scope_reference=scope_ref,
+            target_url=target_url,
+            status=response.get('status', 'active'),
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+        )
+
+    def get_webhook_subscriptions(self) -> List[WebhookSubscription]:
+        """
+        List all webhook subscriptions.
+
+        Returns:
+            List of WebhookSubscription objects
+
+        Raises:
+            KopokopoAPIError: If API request fails
+        """
+        logger.debug("Fetching webhook subscriptions")
+
+        response = self.client.get('/api/v2/webhook_subscriptions')
+
+        subscriptions = []
+        for item in response.get('data', []):
+            attrs = item.get('attributes', {})
+            subscriptions.append(WebhookSubscription(
+                id=item.get('id', ''),
+                event_type=attrs.get('event_type', ''),
+                scope=attrs.get('scope', ''),
+                scope_reference=attrs.get('scope_reference', ''),
+                target_url=attrs.get('target_url', ''),
+                status=attrs.get('status', 'unknown'),
+                created_at=datetime.utcnow(),  # Will parse if available
+                updated_at=datetime.utcnow(),
+            ))
+
+        return subscriptions
+
+    def ensure_webhook_subscription(
+        self,
+        target_url: str,
+        event_type: str = 'buygoods_transaction_received',
+        scope: str = 'till',
+        scope_reference: Optional[str] = None,
+    ) -> WebhookSubscription:
+        """
+        Ensure a webhook subscription exists for the given parameters.
+        Checks existing subscriptions first, creates new one if needed.
+
+        Args:
+            target_url: Webhook target URL (required)
+            event_type: Type of event to subscribe to
+            scope: Scope type ('till' or 'paybill')
+            scope_reference: Till number or paybill number
+
+        Returns:
+            WebhookSubscription (existing or newly created)
+
+        Raises:
+            KopokopoAPIError: If API request fails
+        """
+        logger.info("Ensuring webhook subscription exists for: %s", target_url)
+
+        # Check existing subscriptions
+        existing = self.get_webhook_subscriptions()
+        for sub in existing:
+            if (sub.event_type == event_type and
+                sub.scope == scope and
+                sub.scope_reference == (scope_reference or self.config.till_number) and
+                sub.target_url == target_url and
+                sub.status == 'active'):
+                logger.info("Found existing active webhook subscription: %s", sub.id)
+                return sub
+
+        # Create new subscription
+        logger.info("No existing subscription found, creating new one")
+        return self.create_webhook_subscription(
+            event_type=event_type,
+            scope=scope,
+            scope_reference=scope_reference,
+            target_url=target_url,
+        )
 
 
 # Global service instance

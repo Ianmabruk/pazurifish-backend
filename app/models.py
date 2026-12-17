@@ -421,6 +421,7 @@ class Order(db.Model):
     distance_km = db.Column(db.Float, nullable=True)
     distance_miles = db.Column(db.Float, nullable=True)
     delivery_zone_number = db.Column(db.Integer, nullable=True)
+    paid_at = db.Column(db.DateTime, nullable=True)
 
     items = db.relationship('OrderItem', backref='order', lazy=True, cascade='all, delete-orphan')
 
@@ -474,6 +475,7 @@ class Order(db.Model):
             'distance_km': self.distance_km,
             'distance_miles': self.distance_miles,
             'delivery_zone_number': self.delivery_zone_number,
+            'paid_at': self.paid_at.isoformat() if self.paid_at else None,
         }
 
 
@@ -563,127 +565,6 @@ class OrderPaymentVerification(db.Model):
             data['verified_by'] = self.verified_by
             data['verified_by_name'] = self.admin.full_name if self.admin else None
         return data
-
-
-class SumsPayPayment(db.Model):
-    __tablename__ = 'sumspay_payments'
-
-    id = db.Column(db.Integer, primary_key=True)
-    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=False, unique=True, index=True)
-    provider_payment_id = db.Column(db.String(200), unique=True, index=True)
-    provider_reference = db.Column(db.String(200), unique=True, index=True)
-    idempotency_key = db.Column(db.String(100), unique=True, index=True)
-    amount = db.Column(db.Float, nullable=False)
-    currency = db.Column(db.String(10), nullable=False, default='KES')
-    phone_masked = db.Column(db.String(40), nullable=False)
-    internal_status = db.Column(db.String(20), nullable=False, default='CREATED', index=True)
-    provider_status = db.Column(db.String(80))
-    mpesa_receipt_code = db.Column(db.String(100))
-    failure_code = db.Column(db.String(80))
-    failure_description = db.Column(db.String(500))
-    last_poll_at = db.Column(db.DateTime)
-    provider_response = db.Column(db.JSON)
-    confirmed_at = db.Column(db.DateTime)
-    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
-
-    order = db.relationship('Order', backref=db.backref('sumspay_payment', uselist=False))
-
-    def to_dict(self):
-        return {
-            'id': self.id,
-            'order_id': self.order_id,
-            'provider_payment_id': self.provider_payment_id,
-            'provider_reference': self.provider_reference,
-            'amount': float(self.amount),
-            'currency': self.currency,
-            'phone_masked': self.phone_masked,
-            'internal_status': self.internal_status,
-            'provider_status': self.provider_status,
-            'mpesa_receipt_code': self.mpesa_receipt_code,
-            'failure_code': self.failure_code,
-            'failure_description': self.failure_description,
-            'last_poll_at': self.last_poll_at.isoformat() if self.last_poll_at else None,
-            'confirmed_at': self.confirmed_at.isoformat() if self.confirmed_at else None,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
-        }
-
-
-class SumsPayPaymentAttempt(db.Model):
-    __tablename__ = 'sumspay_payment_attempts'
-
-    id = db.Column(db.Integer, primary_key=True)
-    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=False, index=True)
-    provider_payment_id = db.Column(db.String(200), unique=True, index=True)
-    provider_reference = db.Column(db.String(64), unique=True, nullable=False, index=True)
-    source_ref = db.Column(db.String(36), nullable=False)
-    idempotency_key = db.Column(db.String(64), unique=True, nullable=False, index=True)
-    amount = db.Column(db.Float, nullable=False)
-    currency = db.Column(db.String(10), nullable=False, default='KES')
-    phone_masked = db.Column(db.String(40), nullable=False)
-    internal_status = db.Column(db.String(20), nullable=False, default='CREATED', index=True)
-    provider_status = db.Column(db.String(80))
-    mpesa_receipt_code = db.Column(db.String(100))
-    failure_code = db.Column(db.String(80))
-    failure_description = db.Column(db.String(500))
-    last_poll_at = db.Column(db.DateTime)
-    provider_response = db.Column(db.JSON)
-    confirmed_at = db.Column(db.DateTime)
-    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
-    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
-
-    order = db.relationship(
-        'Order',
-        backref=db.backref('sumspay_payment_attempts', lazy=True),
-    )
-
-    __table_args__ = (
-        db.Index(
-            'uq_sumspay_active_attempt_per_order',
-            'order_id',
-            unique=True,
-            postgresql_where=text(
-                "internal_status IN ('CREATED', 'PROCESSING', 'PENDING', 'SUCCESS', 'REVIEW')"
-            ),
-            sqlite_where=text(
-                "internal_status IN ('CREATED', 'PROCESSING', 'PENDING', 'SUCCESS', 'REVIEW')"
-            ),
-        ),
-    )
-
-    def to_dict(self):
-        return {
-            'id': self.id,
-            'order_id': self.order_id,
-            'provider_payment_id': self.provider_payment_id,
-            'provider_reference': self.provider_reference,
-            'amount': float(self.amount),
-            'currency': self.currency,
-            'phone_masked': self.phone_masked,
-            'internal_status': self.internal_status,
-            'provider_status': self.provider_status,
-            'mpesa_receipt_code': self.mpesa_receipt_code,
-            'failure_code': self.failure_code,
-            'failure_description': self.failure_description,
-            'last_poll_at': self.last_poll_at.isoformat() if self.last_poll_at else None,
-            'confirmed_at': self.confirmed_at.isoformat() if self.confirmed_at else None,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
-        }
-
-
-class SumsPayWebhookEvent(db.Model):
-    __tablename__ = 'sumspay_webhook_events'
-
-    id = db.Column(db.Integer, primary_key=True)
-    event_id = db.Column(db.String(200), unique=True, nullable=False, index=True)
-    provider_payment_id = db.Column(db.String(200), index=True)
-    event_type = db.Column(db.String(100))
-    processing_status = db.Column(db.String(20), nullable=False, default='RECEIVED')
-    received_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
-    processed_at = db.Column(db.DateTime)
-    safe_error_description = db.Column(db.String(500))
 
 
 class DeliveryZone(db.Model):
@@ -1295,3 +1176,147 @@ class ProductMediaCleanupJob(db.Model):
     last_error = db.Column(db.String(500), nullable=False, default='')
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class PinResetRequest(db.Model):
+    __tablename__ = 'pin_reset_requests'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False, index=True)
+    phone = db.Column(db.String(80), nullable=False, index=True)
+    temporary_code_hash = db.Column(db.String(255), nullable=False)
+    status = db.Column(db.String(32), nullable=False, default='pending', index=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    max_attempts = db.Column(db.Integer, nullable=False, default=5)
+    failure_reason = db.Column(db.String(200))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    approved_by = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    approved_at = db.Column(db.DateTime)
+    rejected_by = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
+    rejected_at = db.Column(db.DateTime)
+    rejection_reason = db.Column(db.String(200))
+    completed_at = db.Column(db.DateTime)
+
+    customer = db.relationship('Customer', backref=db.backref('pin_reset_requests', lazy=True))
+    approver = db.relationship('AdminUser', foreign_keys=[approved_by], lazy=True)
+    rejecter = db.relationship('AdminUser', foreign_keys=[rejected_by], lazy=True)
+
+    def to_dict(self, include_code=False):
+        data = {
+            'id': self.id,
+            'customer_id': self.customer_id,
+            'phone': self.phone,
+            'status': self.status,
+            'attempts': self.attempts,
+            'max_attempts': self.max_attempts,
+            'failure_reason': self.failure_reason,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'expires_at': self.expires_at.isoformat() if self.expires_at else None,
+            'approved_at': self.approved_at.isoformat() if self.approved_at else None,
+            'rejected_at': self.rejected_at.isoformat() if self.rejected_at else None,
+            'rejection_reason': self.rejection_reason,
+            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+        }
+        if include_code:
+            data['temporary_code'] = self.temporary_code_hash
+        return data
+
+
+class SecurityEvent(db.Model):
+    __tablename__ = 'security_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_type = db.Column(db.String(60), nullable=False, index=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=True, index=True)
+    phone = db.Column(db.String(80), nullable=False, index=True)
+    admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'), nullable=True)
+    success = db.Column(db.Boolean, nullable=False, default=True)
+    ip_address = db.Column(db.String(80))
+    user_agent = db.Column(db.String(500))
+    details = db.Column(db.Text, default='')
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+    customer = db.relationship('Customer', backref=db.backref('security_events', lazy=True))
+    admin = db.relationship('AdminUser', backref=db.backref('security_events', lazy=True))
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'event_type': self.event_type,
+            'customer_id': self.customer_id,
+            'phone': self.phone,
+            'admin_id': self.admin_id,
+            'success': bool(self.success),
+            'ip_address': self.ip_address,
+            'details': self.details or '',
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class LoyaltyRewardProduct(db.Model):
+    __tablename__ = 'loyalty_rewards'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(200), nullable=False)
+    description = db.Column(db.Text, default='')
+    image_url = db.Column(db.String(500), default='')
+    points_required = db.Column(db.Integer, nullable=False, default=0)
+    min_available_points = db.Column(db.Integer, nullable=False, default=0)
+    category = db.Column(db.String(80), default='')
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    display_order = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'name': self.name,
+            'description': self.description or '',
+            'image_url': self.image_url or '',
+            'points_required': self.points_required,
+            'min_available_points': self.min_available_points,
+            'category': self.category or '',
+            'is_active': bool(self.is_active),
+            'display_order': self.display_order or 0,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class LoyaltyRedemptionRequest(db.Model):
+    __tablename__ = 'loyalty_redemption_requests'
+
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('loyalty_accounts.id'), nullable=False, index=True)
+    reward_product_id = db.Column(db.Integer, db.ForeignKey('loyalty_rewards.id'), nullable=False, index=True)
+    points_required = db.Column(db.Integer, nullable=False)
+    status = db.Column(db.String(32), nullable=False, default='pending', index=True)
+    admin_id = db.Column(db.Integer, db.ForeignKey('admin_users.id'), nullable=True)
+    rejection_reason = db.Column(db.String(200))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    processed_at = db.Column(db.DateTime)
+
+    account = db.relationship('LoyaltyAccount', backref=db.backref('redemption_requests', lazy=True))
+    reward_product = db.relationship('LoyaltyRewardProduct', lazy=True)
+    admin = db.relationship('AdminUser', backref=db.backref('processed_redemption_requests', lazy=True))
+
+    __table_args__ = (
+        db.UniqueConstraint('account_id', 'reward_product_id', 'status', name='uq_loyalty_redemption_active'),
+    )
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'account_id': self.account_id,
+            'reward_product_id': self.reward_product_id,
+            'points_required': self.points_required,
+            'status': self.status,
+            'admin_id': self.admin_id,
+            'rejection_reason': self.rejection_reason,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+            'processed_at': self.processed_at.isoformat() if self.processed_at else None,
+        }

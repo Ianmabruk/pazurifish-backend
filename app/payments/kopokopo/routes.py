@@ -16,6 +16,7 @@ from app.payments.kopokopo.service import (
     KopokopoPaymentService,
     get_kopokopo_payment_service,
     IncomingPaymentRequest,
+    WebhookSubscription,
 )
 from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
 from app.payments.kopokopo.exceptions import (
@@ -263,6 +264,104 @@ def get_payment_status_by_reference(reference: str):
         return jsonify({'error': 'Internal server error'}), 500
 
 
+@kopokopo_bp.route('/status/order/<int:order_id>', methods=['GET'])
+def get_payment_status_by_order(order_id: int):
+    """
+    Get payment status for a specific order (customer-facing).
+
+    This endpoint allows customers to check their order's payment status
+    without exposing other customers' data. Requires phone number verification.
+
+    Query params:
+    - phone: Customer's phone number (required for authorization)
+
+    Response:
+    {
+        "order_id": 123,
+        "order_number": "PF-20240115-00001",
+        "payment_status": "PENDING|PAID|FAILED|CANCELLED|EXPIRED",
+        "payment": {
+            "payment_id": "in_...",
+            "status": "pending|completed|failed|cancelled",
+            "amount": 50000,
+            "phone_number": "254712345678",
+            "created_at": "2024-01-15T10:30:00Z",
+            "updated_at": "2024-01-15T10:30:15Z",
+            "completed_at": "2024-01-15T10:30:15Z",
+            "failure_reason": null
+        }
+    }
+    """
+    try:
+        # Verify phone number for authorization
+        phone = request.args.get('phone', '').strip()
+        if not phone:
+            return jsonify({'error': 'Phone number is required'}), 400
+
+        normalized_phone = normalize_kenyan_phone(phone)
+        if not normalized_phone:
+            return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+
+        # Get order
+        order = Order.query.get(order_id)
+        if not order:
+            return jsonify({'error': 'Order not found'}), 404
+
+        # Verify phone matches order
+        if normalize_kenyan_phone(order.customer_phone) != normalized_phone:
+            return jsonify({'error': 'Unauthorized'}), 403
+
+        # Find associated Kopo Kopo payment
+        local_payment = KopokopoPayment.query.filter_by(order_id=order_id).order_by(
+            desc(KopokopoPayment.created_at)
+        ).first()
+
+        response = {
+            'order_id': order.id,
+            'order_number': order.order_number,
+            'payment_status': order.payment_status,
+            'payment': None,
+        }
+
+        if local_payment:
+            # Fetch latest status from Kopo Kopo if not terminal
+            payment_status = local_payment.status
+            payment_data = local_payment.to_dict()
+
+            if payment_status not in ('completed', 'failed', 'cancelled', 'expired'):
+                try:
+                    service = get_kopokopo_payment_service()
+                    status = service.get_payment_status(local_payment.payment_id)
+                    payment_status = status.status
+                    payment_data = {
+                        'payment_id': status.payment_id,
+                        'status': status.status,
+                        'amount': status.amount,
+                        'phone_number': status.phone_number,
+                        'till_number': status.till_number,
+                        'reference': status.reference,
+                        'metadata': status.metadata,
+                        'created_at': status.created_at.isoformat() if status.created_at else None,
+                        'updated_at': status.updated_at.isoformat() if status.updated_at else None,
+                        'completed_at': status.completed_at.isoformat() if status.completed_at else None,
+                        'failure_reason': status.failure_reason,
+                    }
+                except KopokopoAPIError:
+                    # Use local record if API fails
+                    pass
+                except KopokopoAuthenticationError:
+                    # Token issue, use local record
+                    pass
+
+            response['payment'] = payment_data
+
+        return jsonify(response), 200
+
+    except Exception as exc:
+        current_app.logger.exception("Payment status by order error: %s", exc)
+        return jsonify({'error': 'Internal server error'}), 500
+
+
 @kopokopo_bp.route('/history', methods=['GET'])
 def get_payment_history():
     """
@@ -361,6 +460,126 @@ def get_webhook_events():
 
     except Exception as exc:
         current_app.logger.exception("Webhook events error: %s", exc)
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@kopokopo_bp.route('/webhook/subscriptions', methods=['GET'])
+def list_webhook_subscriptions():
+    """
+    List all webhook subscriptions.
+
+    Response:
+    {
+        "subscriptions": [
+            {
+                "id": "sub_...",
+                "event_type": "buygoods_transaction_received",
+                "scope": "till",
+                "scope_reference": "123456",
+                "target_url": "https://...",
+                "status": "active",
+                "created_at": "2024-01-15T10:30:00Z",
+                "updated_at": "2024-01-15T10:30:00Z"
+            }
+        ]
+    }
+    """
+    try:
+        service = get_kopokopo_payment_service()
+        subscriptions = service.get_webhook_subscriptions()
+
+        return jsonify({
+            'subscriptions': [
+                {
+                    'id': sub.id,
+                    'event_type': sub.event_type,
+                    'scope': sub.scope,
+                    'scope_reference': sub.scope_reference,
+                    'target_url': sub.target_url,
+                    'status': sub.status,
+                    'created_at': sub.created_at.isoformat() if sub.created_at else None,
+                    'updated_at': sub.updated_at.isoformat() if sub.updated_at else None,
+                }
+                for sub in subscriptions
+            ]
+        }), 200
+
+    except KopokopoAPIError as exc:
+        current_app.logger.error("Kopo Kopo API error listing subscriptions: %s", exc)
+        return jsonify({'error': 'Failed to fetch webhook subscriptions'}), 502
+    except Exception as exc:
+        current_app.logger.exception("Webhook subscriptions error: %s", exc)
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@kopokopo_bp.route('/webhook/subscriptions', methods=['POST'])
+def create_webhook_subscription():
+    """
+    Create or ensure a webhook subscription.
+
+    Request body:
+    {
+        "target_url": "https://...",      # Required: Webhook callback URL
+        "event_type": "buygoods_transaction_received",  # Optional
+        "scope": "till",                  # Optional
+        "scope_reference": "123456"       # Optional: Uses config default if not provided
+    }
+
+    Response:
+    {
+        "subscription": {
+            "id": "sub_...",
+            "event_type": "buygoods_transaction_received",
+            "scope": "till",
+            "scope_reference": "123456",
+            "target_url": "https://...",
+            "status": "active",
+            "created_at": "2024-01-15T10:30:00Z",
+            "updated_at": "2024-01-15T10:30:00Z"
+        }
+    }
+    """
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({'error': 'Request body must be JSON'}), 400
+
+        target_url = data.get('target_url')
+        if not target_url:
+            return jsonify({'error': 'target_url is required'}), 400
+
+        event_type = data.get('event_type', 'buygoods_transaction_received')
+        scope = data.get('scope', 'till')
+        scope_reference = data.get('scope_reference')
+
+        service = get_kopokopo_payment_service()
+        subscription = service.ensure_webhook_subscription(
+            target_url=target_url,
+            event_type=event_type,
+            scope=scope,
+            scope_reference=scope_reference,
+        )
+
+        return jsonify({
+            'subscription': {
+                'id': subscription.id,
+                'event_type': subscription.event_type,
+                'scope': subscription.scope,
+                'scope_reference': subscription.scope_reference,
+                'target_url': subscription.target_url,
+                'status': subscription.status,
+                'created_at': subscription.created_at.isoformat() if subscription.created_at else None,
+                'updated_at': subscription.updated_at.isoformat() if subscription.updated_at else None,
+            }
+        }), 201
+
+    except KopokopoValidationError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except KopokopoAPIError as exc:
+        current_app.logger.error("Kopo Kopo API error creating subscription: %s", exc)
+        return jsonify({'error': 'Failed to create webhook subscription'}), 502
+    except Exception as exc:
+        current_app.logger.exception("Create webhook subscription error: %s", exc)
         return jsonify({'error': 'Internal server error'}), 500
 
 

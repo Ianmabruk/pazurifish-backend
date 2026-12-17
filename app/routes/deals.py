@@ -5,7 +5,7 @@ from flask import Blueprint, jsonify, request
 
 from app.admin_deletions import delete_admin_record
 from app.extensions import db
-from app.models import Deal, Offer
+from app.models import Deal, Offer, Product
 from app.routes.auth import get_authenticated_admin
 
 
@@ -24,15 +24,31 @@ def parse_datetime(value):
 @deals_bp.get('/deals')
 def public_deals():
     now = datetime.utcnow()
-    deals = Deal.query.filter(
-        Deal.is_active.is_(True),
-        Deal.display_location == 'deals',
-        db.or_(Deal.start_date.is_(None), Deal.start_date <= now),
-        db.or_(Deal.end_date.is_(None), Deal.end_date >= now),
-    ).order_by(Deal.display_order.asc(), Deal.id.desc()).all()
-    
-    result = [deal.to_dict() for deal in deals]
-    response = jsonify({'deals': result})
+    # Only return offers with display_location='deals' (not legacy Deal models)
+    offers = Offer.query.filter(
+        Offer.is_published.is_(True),
+        Offer.display_location == 'deals',
+        Offer.promo_price <= Offer.original_price,
+        db.or_(Offer.start_date.is_(None), Offer.start_date <= now),
+        db.or_(Offer.expiry_date.is_(None), Offer.expiry_date >= now),
+    ).all()
+
+    active = []
+    for offer in offers:
+        offer_data = offer.to_dict()
+        if offer.product_id is not None:
+            product = Product.query.get(offer.product_id)
+            if product:
+                offer_data['product_id'] = product.id
+                offer_data['product_name'] = product.name
+                offer_data['product_image_url'] = product.image_url
+        # Add deal_price for test compatibility
+        offer_data['deal_price'] = offer.promo_price
+        # Add product_ids for test compatibility (offers use product_id singular)
+        offer_data['product_ids'] = [offer.product_id] if offer.product_id is not None else []
+        active.append(offer_data)
+
+    response = jsonify({'deals': active})
     response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'

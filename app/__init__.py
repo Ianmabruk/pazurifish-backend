@@ -44,6 +44,7 @@ from app.routes.orders import orders_bp
 from app.routes.notifications import notifications_bp
 from app.routes.products import products_bp
 from app.routes.settings import settings_bp
+from app.routes.security import security_bp
 from app.routes.whatsapp import whatsapp_bp
 from app.routes.categories import categories_bp
 from app.routes.blog import blog_bp
@@ -53,6 +54,74 @@ from app.routes.legal import legal_bp
 from app.routes.wallet import wallet_bp
 from app.payments.kopokopo.routes import kopokopo_bp
 from app.payments.kopokopo.webhook import kopokopo_webhook_bp
+
+
+def validate_kopokopo_production_config() -> None:
+    """
+    Validate Kopo Kopo production configuration at startup.
+    
+    Ensures all required production credentials are present and correctly formatted.
+    Raises RuntimeError with descriptive message if validation fails.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    
+    environment = os.getenv('KOPOKOPO_ENVIRONMENT', '').strip().lower()
+    if environment != 'production':
+        logger.warning("KOPOKOPO_ENVIRONMENT is not set to 'production' (current: '%s'). Skipping production validation.", environment)
+        return
+    
+    logger.info("Validating Kopo Kopo production configuration...")
+    
+    required_vars = {
+        'KOPOKOPO_BASE_URL': 'https://api.kopokopo.com',
+        'KOPOKOPO_TOKEN_URL': 'https://app.kopokopo.com/oauth/token',
+        'KOPOKOPO_CLIENT_ID': None,
+        'KOPOKOPO_CLIENT_SECRET': None,
+        'KOPOKOPO_API_KEY': None,
+        'KOPOKOPO_TILL_NUMBER': None,
+    }
+    
+    missing = []
+    invalid = []
+    
+    for var, expected_value in required_vars.items():
+        value = os.getenv(var)
+        if not value or not value.strip():
+            missing.append(var)
+            continue
+        
+        # Check for leading/trailing whitespace
+        if value != value.strip():
+            invalid.append(f"{var} has leading/trailing whitespace")
+        
+        # Validate specific values
+        if expected_value and value.strip() != expected_value:
+            invalid.append(f"{var} must be '{expected_value}' in production (got '{value.strip()}')")
+    
+    # Validate BACKEND_URL for callback URL generation
+    backend_url = os.getenv('BACKEND_URL', '').strip().rstrip('/')
+    if not backend_url:
+        # Fallback to RENDER_EXTERNAL_URL
+        backend_url = os.getenv('RENDER_EXTERNAL_URL', '').strip().rstrip('/')
+    
+    if not backend_url:
+        missing.append('BACKEND_URL (or RENDER_EXTERNAL_URL)')
+    elif not backend_url.startswith('https://'):
+        invalid.append(f"BACKEND_URL must use HTTPS (got '{backend_url}')")
+    
+    if missing:
+        error_msg = f"Missing required Kopo Kopo production environment variables: {', '.join(missing)}"
+        logger.error(error_msg)
+        raise RuntimeError(error_msg)
+    
+    if invalid:
+        error_msg = f"Invalid Kopo Kopo production configuration: {'; '.join(invalid)}"
+        logger.error(error_msg)
+        raise RuntimeError(error_msg)
+    
+    logger.info("Kopo Kopo production configuration validation passed.")
+    logger.info("Callback URL will be: %s/api/payments/kopokopo/webhook", backend_url)
 
 def ensure_schema_compatibility():
     inspector = inspect(db.engine)
@@ -225,6 +294,7 @@ def ensure_schema_compatibility():
             'description': "ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ''",
             'cta_label': "ALTER TABLE hero_content ADD COLUMN cta_label VARCHAR(80) DEFAULT ''",
             'cta_url': "ALTER TABLE hero_content ADD COLUMN cta_url VARCHAR(500) DEFAULT ''",
+            'product_id': "ALTER TABLE hero_content ADD COLUMN product_id INTEGER",
         }.items():
             if column_name not in hero_columns:
                 with db.engine.begin() as conn:
@@ -260,6 +330,7 @@ def ensure_schema_compatibility():
             'distance_km': 'ALTER TABLE orders ADD COLUMN distance_km FLOAT',
             'distance_miles': 'ALTER TABLE orders ADD COLUMN distance_miles FLOAT',
             'delivery_zone_number': 'ALTER TABLE orders ADD COLUMN delivery_zone_number INTEGER',
+            'paid_at': 'ALTER TABLE orders ADD COLUMN paid_at TIMESTAMP',
         }.items():
             if column_name not in order_columns:
                 with db.engine.begin() as conn:
@@ -548,6 +619,10 @@ def create_app():
 
     db.init_app(app)
 
+    # Validate Kopo Kopo production configuration early
+    if _is_production_runtime():
+        validate_kopokopo_production_config()
+
     production_origins = [
         'https://pazurifish.com',
         'https://www.pazurifish.com',
@@ -626,7 +701,7 @@ def create_app():
             response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
         # Add cache control headers
         # Public endpoints that benefit from caching
-        excluded_paths = ['/api/deals', '/api/admin/.*', '/api/sumspay/.*']
+        excluded_paths = ['/api/deals', '/api/admin/.*']
         import re
         if not any(re.match(excluded, request.path) for excluded in excluded_paths):
             # Products and categories can be cached for 5 minutes
@@ -1039,6 +1114,7 @@ def create_app():
     app.register_blueprint(deals_bp)
     app.register_blueprint(delivery_bp)
     app.register_blueprint(settings_bp)
+    app.register_blueprint(security_bp)
     app.register_blueprint(blog_bp)
     app.register_blueprint(customer_auth_bp)
     app.register_blueprint(loyalty_bp)
@@ -1046,6 +1122,15 @@ def create_app():
     app.register_blueprint(wallet_bp)
     app.register_blueprint(kopokopo_bp)
     app.register_blueprint(kopokopo_webhook_bp)
+
+    # Initialize and start payment polling service for webhook-independent payment confirmation
+    if _is_production_runtime():
+        from app.payments.kopokopo.polling import start_payment_polling
+        start_payment_polling(app)
+        app.logger.info("Kopo Kopo payment polling service started for production")
+    else:
+        app.logger.info("Kopo Kopo payment polling service disabled (non-production environment)")
+
     @app.route('/api/health')
     def health():
         """Liveness probe - basic application health"""

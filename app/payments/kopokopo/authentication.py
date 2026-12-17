@@ -5,6 +5,7 @@ Implements the Client Credentials Grant flow for server-to-server authentication
 Handles token caching, automatic refresh, and thread-safe access.
 """
 
+import logging
 import os
 import threading
 import time
@@ -15,6 +16,8 @@ import requests
 
 from app.payments.kopokopo.config import KopokopoConfig, get_kopokopo_config
 from app.payments.kopokopo.exceptions import KopokopoAuthenticationError, KopokopoConfigurationError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,15 @@ class KopokopoAuth:
         client_id, client_secret = self._get_credentials()
         token_url = self.config.token_url
 
+        # Diagnostic: log request details (without secrets)
+        logger.info(
+            "Requesting Kopo Kopo access token: url=%s, method=POST, content_type=application/x-www-form-urlencoded, "
+            "client_id_present=%s, client_secret_present=%s, grant_type=client_credentials",
+            token_url,
+            bool(client_id),
+            bool(client_secret),
+        )
+
         # Prepare form data for client credentials grant
         data = {
             'grant_type': 'client_credentials',
@@ -121,15 +133,24 @@ class KopokopoAuth:
                 timeout=(5, 30),  # 5s connect, 30s read
             )
         except requests.Timeout as exc:
+            logger.error("Kopo Kopo token request timed out: url=%s", token_url)
             raise KopokopoAuthenticationError(
                 "Kopo Kopo token request timed out.",
                 status_code=504,
             ) from exc
         except requests.RequestException as exc:
+            logger.error("Kopo Kopo token request failed: url=%s, error=%s", token_url, exc)
             raise KopokopoAuthenticationError(
                 f"Kopo Kopo token request failed: {exc}",
                 status_code=502,
             ) from exc
+
+        # Diagnostic: log response details (sanitized)
+        logger.info(
+            "Kopo Kopo token response: status=%d, content_type=%s",
+            response.status_code,
+            response.headers.get('Content-Type', 'unknown'),
+        )
 
         # Handle HTTP errors
         if response.status_code >= 400:
@@ -139,6 +160,7 @@ class KopokopoAuth:
         try:
             payload = response.json()
         except ValueError as exc:
+            logger.error("Kopo Kopo returned invalid JSON: status=%d, body=%s", response.status_code, response.text[:500])
             raise KopokopoAuthenticationError(
                 "Kopo Kopo returned invalid JSON response.",
                 status_code=response.status_code,
@@ -146,6 +168,7 @@ class KopokopoAuth:
 
         access_token = payload.get('access_token')
         if not access_token or not isinstance(access_token, str):
+            logger.error("Kopo Kopo response missing access_token: payload_keys=%s", list(payload.keys()))
             raise KopokopoAuthenticationError(
                 "Kopo Kopo response missing access_token.",
                 status_code=response.status_code,
@@ -162,6 +185,7 @@ class KopokopoAuth:
         expires_in = max(60, expires_in)
 
         now = self.clock()
+        logger.info("Successfully obtained Kopo Kopo access token: expires_in=%ds", expires_in)
         return KopokopoAccessToken(
             token=access_token.strip(),
             expires_at=now + expires_in,
@@ -171,6 +195,7 @@ class KopokopoAuth:
         """Handle token endpoint error responses."""
         error_code = None
         error_message = "Kopo Kopo authentication failed."
+        response_body = ""
 
         try:
             payload = response.json()
@@ -180,8 +205,21 @@ class KopokopoAuth:
                 error_message = error_description
             elif error_code:
                 error_message = f"Kopo Kopo error: {error_code}"
+            response_body = str(payload)
         except ValueError:
-            pass
+            response_body = response.text[:500] if response.text else ""
+
+        # Diagnostic: log full error details (sanitized)
+        logger.error(
+            "Kopo Kopo authentication failed: status=%d, error_code=%s, error_message=%s, "
+            "token_url=%s, client_id_present=%s, response_body=%s",
+            response.status_code,
+            error_code,
+            error_message,
+            self.config.token_url,
+            bool(self.config.client_id),
+            response_body,
+        )
 
         raise KopokopoAuthenticationError(
             error_message,

@@ -9,6 +9,12 @@ from app.payments.kopokopo.config import KopokopoConfig, get_kopokopo_config
 from app.payments.kopokopo.authentication import KopokopoAuth, get_kopokopo_auth
 from app.payments.kopokopo.client import KopokopoClient, get_kopokopo_client
 from app.payments.kopokopo.service import KopokopoPaymentService, get_kopokopo_payment_service
+from app.payments.kopokopo.polling import (
+    PaymentPollingService,
+    get_payment_polling_service,
+    start_payment_polling,
+    stop_payment_polling,
+)
 from app.payments.kopokopo.exceptions import (
     KopokopoError,
     KopokopoAuthenticationError,
@@ -27,6 +33,10 @@ __all__ = [
     'get_kopokopo_client',
     'KopokopoPaymentService',
     'get_kopokopo_payment_service',
+    'PaymentPollingService',
+    'get_payment_polling_service',
+    'start_payment_polling',
+    'stop_payment_polling',
     'KopokopoError',
     'KopokopoAuthenticationError',
     'KopokopoConfigurationError',

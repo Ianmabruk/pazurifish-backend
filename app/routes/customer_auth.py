@@ -1,15 +1,37 @@
 import re
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
-from app.models import Customer, LegalAcceptance, LoyaltyAccount, LoyaltySettings, Order
+from app.models import (
+    Customer,
+    LegalAcceptance,
+    LoyaltyAccount,
+    LoyaltySettings,
+    Order,
+    PinResetRequest,
+)
 from app.phone_numbers import normalize_kenyan_phone
 from app.routes.legal import PRIVACY_VERSION, TERMS_VERSION, _session_hash
+from app.pin_security import (
+    RESET_CODE_TTL_MINUTES,
+    RESET_MAX_ATTEMPTS,
+    find_customer_by_phone,
+    hash_pin,
+    hash_reset_code,
+    log_security_event,
+    normalize_phone,
+    phone_matches,
+    generate_reset_code,
+    rate_limit_confirm,
+    rate_limit_reset_request,
+    verify_pin,
+    verify_reset_code,
+)
 
 customer_auth_bp = Blueprint('customer_auth', __name__, url_prefix='/api/customer')
 
@@ -90,7 +112,7 @@ def register_customer():
     if terms_accepted is None:
         return jsonify({'error': 'Accept the current Terms and Conditions before creating an account.'}), 428
 
-    pin_hash = generate_password_hash(pin)
+    pin_hash = hash_pin(pin)
     token = secrets.token_urlsafe(32)
     try:
         customer = Customer(
@@ -159,7 +181,8 @@ def login_customer():
     if not customer or not customer.is_active:
         return jsonify({'error': 'Invalid credentials'}), 401
 
-    if not customer.pin_hash or not check_password_hash(customer.pin_hash, pin):
+    if not customer.pin_hash or not verify_pin(customer.pin_hash, pin):
+        log_security_event('login_failed', customer.phone, False, customer_id=customer.id, details='Invalid customer PIN')
         return jsonify({'error': 'Invalid credentials'}), 401
 
     token = secrets.token_urlsafe(32)
@@ -204,7 +227,7 @@ def change_pin():
     if not check_password_hash(customer.pin_hash, current_pin):
         return jsonify({'error': 'Current PIN is incorrect'}), 400
 
-    customer.pin_hash = generate_password_hash(new_pin)
+    customer.pin_hash = hash_pin(new_pin)
     customer.updated_at = datetime.utcnow()
     db.session.commit()
     return jsonify({'message': 'PIN changed successfully'}), 200
@@ -261,6 +284,104 @@ def get_customer_orders():
             'total_price': float(item.total_price or 0),
         } for item in order.items],
     } for order in orders]}), 200
+
+
+@customer_auth_bp.post('/pin-reset/request')
+def request_pin_reset():
+    payload = request.get_json(silent=True) or {}
+    phone = normalize_kenyan_phone(payload.get('phone') or '')
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+
+    allowed, message = rate_limit_reset_request(phone)
+    if not allowed:
+        log_security_event('pin_reset_rate_limited', phone, False, details=message)
+        return jsonify({'error': message}), 429
+
+    customer = find_customer_by_phone(phone)
+    if customer is None or not customer.is_active:
+        # Do not reveal whether the mobile number is registered.
+        log_security_event('pin_reset_requested', phone, False, details='No active customer account')
+        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
+
+    existing = PinResetRequest.query.filter_by(customer_id=customer.id, status='pending').order_by(PinResetRequest.id.desc()).first()
+    if existing is not None and existing.expires_at and existing.expires_at > datetime.utcnow():
+        log_security_event('pin_reset_requested', phone, True, customer_id=customer.id, details=f'Request {existing.id} already pending')
+        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.', 'request_id': existing.id}), 202
+
+    code = generate_reset_code()
+    reset = PinResetRequest(
+        customer_id=customer.id,
+        phone=normalize_phone(customer.phone),
+        temporary_code_hash=hash_reset_code(code),
+        status='pending',
+        expires_at=datetime.utcnow() + timedelta(minutes=RESET_CODE_TTL_MINUTES),
+    )
+    db.session.add(reset)
+    log_security_event('pin_reset_requested', phone, True, customer_id=customer.id, details=f'Request {reset.id} created; temporary code issued out-of-band')
+    db.session.commit()
+    return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.', 'request_id': reset.id}), 202
+
+
+@customer_auth_bp.post('/pin-reset/confirm')
+def confirm_pin_reset():
+    payload = request.get_json(silent=True) or {}
+    try:
+        reset_id = int(payload.get('request_id'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'A valid reset request is required.'}), 400
+    code = (payload.get('code') or '').strip()
+    new_pin = (payload.get('new_pin') or '').strip()
+
+    if not code or not new_pin:
+        return jsonify({'error': 'The reset code and a new PIN are required.'}), 400
+    if not re.fullmatch(r'\d{4}', new_pin):
+        return jsonify({'error': 'New PIN must be exactly 4 digits.'}), 400
+
+    reset = PinResetRequest.query.get_or_404(reset_id)
+    customer = reset.customer
+    if customer is None or not customer.is_active:
+        return jsonify({'error': 'This reset request is invalid.'}), 404
+
+    allowed, message = rate_limit_confirm(customer.phone)
+    if not allowed:
+        log_security_event('pin_reset_rate_limited', customer.phone, False, customer_id=customer.id, details=message)
+        return jsonify({'error': message}), 429
+
+    if reset.status != 'pending':
+        return jsonify({'error': 'This reset request is no longer active.'}), 400
+    if reset.expires_at is None or reset.expires_at < datetime.utcnow():
+        reset.status = 'expired'
+        db.session.commit()
+        log_security_event('pin_reset_expired', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}')
+        return jsonify({'error': 'This reset request has expired. Please request a new code.'}), 400
+
+    if reset.attempts >= reset.max_attempts:
+        reset.status = 'rejected'
+        reset.failure_reason = 'Too many incorrect reset attempts'
+        db.session.commit()
+        log_security_event('pin_reset_locked', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}')
+        return jsonify({'error': 'Too many incorrect reset attempts. Please contact support.'}), 429
+
+    if not verify_reset_code(reset.temporary_code_hash, code):
+        reset.attempts += 1
+        if reset.attempts >= reset.max_attempts:
+            reset.status = 'rejected'
+            reset.failure_reason = 'Too many incorrect reset attempts'
+        db.session.commit()
+        log_security_event('pin_reset_confirm_failed', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}; attempt {reset.attempts}')
+        return jsonify({'error': 'The reset code is incorrect.'}), 401
+
+    if customer.pin_hash and verify_pin(customer.pin_hash, new_pin):
+        return jsonify({'error': 'The new PIN must be different from the current PIN.'}), 400
+
+    customer.pin_hash = hash_pin(new_pin)
+    customer.updated_at = datetime.utcnow()
+    reset.status = 'completed'
+    reset.completed_at = datetime.utcnow()
+    db.session.commit()
+    log_security_event('pin_reset_completed', customer.phone, True, customer_id=customer.id, details=f'Request {reset.id}')
+    return jsonify({'message': 'Your PIN has been reset successfully.'}), 200
 
 
 @customer_auth_bp.post('/logout')
