@@ -8,7 +8,7 @@ os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ.setdefault('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
 
 from app import db
-from app.models import Order
+from app.models import AdminSetting, Order
 from app.payments.kopokopo import routes as kopokopo_routes
 from app.payments.kopokopo.config import KopokopoConfig
 from app.payments.kopokopo.models import KopokopoPayment
@@ -169,12 +169,19 @@ def payment_client(monkeypatch):
 
 
 def test_repeated_initiation_reuses_active_payment(payment_client):
-    _, client, order_id = payment_client
+    app, client, order_id = payment_client
+    with app.app_context():
+        db.session.add_all([
+            AdminSetting(key='ordering_enabled', value='false'),
+            AdminSetting(key='shop_status_override', value='CLOSED'),
+        ])
+        db.session.commit()
 
     response = client.post('/api/payments/kopokopo/initiate', json={
         'order_id': order_id,
         'phone_number': '+254712345678',
         'amount': 12345,
+        'callback_url': 'https://pazurifish.test/webhook',
     })
 
     assert response.status_code == 200
