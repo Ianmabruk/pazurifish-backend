@@ -76,6 +76,8 @@ services:
         value: "production"
       - key: KOPOKOPO_BASE_URL
         value: "https://api.kopokopo.com"
+      - key: KOPOKOPO_TOKEN_URL
+        value: "https://app.kopokopo.com/oauth/token"
       - key: KOPOKOPO_CLIENT_ID
         sync: false
       - key: KOPOKOPO_CLIENT_SECRET
@@ -85,7 +87,7 @@ services:
       - key: KOPOKOPO_TILL_NUMBER
         sync: false
       - key: KOPOKOPO_USER_AGENT
-        value: "PazuriFish/1.0 (payment integration)"
+        value: "PazuriFish/1.0 PaymentIntegration"
       - key: PYTHON_VERSION
         value: "3.11"
     pythonVersion: "3.11"

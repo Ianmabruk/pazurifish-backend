@@ -28,13 +28,13 @@ class KopokopoConfig:
     api_key: str
 
     # User agent for API requests
-    user_agent: str = "PazuriFish/1.0 (payment integration)"
+    user_agent: str = "PazuriFish/1.0 PaymentIntegration"
 
     # Till number (buy goods shortcode) - required for payment initiation
     till_number: str = ""
 
-    # Optional: OAuth token URL (defaults to base_url + /oauth/token)
-    token_url: str = field(init=False)
+    # OAuth token URL
+    token_url: str = ""
 
     # Optional: Incoming payments URL (defaults to base_url + /api/v2/incoming_payments)
     incoming_payments_url: str = field(init=False)
@@ -44,7 +44,13 @@ class KopokopoConfig:
 
     def __post_init__(self):
         # Set derived URLs
-        object.__setattr__(self, 'token_url', f"{self.base_url.rstrip('/')}/oauth/token")
+        if not self.token_url:
+            token_host = 'app.kopokopo.com' if self.environment == 'production' else self.base_url.rstrip('/')
+            object.__setattr__(
+                self,
+                'token_url',
+                f"https://{token_host}/oauth/token" if self.environment == 'production' else f"{token_host}/oauth/token",
+            )
         object.__setattr__(self, 'incoming_payments_url', f"{self.base_url.rstrip('/')}/api/v2/incoming_payments")
         object.__setattr__(self, 'webhook_subscriptions_url', f"{self.base_url.rstrip('/')}/api/v2/webhook_subscriptions")
 
@@ -85,6 +91,7 @@ def get_kopokopo_config() -> KopokopoConfig:
     - KOPOKOPO_CLIENT_ID: Application client ID
     - KOPOKOPO_CLIENT_SECRET: Application client secret
     - KOPOKOPO_API_KEY: API key used to verify webhook signatures
+    - KOPOKOPO_TOKEN_URL: OAuth token URL
 
     Optional environment variables:
     - KOPOKOPO_TILL_NUMBER: Buy goods till number (required for payments)
@@ -123,7 +130,17 @@ def get_kopokopo_config() -> KopokopoConfig:
     # (allows webhook-only deployments)
     till_number = _read_optional_env('KOPOKOPO_TILL_NUMBER')
 
-    user_agent = _read_optional_env('KOPOKOPO_USER_AGENT', 'PazuriFish/1.0 (payment integration)')
+    user_agent = _read_optional_env('KOPOKOPO_USER_AGENT', 'PazuriFish/1.0 PaymentIntegration')
+    default_token_url = (
+        'https://app.kopokopo.com/oauth/token'
+        if environment == 'production'
+        else f"{base_url}/oauth/token"
+    )
+    token_url = _read_optional_env('KOPOKOPO_TOKEN_URL', default_token_url)
+    if environment == 'production' and token_url != 'https://app.kopokopo.com/oauth/token':
+        raise KopokopoConfigurationError(
+            "KOPOKOPO_TOKEN_URL must be https://app.kopokopo.com/oauth/token in production."
+        )
 
     return KopokopoConfig(
         environment=environment,
@@ -131,6 +148,7 @@ def get_kopokopo_config() -> KopokopoConfig:
         client_id=client_id,
         client_secret=client_secret,
         api_key=api_key,
+        token_url=token_url,
         till_number=till_number,
         user_agent=user_agent,
     )
