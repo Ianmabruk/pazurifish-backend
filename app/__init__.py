@@ -44,7 +44,6 @@ from app.routes.orders import orders_bp
 from app.routes.notifications import notifications_bp
 from app.routes.products import products_bp
 from app.routes.settings import settings_bp
-from app.routes.security import security_bp
 from app.routes.whatsapp import whatsapp_bp
 from app.routes.categories import categories_bp
 from app.routes.blog import blog_bp
@@ -226,7 +225,6 @@ def ensure_schema_compatibility():
             'description': "ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ''",
             'cta_label': "ALTER TABLE hero_content ADD COLUMN cta_label VARCHAR(80) DEFAULT ''",
             'cta_url': "ALTER TABLE hero_content ADD COLUMN cta_url VARCHAR(500) DEFAULT ''",
-            'product_id': "ALTER TABLE hero_content ADD COLUMN product_id INTEGER",
         }.items():
             if column_name not in hero_columns:
                 with db.engine.begin() as conn:
@@ -628,7 +626,7 @@ def create_app():
             response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
         # Add cache control headers
         # Public endpoints that benefit from caching
-        excluded_paths = ['/api/deals', '/api/admin/.*']
+        excluded_paths = ['/api/deals', '/api/admin/.*', '/api/sumspay/.*']
         import re
         if not any(re.match(excluded, request.path) for excluded in excluded_paths):
             # Products and categories can be cached for 5 minutes
@@ -1041,7 +1039,6 @@ def create_app():
     app.register_blueprint(deals_bp)
     app.register_blueprint(delivery_bp)
     app.register_blueprint(settings_bp)
-    app.register_blueprint(security_bp)
     app.register_blueprint(blog_bp)
     app.register_blueprint(customer_auth_bp)
     app.register_blueprint(loyalty_bp)
