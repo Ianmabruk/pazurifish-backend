@@ -77,7 +77,7 @@ services:
       - key: KOPOKOPO_BASE_URL
         value: "https://api.kopokopo.com"
       - key: KOPOKOPO_TOKEN_URL
-        value: "https://app.kopokopo.com/oauth/token"
+        value: "https://api.kopokopo.com/oauth/token"
       - key: KOPOKOPO_CLIENT_ID
         sync: false
       - key: KOPOKOPO_CLIENT_SECRET

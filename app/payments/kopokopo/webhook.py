@@ -13,7 +13,11 @@ from flask import Blueprint, current_app, request, jsonify
 
 from app import db
 from app.models import Order
-from app.payments.kopokopo.service import KopokopoPaymentService, get_kopokopo_payment_service
+from app.payments.kopokopo.service import (
+    KopokopoPaymentService,
+    get_kopokopo_payment_service,
+    payment_amount_matches_order,
+)
 from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
 from app.payments.kopokopo.exceptions import KopokopoWebhookError, KopokopoValidationError
 
@@ -170,6 +174,8 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
     else:
         # Update existing payment record
         kopokopo_payment.status = payment.status
+        kopokopo_payment.amount = payment.amount
+        kopokopo_payment.currency = payment.currency or kopokopo_payment.currency
         kopokopo_payment.updated_at = payment.updated_at
         if payment.completed_at:
             kopokopo_payment.completed_at = payment.completed_at
@@ -178,15 +184,24 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
 
     # Update order payment status based on webhook event
     if payment.status == 'completed':
-        order.payment_status = 'PAID'
-        order.paid_at = payment.completed_at
-        logger.info("Order %s marked as PAID via Kopo Kopo webhook", order.id)
-    elif payment.status == 'failed':
+        if payment_amount_matches_order(payment, order.total):
+            order.payment_status = 'PAID'
+            order.paid_at = payment.completed_at or payment.updated_at
+            logger.info("Order %s marked as PAID via Kopo Kopo webhook", order.id)
+        else:
+            logger.error(
+                "Kopo Kopo webhook amount or currency mismatch for order %s; leaving order unpaid",
+                order.id,
+            )
+    elif payment.status == 'failed' and str(order.payment_status or '').upper() != 'PAID':
         order.payment_status = 'FAILED'
         logger.info("Order %s marked as FAILED via Kopo Kopo webhook: %s", order.id, payment.failure_reason)
-    elif payment.status == 'cancelled':
+    elif payment.status == 'cancelled' and str(order.payment_status or '').upper() != 'PAID':
         order.payment_status = 'CANCELLED'
         logger.info("Order %s marked as CANCELLED via Kopo Kopo webhook", order.id)
+    elif payment.status == 'expired' and str(order.payment_status or '').upper() != 'PAID':
+        order.payment_status = 'EXPIRED'
+        logger.info("Order %s marked as EXPIRED via Kopo Kopo webhook", order.id)
 
     try:
         db.session.commit()

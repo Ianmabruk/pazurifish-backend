@@ -11,9 +11,9 @@ High-level business logic for payment operations:
 import hashlib
 import hmac
 import logging
-import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 from app.payments.kopokopo.client import KopokopoClient, get_kopokopo_client
@@ -61,6 +61,25 @@ class PaymentStatus:
     updated_at: datetime
     completed_at: Optional[datetime] = None
     failure_reason: Optional[str] = None
+    currency: str = ''
+
+
+def payment_amount_matches_order(payment: PaymentStatus, order_total: float) -> bool:
+    """Return whether a provider-reported amount exactly covers an order in KES."""
+    try:
+        expected_amount = int(
+            (Decimal(str(order_total)) * 100).quantize(
+                Decimal('1'),
+                rounding=ROUND_HALF_UP,
+            )
+        )
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return False
+
+    return (
+        payment.currency.strip().upper() == 'KES'
+        and payment.amount == expected_amount
+    )
 
 
 @dataclass(frozen=True)
@@ -136,7 +155,7 @@ class KopokopoPaymentService:
         Raises:
             KopokopoValidationError: If amount is invalid
         """
-        if not isinstance(amount, int):
+        if not isinstance(amount, int) or isinstance(amount, bool):
             raise KopokopoValidationError("Amount must be an integer (cents).")
 
         if amount <= 0:
@@ -179,6 +198,8 @@ class KopokopoPaymentService:
         # Validate inputs
         amount = self._validate_amount(amount)
         phone_number = self._validate_phone_number(phone_number)
+        if not reference or not reference.strip():
+            raise KopokopoValidationError("Payment reference is required.")
 
         # Use provided till number or config default
         till = till_number or self.config.till_number
@@ -189,7 +210,7 @@ class KopokopoPaymentService:
 
         # Generate idempotency key if not provided
         if not idempotency_key:
-            idempotency_key = f"pazuri-{reference}-{uuid.uuid4().hex[:8]}"
+            idempotency_key = f"pazuri-{reference}"
 
         name = str((metadata or {}).get('customer_name') or 'Pazuri').strip() or 'Pazuri'
         name_parts = name.split()
@@ -203,7 +224,7 @@ class KopokopoPaymentService:
             },
             "amount": {
                 "currency": "KES",
-                "value": amount,
+                "value": amount // 100 if amount % 100 == 0 else amount / 100,
             },
             "metadata": {
                 "reference": reference,
@@ -216,7 +237,8 @@ class KopokopoPaymentService:
         if metadata:
             payload["metadata"].update({
                 key: value for key, value in metadata.items()
-                if key != 'customer_name' and isinstance(value, (str, int, float, bool))
+                if key not in ('customer_name', 'reference', 'notes')
+                and isinstance(value, (str, int, float, bool))
             })
             if len(payload["metadata"]) > 5:
                 payload["metadata"] = dict(list(payload["metadata"].items())[:5])
@@ -280,6 +302,7 @@ class KopokopoPaymentService:
         """Parse payment status from API response."""
         if isinstance(data.get('data'), dict):
             data = data['data']
+
         # Parse timestamps
         def parse_dt(value: Optional[str]) -> Optional[datetime]:
             if not value:
@@ -294,23 +317,43 @@ class KopokopoPaymentService:
         attributes = data.get('attributes') or data
         event = attributes.get('event') or {}
         resource = attributes.get('resource') or event.get('resource') or {}
-        links = attributes.get('_links') or data.get('_links') or {}
+        metadata = attributes.get('metadata') or data.get('metadata')
+        if not isinstance(metadata, dict):
+            metadata = None
 
-        status = attributes.get('status') or data.get('status') or 'unknown'
-        if isinstance(status, str):
-            status = status.lower()
-        if status == 'success':
-            status = 'completed'
-        elif status == 'received':
-            status = 'completed'
-        else:
-            status = 'pending'
+        provider_status = str(attributes.get('status') or data.get('status') or 'unknown').strip().lower()
+        status_map = {
+            'success': 'completed',
+            'completed': 'completed',
+            'received': 'completed',
+            'failed': 'failed',
+            'failure': 'failed',
+            'cancelled': 'cancelled',
+            'canceled': 'cancelled',
+            'expired': 'expired',
+            'pending': 'pending',
+            'processing': 'processing',
+            'created': 'pending',
+        }
+        status = status_map.get(provider_status, 'pending')
+        if provider_status not in status_map:
+            logger.warning("Unknown Kopo Kopo payment status: %s", provider_status)
 
-        amount = resource.get('amount', attributes.get('amount', 0))
         try:
-            amount = int(float(amount))
-        except (TypeError, ValueError):
+            amount_value = Decimal(str(resource.get('amount', attributes.get('amount', 0))))
+            if not amount_value.is_finite() or amount_value < 0:
+                raise InvalidOperation
+            amount = int((amount_value * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+        except (InvalidOperation, TypeError, ValueError, OverflowError):
             amount = 0
+
+        errors = event.get('errors')
+        if isinstance(errors, list):
+            failure_reason = str(errors[0]) if errors else None
+        elif isinstance(errors, str):
+            failure_reason = errors
+        else:
+            failure_reason = None
 
         return PaymentStatus(
             payment_id=data.get('id') or attributes.get('id') or '',
@@ -318,12 +361,22 @@ class KopokopoPaymentService:
             amount=amount,
             phone_number=resource.get('sender_phone_number') or attributes.get('phone_number') or '',
             till_number=resource.get('till_number') or attributes.get('till_number') or '',
-            reference=resource.get('reference') or attributes.get('reference') or '',
-            metadata=attributes.get('metadata') or data.get('metadata'),
+            reference=(
+                (metadata or {}).get('reference')
+                or resource.get('reference')
+                or attributes.get('reference')
+                or ''
+            ),
+            metadata=metadata,
             created_at=parse_dt(attributes.get('initiation_time') or data.get('created_at')) or datetime.utcnow(),
             updated_at=parse_dt(data.get('updated_at') or attributes.get('updated_at')) or datetime.utcnow(),
-            completed_at=parse_dt(data.get('completed_at')),
-            failure_reason=attributes.get('failure_reason') or (event.get('errors')[0] if event.get('errors') else None),
+            completed_at=parse_dt(
+                data.get('completed_at')
+                or attributes.get('completed_at')
+                or resource.get('origination_time')
+            ),
+            failure_reason=attributes.get('failure_reason') or failure_reason,
+            currency=str(resource.get('currency') or attributes.get('currency') or '').strip(),
         )
 
     def verify_webhook_signature(self, payload: bytes, signature: str) -> bool:

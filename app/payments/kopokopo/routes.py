@@ -72,12 +72,12 @@ def initiate_payment():
             return jsonify({'error': 'amount is required'}), 400
 
         # Verify order exists
-        order = Order.query.get(order_id)
+        order = Order.query.filter_by(id=order_id).with_for_update().first()
         if not order:
             return jsonify({'error': 'Order not found'}), 404
 
         # Check order status - only allow payment for pending orders
-        if order.payment_status in ('paid', 'completed'):
+        if str(order.payment_status or '').strip().lower() in ('paid', 'completed'):
             return jsonify({'error': 'Order already paid'}), 400
 
         normalized_phone = normalize_kenyan_phone(phone_number)
@@ -92,6 +92,23 @@ def initiate_payment():
         if amount != expected_amount:
             return jsonify({'error': 'Payment amount does not match the order total.'}), 400
 
+        active_payment = KopokopoPayment.query.filter(
+            KopokopoPayment.order_id == order.id,
+            KopokopoPayment.status.in_(['pending', 'processing']),
+        ).order_by(desc(KopokopoPayment.created_at)).first()
+        if active_payment:
+            db.session.rollback()
+            return jsonify({
+                'success': True,
+                'duplicate': True,
+                'payment': {
+                    'payment_id': active_payment.payment_id,
+                    'status': active_payment.status,
+                    'reference': active_payment.reference,
+                    'amount': active_payment.amount,
+                },
+            }), 200
+
         # Get service
         service = get_kopokopo_payment_service()
 
@@ -100,6 +117,7 @@ def initiate_payment():
 
         # Generate reference from order
         reference = f"order_{order.id}"
+        attempt_number = KopokopoPayment.query.filter_by(order_id=order.id).count() + 1
 
         # Initiate payment
         response = service.initiate_incoming_payment(
@@ -108,6 +126,7 @@ def initiate_payment():
             reference=reference,
             callback_url=callback_url,
             metadata=data.get('metadata'),
+            idempotency_key=f'pazuri-kopokopo-order-{order.id}-attempt-{attempt_number}',
         )
 
         # Store payment record
@@ -118,7 +137,7 @@ def initiate_payment():
             amount=amount,
             phone_number=phone_number,
             till_number=service.config.till_number,
-            status=response.status,
+            status='pending',
             payment_metadata=data.get('metadata'),
             request_id=response.request_id,
         )
@@ -147,11 +166,14 @@ def initiate_payment():
         }), 201
 
     except KopokopoValidationError as exc:
+        db.session.rollback()
         return jsonify({'error': str(exc)}), 400
     except KopokopoAuthenticationError as exc:
+        db.session.rollback()
         current_app.logger.error("Kopo Kopo auth error: %s", exc)
         return jsonify({'error': 'Payment service authentication failed'}), 503
     except KopokopoAPIError as exc:
+        db.session.rollback()
         current_app.logger.error("Kopo Kopo API error: %s", exc)
         return jsonify({
             'error': 'Payment initiation failed',

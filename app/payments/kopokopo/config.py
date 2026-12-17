@@ -45,11 +45,11 @@ class KopokopoConfig:
     def __post_init__(self):
         # Set derived URLs
         if not self.token_url:
-            token_host = 'app.kopokopo.com' if self.environment == 'production' else self.base_url.rstrip('/')
+            token_base_url = self.base_url.rstrip('/')
             object.__setattr__(
                 self,
                 'token_url',
-                f"https://{token_host}/oauth/token" if self.environment == 'production' else f"{token_host}/oauth/token",
+                f"{token_base_url}/oauth/token",
             )
         object.__setattr__(self, 'incoming_payments_url', f"{self.base_url.rstrip('/')}/api/v2/incoming_payments")
         object.__setattr__(self, 'webhook_subscriptions_url', f"{self.base_url.rstrip('/')}/api/v2/webhook_subscriptions")
@@ -130,16 +130,19 @@ def get_kopokopo_config() -> KopokopoConfig:
     # (allows webhook-only deployments)
     till_number = _read_optional_env('KOPOKOPO_TILL_NUMBER')
 
-    user_agent = _read_optional_env('KOPOKOPO_USER_AGENT', 'PazuriFish/1.0 PaymentIntegration')
+    user_agent = _read_optional_env(
+        'KOPOKOPO_USER_AGENT',
+        'PazuriFish / 1.0 Backend payment integration',
+    )
     default_token_url = (
-        'https://app.kopokopo.com/oauth/token'
+        'https://api.kopokopo.com/oauth/token'
         if environment == 'production'
         else f"{base_url}/oauth/token"
     )
     token_url = _read_optional_env('KOPOKOPO_TOKEN_URL', default_token_url)
-    if environment == 'production' and token_url != 'https://app.kopokopo.com/oauth/token':
+    if environment == 'production' and token_url != 'https://api.kopokopo.com/oauth/token':
         raise KopokopoConfigurationError(
-            "KOPOKOPO_TOKEN_URL must be https://app.kopokopo.com/oauth/token in production."
+            "KOPOKOPO_TOKEN_URL must be https://api.kopokopo.com/oauth/token in production."
         )
 
     return KopokopoConfig(

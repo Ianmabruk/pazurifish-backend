@@ -16,7 +16,11 @@ from flask import current_app
 from app import db
 from app.models import Order
 from app.payments.kopokopo.models import KopokopoPayment
-from app.payments.kopokopo.service import KopokopoPaymentService, get_kopokopo_payment_service
+from app.payments.kopokopo.service import (
+    KopokopoPaymentService,
+    get_kopokopo_payment_service,
+    payment_amount_matches_order,
+)
 from app.payments.kopokopo.exceptions import KopokopoAPIError, KopokopoAuthenticationError
 
 logger = logging.getLogger(__name__)
@@ -224,15 +228,23 @@ class PaymentPollingService:
             order = Order.query.get(payment.order_id)
             if order:
                 if new_status == 'completed':
-                    order.payment_status = 'PAID'
-                    logger.info("Order %s marked as PAID via polling", order.id)
-                elif new_status == 'failed':
+                    if payment_amount_matches_order(status, order.total):
+                        order.payment_status = 'PAID'
+                        order.paid_at = status.completed_at or status.updated_at
+                        logger.info("Order %s marked as PAID via polling", order.id)
+                    else:
+                        logger.error(
+                            "Kopo Kopo payment amount or currency mismatch for order %s; "
+                            "leaving order unpaid",
+                            order.id,
+                        )
+                elif new_status == 'failed' and str(order.payment_status or '').upper() != 'PAID':
                     order.payment_status = 'FAILED'
                     logger.info("Order %s marked as FAILED via polling: %s", order.id, status.failure_reason)
-                elif new_status == 'cancelled':
+                elif new_status == 'cancelled' and str(order.payment_status or '').upper() != 'PAID':
                     order.payment_status = 'CANCELLED'
                     logger.info("Order %s marked as CANCELLED via polling", order.id)
-                elif new_status == 'expired':
+                elif new_status == 'expired' and str(order.payment_status or '').upper() != 'PAID':
                     order.payment_status = 'EXPIRED'
                     logger.info("Order %s marked as EXPIRED via polling", order.id)
 

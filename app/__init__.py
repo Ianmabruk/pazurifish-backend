@@ -75,7 +75,7 @@ def validate_kopokopo_production_config() -> None:
 
     required_vars = {
         'KOPOKOPO_BASE_URL': 'https://api.kopokopo.com',
-        'KOPOKOPO_TOKEN_URL': 'https://app.kopokopo.com/oauth/token',
+        'KOPOKOPO_TOKEN_URL': 'https://api.kopokopo.com/oauth/token',
         'KOPOKOPO_CLIENT_ID': None,
         'KOPOKOPO_CLIENT_SECRET': None,
         'KOPOKOPO_API_KEY': None,

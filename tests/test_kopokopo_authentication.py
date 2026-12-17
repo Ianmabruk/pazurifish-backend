@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 
@@ -13,11 +14,11 @@ os.environ.setdefault(
 )
 
 from app.payments.kopokopo.authentication import KopokopoAuth
-from app.payments.kopokopo.config import KopokopoConfig
+from app.payments.kopokopo.config import KopokopoConfig, get_kopokopo_config
 from app.payments.kopokopo.exceptions import KopokopoAuthenticationError
 
 
-TOKEN_URL = 'https://app.kopokopo.com/oauth/token'
+TOKEN_URL = 'https://api.kopokopo.com/oauth/token'
 
 
 def make_config():
@@ -38,8 +39,10 @@ class StubSession:
         self.trust_env = False
         self.response = response
         self.call = None
+        self.call_count = 0
 
     def post(self, url, **kwargs):
+        self.call_count += 1
         self.call = {'url': url, **kwargs}
         self.response.url = url
         self.response.request = requests.Request(
@@ -79,7 +82,24 @@ def test_token_request_uses_form_data_and_does_not_follow_redirects():
     assert request.headers['Content-Type'] == 'application/x-www-form-urlencoded'
     assert request.headers['Accept'] == 'application/json'
     assert request.headers['User-Agent'] == 'PazuriFish / 1.0 Backend payment integration'
+    assert 'Authorization' not in request.headers
+    assert 'auth' not in call
     assert request.body.startswith('grant_type=client_credentials&')
+
+
+def test_production_config_uses_documented_endpoint_and_descriptive_user_agent(monkeypatch):
+    monkeypatch.setenv('KOPOKOPO_ENVIRONMENT', 'production')
+    monkeypatch.setenv('KOPOKOPO_BASE_URL', 'https://api.kopokopo.com')
+    monkeypatch.setenv('KOPOKOPO_CLIENT_ID', 'test-client-id')
+    monkeypatch.setenv('KOPOKOPO_CLIENT_SECRET', 'test-client-secret')
+    monkeypatch.setenv('KOPOKOPO_API_KEY', 'test-api-key')
+    monkeypatch.delenv('KOPOKOPO_TOKEN_URL', raising=False)
+    monkeypatch.delenv('KOPOKOPO_USER_AGENT', raising=False)
+
+    config = get_kopokopo_config()
+
+    assert config.token_url == TOKEN_URL
+    assert config.user_agent == 'PazuriFish / 1.0 Backend payment integration'
 
 
 @pytest.mark.parametrize(
@@ -154,3 +174,33 @@ def test_redirect_is_reported_without_following_it():
     assert session.call['allow_redirects'] is False
     assert caught.value.error_code == 'unexpected_redirect'
     assert caught.value.details['redirect_location'] == 'https://app.kopokopo.com/login'
+
+
+def test_token_cache_uses_injected_clock_and_does_not_expose_token():
+    now = [1000.0]
+    session = StubSession(make_response(200, '{"access_token":"sample-token","expires_in":3600}'))
+    auth = KopokopoAuth(config=make_config(), session=session, clock=lambda: now[0])
+
+    assert auth.get_access_token() == 'sample-token'
+    assert auth.get_token_info() == {'expires_in': 3600, 'is_expired': False}
+    assert auth.get_access_token() == 'sample-token'
+    assert session.call_count == 1
+
+    now[0] += 3540
+    assert auth.get_token_info() == {'expires_in': 60, 'is_expired': True}
+    assert auth.get_access_token() == 'sample-token'
+    assert session.call_count == 2
+
+
+@pytest.mark.parametrize('expires_in', ['invalid', 0, -1, True])
+def test_invalid_token_expiry_is_not_silently_extended(expires_in):
+    session = StubSession(make_response(
+        200,
+        f'{{"access_token":"sample-token","expires_in":{json.dumps(expires_in)}}}',
+    ))
+    auth = KopokopoAuth(config=make_config(), session=session)
+
+    with pytest.raises(KopokopoAuthenticationError) as caught:
+        auth.get_access_token()
+
+    assert caught.value.error_code == 'invalid_token_response'

@@ -79,12 +79,20 @@ class KopokopoAccessToken:
     @property
     def is_expired(self) -> bool:
         """Check if token is expired (with 60 second buffer)."""
-        return time.time() >= (self.expires_at - 60)
+        return self.is_expired_at(time.time())
 
     @property
     def expires_in(self) -> int:
         """Get remaining lifetime in seconds."""
-        return max(0, int(self.expires_at - time.time()))
+        return self.expires_in_at(time.time())
+
+    def is_expired_at(self, now: float) -> bool:
+        """Check token validity against a supplied clock."""
+        return now >= self.expires_at - 60
+
+    def expires_in_at(self, now: float) -> int:
+        """Return remaining lifetime against a supplied clock."""
+        return max(0, int(self.expires_at - now))
 
 
 class KopokopoAuth:
@@ -330,23 +338,44 @@ class KopokopoAuth:
                 status_code=response.status_code,
             ) from exc
 
+        if not isinstance(payload, dict):
+            raise KopokopoAuthenticationError(
+                "Kopo Kopo returned an invalid token response.",
+                status_code=response.status_code,
+                error_code='invalid_token_response',
+                **diagnostic_details,
+            )
+
         access_token = payload.get('access_token')
-        if not access_token or not isinstance(access_token, str):
+        if not isinstance(access_token, str) or not access_token.strip():
             logger.error("Kopo Kopo response missing access_token: payload_keys=%s", list(payload.keys()))
             raise KopokopoAuthenticationError(
                 "Kopo Kopo response missing access_token.",
                 status_code=response.status_code,
+                error_code='invalid_token_response',
+                **diagnostic_details,
             )
 
         # Token expires in seconds (default 3600 per Kopo Kopo docs)
-        expires_in = payload.get('expires_in', 3600)
+        expires_in_value = payload.get('expires_in', 3600)
         try:
-            expires_in = int(expires_in)
-        except (TypeError, ValueError):
-            expires_in = 3600
-
-        # Ensure minimum lifetime
-        expires_in = max(60, expires_in)
+            if isinstance(expires_in_value, bool):
+                raise ValueError
+            expires_in = int(expires_in_value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise KopokopoAuthenticationError(
+                "Kopo Kopo returned an invalid token expiry.",
+                status_code=response.status_code,
+                error_code='invalid_token_response',
+                **diagnostic_details,
+            ) from exc
+        if expires_in <= 0:
+            raise KopokopoAuthenticationError(
+                "Kopo Kopo returned an invalid token expiry.",
+                status_code=response.status_code,
+                error_code='invalid_token_response',
+                **diagnostic_details,
+            )
 
         now = self.clock()
         logger.info("Successfully obtained Kopo Kopo access token: expires_in=%ds", expires_in)
@@ -434,13 +463,13 @@ class KopokopoAuth:
             KopokopoAuthenticationError: If token cannot be obtained
         """
         # Fast path: return cached token if still valid
-        if self._cached_token and not self._cached_token.is_expired:
+        if self._cached_token and not self._cached_token.is_expired_at(self.clock()):
             return self._cached_token.token
 
         # Slow path: acquire lock and fetch new token
         with self._lock:
             # Double-check after acquiring lock
-            if self._cached_token and not self._cached_token.is_expired:
+            if self._cached_token and not self._cached_token.is_expired_at(self.clock()):
                 return self._cached_token.token
 
             self._cached_token = self._request_token()
@@ -457,9 +486,8 @@ class KopokopoAuth:
             return None
 
         return {
-            'expires_in': self._cached_token.expires_in,
-            'is_expired': self._cached_token.is_expired,
-            'token_preview': f"{self._cached_token.token[:8]}...{self._cached_token.token[-4:]}",
+            'expires_in': self._cached_token.expires_in_at(self.clock()),
+            'is_expired': self._cached_token.is_expired_at(self.clock()),
         }
 
     def invalidate_token(self) -> None:
