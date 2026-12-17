@@ -74,13 +74,6 @@ from app.models import (
 
 
 def create_order(client, payload, headers=None):
-    with client.application.app_context():
-        setting = AdminSetting.query.filter_by(key='shop_status_override').first()
-        if setting is None:
-            setting = AdminSetting(key='shop_status_override')
-            db.session.add(setting)
-        setting.value = 'OPEN'
-        db.session.commit()
     session_id = payload.setdefault('session_id', f'test-session-{uuid4()}')
     payload.setdefault('privacy_acknowledged', True)
     payload.setdefault('food_safety_acknowledged', True)
@@ -266,11 +259,6 @@ def test_order_uses_destination_fee_and_rejects_unrecognized_location():
 def test_gps_order_rejects_locations_beyond_configured_radius(monkeypatch):
     app = create_app()
     client = app.test_client()
-    monkeypatch.setattr(order_routes, 'business_hours_status', lambda: {
-        'is_open': True,
-        'can_order': True,
-        'next_open_at': None,
-    })
     monkeypatch.setattr(
         delivery_service,
         'get_shop_coordinates',
@@ -2387,63 +2375,52 @@ def test_media_cleanup_rechecks_content_references_before_cloudinary_delete(monk
         assert db.session.get(ProductMediaCleanupJob, unreferenced_job_id).status == 'completed'
 
 
-def test_business_hours_opening_and_closing_boundaries_use_nairobi_time():
+def test_business_hours_status_is_always_open_regardless_of_time_or_legacy_settings():
     config = {
         'schedule': DEFAULT_BUSINESS_HOURS,
-        'ordering_enabled': True,
-        'manual_status': 'AUTO',
+        'ordering_enabled': False,
+        'manual_status': 'CLOSED',
     }
     nairobi = ZoneInfo('Africa/Nairobi')
 
-    assert business_hours_status(datetime(2026, 12, 14, 9, 0, tzinfo=nairobi), config)['can_order'] is True
-    assert business_hours_status(datetime(2026, 12, 14, 8, 59, tzinfo=nairobi), config)['can_order'] is False
-    assert business_hours_status(datetime(2026, 12, 14, 20, 59, tzinfo=nairobi), config)['can_order'] is True
-    monday_close = business_hours_status(datetime(2026, 12, 14, 21, 0, tzinfo=nairobi), config)
-    assert monday_close['can_order'] is False
-    assert monday_close['next_open_at'] == '2026-12-15T09:00:00+03:00'
-
-    assert business_hours_status(datetime(2026, 12, 19, 20, 59, tzinfo=nairobi), config)['can_order'] is True
-    assert business_hours_status(datetime(2026, 12, 20, 10, 0, tzinfo=nairobi), config)['can_order'] is True
-    sunday_close = business_hours_status(datetime(2026, 12, 20, 20, 0, tzinfo=nairobi), config)
-    assert sunday_close['can_order'] is False
-    assert sunday_close['next_open_at'] == '2026-12-21T09:00:00+03:00'
-
-
-def test_manual_business_hours_overrides_and_disabled_ordering():
-    now = datetime(2026, 12, 14, 22, 0, tzinfo=ZoneInfo('Africa/Nairobi'))
-    schedule_config = {'schedule': DEFAULT_BUSINESS_HOURS, 'ordering_enabled': True}
-
-    assert business_hours_status(now, {**schedule_config, 'manual_status': 'OPEN'})['can_order'] is True
-    manual_closed = business_hours_status(
-        datetime(2026, 12, 14, 10, 0, tzinfo=ZoneInfo('Africa/Nairobi')),
-        {**schedule_config, 'manual_status': 'CLOSED'},
-    )
-    assert manual_closed['can_order'] is False
-    assert business_hours_status(now, {
-        **schedule_config,
-        'manual_status': 'OPEN',
-        'ordering_enabled': False,
-    })['can_order'] is False
+    for now in (
+        datetime(2026, 12, 14, 5, 0, tzinfo=nairobi),
+        datetime(2026, 12, 14, 23, 59, tzinfo=nairobi),
+        datetime(2026, 12, 20, 3, 0, tzinfo=nairobi),
+    ):
+        status = business_hours_status(now, config)
+        assert status['is_open'] is True
+        assert status['can_order'] is True
+        assert status['manual_status'] == 'OPEN'
+        assert status['ordering_enabled'] is True
+        assert status['next_open_at'] is None
 
 
-def test_closed_shop_rejects_online_order_before_creating_records(monkeypatch):
+def test_legacy_closed_settings_do_not_block_online_orders():
     app = create_app()
     client = app.test_client()
-    monkeypatch.setattr(order_routes, 'business_hours_status', lambda: {
-        'is_open': False,
-        'can_order': False,
-        'next_open_at': '2026-12-15T09:00:00+03:00',
-    })
+    with app.app_context():
+        for key, value in (
+            ('business_hours', json.dumps(DEFAULT_BUSINESS_HOURS)),
+            ('ordering_enabled', 'false'),
+            ('shop_status_override', 'CLOSED'),
+        ):
+            setting = AdminSetting.query.filter_by(key=key).first()
+            if setting is None:
+                setting = AdminSetting(key=key)
+                db.session.add(setting)
+            setting.value = value
+        db.session.commit()
 
     response = create_order(client, {
         'items': [{'product_id': 1, 'quantity': 1}],
         'customer': {'name': 'Jane Doe', 'phone': '+254700000001'},
     })
 
-    assert response.status_code == 423
-    assert response.get_json()['business_hours']['can_order'] is False
+    assert response.status_code == 201
+    assert response.get_json()['order']['payment_status'] == 'PENDING'
     with app.app_context():
-        assert Order.query.count() == 0
+        assert Order.query.count() == 1
 
 
 def test_admin_can_update_weekly_business_hours_and_manual_shop_status(monkeypatch):
@@ -2456,14 +2433,23 @@ def test_admin_can_update_weekly_business_hours_and_manual_shop_status(monkeypat
     updated = client.put('/api/admin/settings', headers=headers, json={
         'business_hours': schedule,
         'ordering_enabled': False,
-        'shop_status_override': 'OPEN',
+        'shop_status_override': 'CLOSED',
     })
     assert updated.status_code == 200
-    status = client.get('/api/business-hours').get_json()['business_hours']
-    assert status['schedule']['monday'] == {'open': '10:00', 'close': '18:00'}
+    assert updated.get_json()['settings']['shop_status_override'] == 'OPEN'
+    assert updated.get_json()['settings']['ordering_enabled'] == 'true'
+    response = client.get('/api/business-hours')
+    status = response.get_json()['business_hours']
+    assert response.headers['Cache-Control'].startswith('no-store')
+    assert status['schedule'] == {}
     assert status['manual_status'] == 'OPEN'
+    assert status['ordering_enabled'] is True
     assert status['is_open'] is True
-    assert status['can_order'] is False
+    assert status['can_order'] is True
+    public_settings_response = client.get('/api/settings')
+    assert public_settings_response.headers['Cache-Control'].startswith('no-store')
+    assert public_settings_response.get_json()['settings']['shop_status_override'] == 'OPEN'
+    assert public_settings_response.get_json()['settings']['ordering_enabled'] == 'true'
 
     invalid = client.put('/api/admin/settings', headers=headers, json={
         'business_hours': {**schedule, 'monday': {'open': '20:00', 'close': '09:00'}},
@@ -2519,11 +2505,6 @@ def test_notification_failure_does_not_fail_accepted_order(monkeypatch):
     def fail_notifications(_order):
         raise RuntimeError('provider unavailable')
 
-    monkeypatch.setattr(order_routes, 'business_hours_status', lambda: {
-        'is_open': True,
-        'can_order': True,
-        'next_open_at': None,
-    })
     monkeypatch.setattr(order_routes, 'notify_order_created', fail_notifications)
     response = create_order(client, {
         'items': [{'product_id': product_id, 'quantity': 1}],

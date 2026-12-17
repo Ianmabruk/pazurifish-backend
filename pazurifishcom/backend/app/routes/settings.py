@@ -23,7 +23,7 @@ DEFAULT_SETTINGS = {
     'opening_hours': '',
     'business_hours': json.dumps(DEFAULT_BUSINESS_HOURS),
     'ordering_enabled': 'true',
-    'shop_status_override': 'AUTO',
+    'shop_status_override': 'OPEN',
     'website_announcement': '',
     'social_media': '{}',
     'currency': 'KES',
@@ -49,6 +49,8 @@ DEFAULT_SETTINGS = {
 def settings_dict():
     values = {setting.key: setting.value for setting in AdminSetting.query.all()}
     result = {key: values.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
+    result['ordering_enabled'] = 'true'
+    result['shop_status_override'] = 'OPEN'
     
     # Parse featured_menu_config JSON string to object
     if 'featured_menu_config' in result and isinstance(result['featured_menu_config'], str):
@@ -62,12 +64,20 @@ def settings_dict():
 
 @settings_bp.get('/settings')
 def public_settings():
-    return jsonify({'settings': settings_dict()})
+    response = jsonify({'settings': settings_dict()})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    return response
 
 
 @settings_bp.get('/business-hours')
 def public_business_hours():
-    return jsonify({'business_hours': business_hours_status()})
+    response = jsonify({'business_hours': business_hours_status()})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    return response
 
 
 @settings_bp.route('/admin/settings', methods=['GET', 'PUT'])
