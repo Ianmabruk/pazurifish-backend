@@ -29,28 +29,65 @@ services:
         value: "https://pazurifish.com,https://www.pazurifish.com"
       - key: FRONTEND_URL
         value: "https://pazurifish.com"
+      - key: BACKEND_URL
+        value: "https://pazurifish-backend.onrender.com"
       - key: CLOUDINARY_CLOUD_NAME
         sync: false
       - key: CLOUDINARY_API_KEY
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
-      - key: SUMSPAY_ENVIRONMENT
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_BUSINESS_ACCOUNT_ID
+        sync: false
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: WHATSAPP_ADMIN_NUMBER
+        sync: false
+      - key: MAIL_SERVER
+        value: smtp.gmail.com
+      - key: MAIL_PORT
+        value: "587"
+      - key: MAIL_USERNAME
+        sync: false
+      - key: MAIL_PASSWORD
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: ORDER_NOTIFICATION_EMAIL
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_CLAIMS_EMAIL
+        sync: false
+      - key: WHATSAPP_ORDER_TEMPLATE
+        sync: false
+      - key: WHATSAPP_TEMPLATE_LANGUAGE
+        value: en
+      - key: WHATSAPP_API_VERSION
+        sync: false
+      # Kopo Kopo Payment Gateway Configuration
+      - key: KOPOKOPO_ENVIRONMENT
         value: "production"
-      - key: SUMSPAY_BASE_URL
-        value: "https://pay-api.sumspos.com"
-      - key: SUMSPAY_CONSUMER_KEY
+      - key: KOPOKOPO_BASE_URL
+        value: "https://api.kopokopo.com"
+      - key: KOPOKOPO_TOKEN_URL
+        value: "https://app.kopokopo.com/oauth/token"
+      - key: KOPOKOPO_CLIENT_ID
         sync: false
-      - key: SUMSPAY_CONSUMER_SECRET
+      - key: KOPOKOPO_CLIENT_SECRET
         sync: false
-      - key: SUMSPAY_WALLET_NUMBER
+      - key: KOPOKOPO_API_KEY
         sync: false
-      - key: SUMSPAY_WEBHOOK_SECRET
+      - key: KOPOKOPO_TILL_NUMBER
         sync: false
-      - key: SUMSPAY_WEBHOOK_URL
-        value: "https://pazurifish-backend.onrender.com/api/webhooks/sumspay2"
+      - key: KOPOKOPO_USER_AGENT
+        value: "PazuriFish / 1.0 Backend payment integration"
       - key: PYTHON_VERSION
         value: "3.11"
     pythonVersion: "3.11"
-# Deploy trigger Mon 30 Nov 2026 05:46:18 PM EAT
-# Deploy trigger Mon 30 Nov 2026 05:59:26 PM EAT

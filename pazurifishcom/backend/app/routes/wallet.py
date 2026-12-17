@@ -21,6 +21,7 @@ from app.models import (
 from app.loyalty_redemptions import customer_from_request
 from app.routes.auth import get_authenticated_admin
 from app.phone_numbers import normalize_kenyan_phone
+from app.pin_security import hash_pin
 from werkzeug.security import generate_password_hash, check_password_hash
 
 wallet_bp = Blueprint('wallet', __name__, url_prefix='/api/wallet')
@@ -79,7 +80,7 @@ def register_wallet():
         return jsonify({'error': 'A customer with this email already exists.'}), 409
 
     # Create customer
-    pin_hash = generate_password_hash(pin)
+    pin_hash = hash_pin(pin)
     auth_token = secrets.token_urlsafe(32)
 
     customer = Customer(
@@ -244,6 +245,35 @@ def get_wallet_transactions():
         'pages': pages,
         'page': page,
         'per_page': per_page,
+    })
+
+
+@wallet_bp.get('/summary')
+def get_wallet_summary():
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    if not wallet:
+        return jsonify({'wallet': None, 'totals': {'deposited': 0.0, 'spent': 0.0}, 'transactions': []})
+
+    completed = WalletTransaction.query.filter(
+        WalletTransaction.account_id == wallet.id,
+        WalletTransaction.status == 'completed',
+    ).all()
+    deposited = sum(float(tx.amount) for tx in completed if tx.transaction_type in {'recharge_approved', 'refund'} and float(tx.amount) > 0)
+    spent = abs(sum(float(tx.amount) for tx in completed if tx.transaction_type == 'purchase_deduction' and float(tx.amount) < 0))
+    if deposited <= 0 and float(wallet.total_deposited or 0) > 0:
+        deposited = float(wallet.total_deposited)
+    if spent <= 0 and float(wallet.total_spent or 0) > 0:
+        spent = float(wallet.total_spent)
+
+    latest = WalletTransaction.query.filter_by(account_id=wallet.id).order_by(WalletTransaction.created_at.desc()).limit(4).all()
+    return jsonify({
+        'wallet': wallet.to_dict(),
+        'totals': {'deposited': round(deposited, 2), 'spent': round(spent, 2)},
+        'transactions': [tx.to_dict() for tx in latest],
     })
 
 

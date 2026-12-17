@@ -5,7 +5,7 @@ from datetime import datetime
 from app.extensions import db
 from app.models import (
     LoyaltyAccount, LoyaltyTransaction, LoyaltySettings, LoyaltyConsent, LoyaltyRedemption,
-    Customer, Order, OrderItem, Product
+    Customer, Order, OrderItem, Product, LoyaltyRewardProduct, LoyaltyRedemptionRequest
 )
 from app.loyalty_redemptions import (
     LoyaltyRedemptionError,
@@ -350,6 +350,328 @@ def earn_points():
         'account': account.to_dict(),
         'transaction': transaction.to_dict(),
     }), 200
+
+
+def _customer_from_request_or_401():
+    customer = customer_from_request()
+    if customer is None or not customer.is_active:
+        return None, (jsonify({'error': 'Unauthorized'}), 401)
+    return customer, None
+
+
+def _eligible_rewards(account: LoyaltyAccount):
+    rewards = LoyaltyRewardProduct.query.filter_by(is_active=True).order_by(
+        LoyaltyRewardProduct.display_order.asc(), LoyaltyRewardProduct.id.asc()
+    ).all()
+    rows = []
+    for reward in rewards:
+        required = max(int(reward.points_required or 0), int(reward.min_available_points or 0))
+        rows.append({
+            **reward.to_dict(),
+            'points_required': required,
+            'eligible': int(account.available_points or 0) >= required,
+        })
+    return rows
+
+
+def _process_redemption_request(request_obj: LoyaltyRedemptionRequest, admin, fulfill: bool = True):
+    account = LoyaltyAccount.query.filter_by(id=request_obj.account_id).with_for_update().first()
+    if account is None:
+        raise LoyaltyRedemptionError('The loyalty account for this redemption no longer exists.')
+    if request_obj.status == 'fulfilled':
+        return account, None, True
+    if request_obj.status in {'rejected', 'cancelled'}:
+        raise LoyaltyRedemptionError(f'This redemption request cannot be processed from status "{request_obj.status}".')
+
+    reward = LoyaltyRewardProduct.query.get(request_obj.reward_product_id)
+    if reward is None or not reward.is_active:
+        raise LoyaltyRedemptionError('This reward is no longer available.')
+
+    points = int(request_obj.points_required)
+    if points <= 0:
+        raise LoyaltyRedemptionError('The redemption request has an invalid point value.')
+    if account.available_points < points:
+        raise LoyaltyRedemptionError('The customer does not have enough points for this redemption.')
+
+    now = datetime.utcnow()
+    account.available_points -= points
+    account.total_redeemed += points
+    transaction = LoyaltyTransaction(
+        account_id=account.id,
+        transaction_type='redeemed',
+        points=-points,
+        balance_after=account.available_points,
+        reference_type='redemption_request',
+        reference_id=str(request_obj.id),
+        description=f'Redeemed {points} points for reward: {reward.name}',
+        admin_id=admin.id if admin else None,
+    )
+    request_obj.status = 'fulfilled'
+    request_obj.admin_id = admin.id if admin else None
+    request_obj.processed_at = now
+    db.session.add_all([transaction, request_obj])
+    db.session.flush()
+    return account, transaction, False
+
+
+@loyalty_bp.get('/rewards')
+def customer_rewards():
+    customer, error = _customer_from_request_or_401()
+    if error is not None:
+        return error
+    account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    if account is None:
+        return jsonify({'error': 'Loyalty account not found'}), 404
+    settings = get_loyalty_settings()
+    rewards = _eligible_rewards(account)
+    return jsonify({
+        'account': account.to_dict(),
+        'settings': settings.to_dict(),
+        'rewards': rewards,
+    }), 200
+
+
+@loyalty_bp.post('/redemption-requests')
+def create_redemption_request():
+    customer, error = _customer_from_request_or_401()
+    if error is not None:
+        return error
+    payload = request.get_json(silent=True) or {}
+    try:
+        reward_id = int(payload.get('reward_product_id'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'A valid reward product is required.'}), 400
+
+    account = LoyaltyAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
+    if account is None or not account.is_active:
+        return jsonify({'error': 'An active loyalty account is required.'}), 404
+
+    reward = LoyaltyRewardProduct.query.get_or_404(reward_id)
+    if not reward.is_active:
+        return jsonify({'error': 'This reward is not available.'}), 400
+
+    required = max(int(reward.points_required or 0), int(reward.min_available_points or 0))
+    if required <= 0:
+        return jsonify({'error': 'This reward has an invalid point requirement.'}), 400
+    if account.available_points < required:
+        return jsonify({'error': 'Insufficient points for this reward.'}), 400
+
+    duplicate = LoyaltyRedemptionRequest.query.filter(
+        LoyaltyRedemptionRequest.account_id == account.id,
+        LoyaltyRedemptionRequest.reward_product_id == reward.id,
+        LoyaltyRedemptionRequest.status.in_({'pending', 'approved'}),
+    ).first()
+    if duplicate is not None:
+        return jsonify({'error': 'You already have a pending or approved request for this reward.'}), 409
+
+    settings = get_loyalty_settings()
+    if not settings.programme_active:
+        return jsonify({'error': 'The loyalty programme is currently unavailable.'}), 400
+
+    request_obj = LoyaltyRedemptionRequest(
+        account_id=account.id,
+        reward_product_id=reward.id,
+        points_required=required,
+        status='pending',
+    )
+    db.session.add(request_obj)
+    db.session.commit()
+    return jsonify({
+        'redemption_request': request_obj.to_dict(),
+        'account': account.to_dict(),
+        'reward': reward.to_dict(),
+        'message': 'Redemption request submitted. Points will be deducted only after administrator approval and fulfilment.',
+    }), 201
+
+
+@loyalty_bp.get('/redemption-requests')
+def customer_redemption_requests():
+    customer, error = _customer_from_request_or_401()
+    if error is not None:
+        return error
+    account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
+    if account is None:
+        return jsonify({'redemption_requests': []})
+    requests = LoyaltyRedemptionRequest.query.filter_by(account_id=account.id).order_by(LoyaltyRedemptionRequest.created_at.desc()).limit(50).all()
+    rows = []
+    for request_obj in requests:
+        row = request_obj.to_dict()
+        reward = LoyaltyRewardProduct.query.get(request_obj.reward_product_id)
+        row['reward'] = reward.to_dict() if reward else None
+        rows.append(row)
+    return jsonify({'redemption_requests': rows})
+
+
+@loyalty_bp.get('/admin/rewards')
+def admin_rewards():
+    if require_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    rewards = LoyaltyRewardProduct.query.order_by(LoyaltyRewardProduct.is_active.desc(), LoyaltyRewardProduct.display_order.asc(), LoyaltyRewardProduct.id.desc()).all()
+    return jsonify({'rewards': [reward.to_dict() for reward in rewards]})
+
+
+@loyalty_bp.post('/admin/rewards')
+def admin_create_reward():
+    if require_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True) or {}
+    name = str(payload.get('name') or '').strip()
+    if not name:
+        return jsonify({'error': 'Reward name is required.'}), 400
+    try:
+        points_required = int(payload.get('points_required') or 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Points required must be a whole number.'}), 400
+    if points_required <= 0:
+        return jsonify({'error': 'Points required must be greater than zero.'}), 400
+    try:
+        min_available = int(payload.get('min_available_points') or points_required)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Minimum available points must be a whole number.'}), 400
+    if min_available < 0:
+        return jsonify({'error': 'Minimum available points cannot be negative.'}), 400
+    reward = LoyaltyRewardProduct(
+        name=name,
+        description=str(payload.get('description') or ''),
+        image_url=str(payload.get('image_url') or ''),
+        points_required=points_required,
+        min_available_points=min_available,
+        category=str(payload.get('category') or ''),
+        is_active=bool(payload.get('is_active', True)),
+        display_order=int(payload.get('display_order') or 0),
+    )
+    db.session.add(reward)
+    db.session.commit()
+    return jsonify({'reward': reward.to_dict()}), 201
+
+
+@loyalty_bp.put('/admin/rewards/<int:reward_id>')
+def admin_update_reward(reward_id):
+    if require_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    reward = LoyaltyRewardProduct.query.get_or_404(reward_id)
+    payload = request.get_json(silent=True) or {}
+    if 'name' in payload:
+        name = str(payload.get('name') or '').strip()
+        if not name:
+            return jsonify({'error': 'Reward name is required.'}), 400
+        reward.name = name
+    if 'description' in payload:
+        reward.description = str(payload.get('description') or '')
+    if 'image_url' in payload:
+        reward.image_url = str(payload.get('image_url') or '')
+    if 'points_required' in payload:
+        try:
+            points_required = int(payload.get('points_required') or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Points required must be a whole number.'}), 400
+        if points_required <= 0:
+            return jsonify({'error': 'Points required must be greater than zero.'}), 400
+        reward.points_required = points_required
+    if 'min_available_points' in payload:
+        try:
+            min_available = int(payload.get('min_available_points') or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Minimum available points must be a whole number.'}), 400
+        if min_available < 0:
+            return jsonify({'error': 'Minimum available points cannot be negative.'}), 400
+        reward.min_available_points = min_available
+    if 'category' in payload:
+        reward.category = str(payload.get('category') or '')
+    if 'is_active' in payload:
+        reward.is_active = bool(payload.get('is_active'))
+    if 'display_order' in payload:
+        reward.display_order = int(payload.get('display_order') or 0)
+    db.session.commit()
+    return jsonify({'reward': reward.to_dict()})
+
+
+@loyalty_bp.delete('/admin/rewards/<int:reward_id>')
+def admin_delete_reward(reward_id):
+    if require_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    reward = LoyaltyRewardProduct.query.get_or_404(reward_id)
+    reward.is_active = False
+    db.session.commit()
+    return jsonify({'reward': reward.to_dict(), 'deactivated': True})
+
+
+@loyalty_bp.get('/admin/redemption-requests')
+def admin_redemption_requests():
+    if require_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    status = (request.args.get('status') or '').strip()
+    limit = min(max(int(request.args.get('limit', 100)), 1), 500)
+    query = LoyaltyRedemptionRequest.query
+    if status:
+        query = query.filter(LoyaltyRedemptionRequest.status == status)
+    requests = query.order_by(LoyaltyRedemptionRequest.created_at.desc()).limit(limit).all()
+    rows = []
+    for request_obj in requests:
+        row = request_obj.to_dict()
+        account = LoyaltyAccount.query.filter_by(id=request_obj.account_id).first()
+        customer = account.customer if account else None
+        reward = LoyaltyRewardProduct.query.get(request_obj.reward_product_id)
+        row['customer_name'] = customer.full_name if customer else ''
+        row['phone'] = customer.phone if customer else ''
+        row['available_points'] = account.available_points if account else 0
+        row['total_earned'] = account.total_earned if account else 0
+        row['total_redeemed'] = account.total_redeemed if account else 0
+        row['reward'] = reward.to_dict() if reward else None
+        rows.append(row)
+    return jsonify({'redemption_requests': rows, 'total': len(rows)})
+
+
+def _admin_redemption_action(request_obj, admin, action: str):
+    if action == 'reject':
+        if request_obj.status in {'fulfilled', 'rejected'}:
+            return jsonify({'error': f'Redemption request is already "{request_obj.status}".'}), 400
+        request_obj.status = 'rejected'
+        request_obj.admin_id = admin.id
+        request_obj.rejection_reason = 'Rejected by administrator'
+        db.session.commit()
+        return jsonify({'redemption_request': request_obj.to_dict()})
+    if request_obj.status == 'fulfilled':
+        return jsonify({'redemption_request': request_obj.to_dict(), 'already_processed': True})
+    try:
+        account, transaction, already = _process_redemption_request(request_obj, admin, fulfill=True)
+    except LoyaltyRedemptionError as exc:
+        db.session.rollback()
+        return jsonify({'error': str(exc)}), 400
+    db.session.commit()
+    return jsonify({
+        'redemption_request': request_obj.to_dict(),
+        'account': account.to_dict(),
+        'transaction': transaction.to_dict() if transaction else None,
+        'already_processed': already,
+    })
+
+
+@loyalty_bp.post('/admin/redemption-requests/<int:request_id>/approve')
+def admin_approve_redemption(request_id):
+    admin = require_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    request_obj = LoyaltyRedemptionRequest.query.get_or_404(request_id)
+    return _admin_redemption_action(request_obj, admin, 'approve')
+
+
+@loyalty_bp.post('/admin/redemption-requests/<int:request_id>/fulfill')
+def admin_fulfill_redemption(request_id):
+    admin = require_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    request_obj = LoyaltyRedemptionRequest.query.get_or_404(request_id)
+    return _admin_redemption_action(request_obj, admin, 'fulfill')
+
+
+@loyalty_bp.post('/admin/redemption-requests/<int:request_id>/reject')
+def admin_reject_redemption(request_id):
+    admin = require_admin()
+    if admin is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    request_obj = LoyaltyRedemptionRequest.query.get_or_404(request_id)
+    return _admin_redemption_action(request_obj, admin, 'reject')
 
 
 # Customer-facing: Transaction history
