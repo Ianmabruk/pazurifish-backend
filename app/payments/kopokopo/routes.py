@@ -366,10 +366,7 @@ def get_webhook_events():
 
 def _get_default_callback_url() -> str:
     """Get default webhook callback URL from config."""
-    base_url = (
-        current_app.config.get('BACKEND_URL')
-        or current_app.config.get('FRONTEND_URL')
-    )
+    base_url = current_app.config.get('BACKEND_URL')
     if not base_url:
-        raise RuntimeError("BACKEND_URL, RENDER_EXTERNAL_URL, or FRONTEND_URL must be configured for webhook callback")
+        raise RuntimeError("BACKEND_URL or RENDER_EXTERNAL_URL must be configured for webhook callback")
     return f"{base_url.rstrip('/')}/api/payments/kopokopo/webhook"
