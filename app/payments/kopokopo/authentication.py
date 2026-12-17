@@ -7,10 +7,12 @@ Handles token caching, automatic refresh, and thread-safe access.
 
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
@@ -18,6 +20,54 @@ from app.payments.kopokopo.config import KopokopoConfig, get_kopokopo_config
 from app.payments.kopokopo.exceptions import KopokopoAuthenticationError, KopokopoConfigurationError
 
 logger = logging.getLogger(__name__)
+
+_PROXY_ENV_VARS = (
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+)
+_NO_PROXY_ENV_VARS = ('NO_PROXY', 'no_proxy')
+_CORRELATION_HEADERS = (
+    'X-Request-ID',
+    'Request-ID',
+    'Correlation-ID',
+    'X-Correlation-ID',
+    'X-KopoKopo-Request-ID',
+)
+
+
+def _safe_url(value: Optional[str]) -> Optional[str]:
+    """Return a URL without user info, query parameters, or fragments."""
+    if not value:
+        return value
+    try:
+        parsed = urlsplit(value)
+        if not parsed.scheme or not parsed.hostname:
+            return '[invalid-url]'
+        host = parsed.hostname
+        if parsed.port:
+            host = f'{host}:{parsed.port}'
+        return urlunsplit((parsed.scheme, host, parsed.path, '', ''))
+    except ValueError:
+        return '[invalid-url]'
+
+
+def _sanitize_response_body(body: str, secrets: tuple[str, ...]) -> str:
+    """Bound and redact a provider error body before logging it."""
+    sanitized = body
+    for secret in secrets:
+        if secret:
+            sanitized = sanitized.replace(secret, '[REDACTED]')
+    sanitized = re.sub(
+        r'(?i)(client_secret|access_token|refresh_token|api_key)(["\']?\s*[:=]\s*["\']?)[^"\'\s,}<]+',
+        r'\1\2[REDACTED]',
+        sanitized,
+    )
+    sanitized = re.sub(r'(?i)bearer\s+[A-Za-z0-9._~+/-]+=*', 'Bearer [REDACTED]', sanitized)
+    return sanitized[:500]
 
 
 @dataclass(frozen=True)
@@ -124,6 +174,9 @@ class KopokopoAuth:
             'Accept': 'application/json',
             'User-Agent': self.config.user_agent,
         }
+        proxy_configured = bool(getattr(self.session, 'proxies', {})) or any(
+            os.getenv(name) for name in _PROXY_ENV_VARS
+        )
 
         try:
             response = self.session.post(
@@ -131,36 +184,147 @@ class KopokopoAuth:
                 data=data,
                 headers=headers,
                 timeout=(5, 30),  # 5s connect, 30s read
+                allow_redirects=False,
             )
         except requests.Timeout as exc:
-            logger.error("Kopo Kopo token request timed out: url=%s", token_url)
+            logger.error(
+                "Kopo Kopo token request timed out: url=%s, proxy_configured=%s, "
+                "session_trust_env=%s",
+                token_url,
+                proxy_configured,
+                getattr(self.session, 'trust_env', None),
+            )
             raise KopokopoAuthenticationError(
                 "Kopo Kopo token request timed out.",
                 status_code=504,
+                error_code='network_timeout',
+                token_url=token_url,
+                request_method='POST',
+                request_content_type=headers['Content-Type'],
+                request_user_agent_present=bool(headers.get('User-Agent')),
+                form_encoded=True,
+                client_id_present=bool(client_id),
+                client_secret_present=bool(client_secret),
+                proxy_configured=proxy_configured,
+                no_proxy_configured=any(os.getenv(name) for name in _NO_PROXY_ENV_VARS),
+                session_trust_env=getattr(self.session, 'trust_env', None),
+                exception_type=type(exc).__name__,
             ) from exc
         except requests.RequestException as exc:
-            logger.error("Kopo Kopo token request failed: url=%s, error=%s", token_url, exc)
+            logger.error(
+                "Kopo Kopo token request failed: url=%s, exception_type=%s, proxy_configured=%s",
+                token_url,
+                type(exc).__name__,
+                proxy_configured,
+            )
             raise KopokopoAuthenticationError(
-                f"Kopo Kopo token request failed: {exc}",
+                "Kopo Kopo token request failed before receiving a response.",
                 status_code=502,
+                error_code='network_error',
+                token_url=token_url,
+                request_method='POST',
+                request_content_type=headers['Content-Type'],
+                request_user_agent_present=bool(headers.get('User-Agent')),
+                form_encoded=True,
+                client_id_present=bool(client_id),
+                client_secret_present=bool(client_secret),
+                proxy_configured=proxy_configured,
+                no_proxy_configured=any(os.getenv(name) for name in _NO_PROXY_ENV_VARS),
+                session_trust_env=getattr(self.session, 'trust_env', None),
+                exception_type=type(exc).__name__,
             ) from exc
 
-        # Diagnostic: log response details (sanitized)
-        logger.info(
-            "Kopo Kopo token response: status=%d, content_type=%s",
-            response.status_code,
-            response.headers.get('Content-Type', 'unknown'),
+        request = response.request
+        request_headers = getattr(request, 'headers', {}) or {}
+        request_method = getattr(request, 'method', None) or 'POST'
+        request_content_type = request_headers.get('Content-Type', headers['Content-Type'])
+        request_body_present = getattr(request, 'body', None) is not None
+        request_user_agent_present = bool(request_headers.get('User-Agent'))
+        content_type = response.headers.get('Content-Type', 'unknown')
+        final_url = _safe_url(getattr(response, 'url', None) or token_url)
+        redirect_history = [
+            {
+                'status': item.status_code,
+                'url': _safe_url(getattr(item, 'url', None)),
+            }
+            for item in response.history
+        ]
+        correlation_id = next(
+            (response.headers.get(name) for name in _CORRELATION_HEADERS if response.headers.get(name)),
+            None,
         )
+
+        logger.info(
+            "Kopo Kopo token response: status=%d, content_type=%s, server=%s, "
+            "final_url=%s, redirect_history=%s, correlation_id=%s, request_method=%s, "
+            "request_content_type=%s, client_id_present=%s, client_secret_present=%s, "
+            "request_user_agent_present=%s, form_encoded=%s, proxy_configured=%s, session_trust_env=%s",
+            response.status_code,
+            content_type,
+            response.headers.get('Server', 'unknown'),
+            final_url,
+            redirect_history,
+            correlation_id,
+            request_method,
+            request_content_type,
+            bool(client_id),
+            bool(client_secret),
+            request_user_agent_present,
+            request_content_type.split(';', 1)[0].strip().lower() == 'application/x-www-form-urlencoded'
+            and request_body_present,
+            proxy_configured,
+            getattr(self.session, 'trust_env', None),
+        )
+
+        diagnostic_details = {
+            'token_url': token_url,
+            'request_method': request_method,
+            'request_content_type': request_content_type,
+            'request_user_agent_present': request_user_agent_present,
+            'request_body_present': request_body_present,
+            'form_encoded': request_content_type.split(';', 1)[0].strip().lower()
+            == 'application/x-www-form-urlencoded' and request_body_present,
+            'client_id_present': bool(client_id),
+            'client_secret_present': bool(client_secret),
+            'content_type': content_type,
+            'server': response.headers.get('Server'),
+            'final_url': final_url,
+            'redirect_history': redirect_history,
+            'correlation_id': correlation_id,
+            'proxy_configured': proxy_configured,
+            'no_proxy_configured': any(os.getenv(name) for name in _NO_PROXY_ENV_VARS),
+            'session_trust_env': getattr(self.session, 'trust_env', None),
+        }
+
+        if 300 <= response.status_code < 400:
+            location = _safe_url(response.headers.get('Location'))
+            diagnostic_details['redirect_location'] = location
+            logger.error(
+                "Kopo Kopo OAuth endpoint returned a redirect: status=%d, details=%s",
+                response.status_code,
+                diagnostic_details,
+            )
+            raise KopokopoAuthenticationError(
+                f"Kopo Kopo OAuth endpoint redirected the token request (HTTP {response.status_code}).",
+                status_code=response.status_code,
+                error_code='unexpected_redirect',
+                **diagnostic_details,
+            )
 
         # Handle HTTP errors
         if response.status_code >= 400:
-            self._handle_token_error(response)
+            self._handle_token_error(response, diagnostic_details, client_id, client_secret)
 
         # Parse response
         try:
             payload = response.json()
         except ValueError as exc:
-            logger.error("Kopo Kopo returned invalid JSON: status=%d, body=%s", response.status_code, response.text[:500])
+            logger.error(
+                "Kopo Kopo returned invalid JSON: status=%d, content_type=%s, body=%s",
+                response.status_code,
+                content_type,
+                _sanitize_response_body(response.text, (client_id, client_secret)),
+            )
             raise KopokopoAuthenticationError(
                 "Kopo Kopo returned invalid JSON response.",
                 status_code=response.status_code,
@@ -191,40 +355,70 @@ class KopokopoAuth:
             expires_at=now + expires_in,
         )
 
-    def _handle_token_error(self, response: requests.Response) -> None:
+    def _handle_token_error(
+        self,
+        response: requests.Response,
+        diagnostic_details: dict,
+        client_id: str,
+        client_secret: str,
+    ) -> None:
         """Handle token endpoint error responses."""
         error_code = None
-        error_message = "Kopo Kopo authentication failed."
-        response_body = ""
+        error_description = None
+        body = response.text if response.text else ''
 
         try:
             payload = response.json()
-            error_code = payload.get('error')
-            error_description = payload.get('error_description')
-            if error_description:
-                error_message = error_description
-            elif error_code:
-                error_message = f"Kopo Kopo error: {error_code}"
-            response_body = str(payload)
+            if isinstance(payload, dict):
+                error_code = payload.get('error')
+                error_description = payload.get('error_description')
         except ValueError:
-            response_body = response.text[:500] if response.text else ""
+            pass
 
-        # Diagnostic: log full error details (sanitized)
+        content_type = str(diagnostic_details.get('content_type', '')).lower()
+        is_html = 'text/html' in content_type or '<html' in body.lower()
+        if response.status_code == 400:
+            category = 'invalid_request'
+        elif response.status_code == 401:
+            category = 'credentials_rejected'
+        elif response.status_code == 403 and is_html:
+            category = 'gateway_html_403'
+        elif response.status_code == 403:
+            category = 'forbidden_or_access_control'
+        elif response.status_code == 429:
+            category = 'rate_limited'
+        elif response.status_code >= 500:
+            category = 'provider_server_error'
+        else:
+            category = 'http_error'
+
+        safe_body = _sanitize_response_body(body, (client_id, client_secret))
+        diagnostic_details.update({
+            'category': category,
+            'response_body': safe_body,
+            'provider_error_description': _sanitize_response_body(
+                str(error_description or ''),
+                (client_id, client_secret),
+            ) or None,
+        })
+        error_code = error_code or category
+        error_message = (
+            f"Kopo Kopo OAuth {category.replace('_', ' ')} "
+            f"(HTTP {response.status_code})."
+        )
+
         logger.error(
-            "Kopo Kopo authentication failed: status=%d, error_code=%s, error_message=%s, "
-            "token_url=%s, client_id_present=%s, response_body=%s",
+            "Kopo Kopo OAuth request rejected: status=%d, error_code=%s, details=%s",
             response.status_code,
             error_code,
-            error_message,
-            self.config.token_url,
-            bool(self.config.client_id),
-            response_body,
+            diagnostic_details,
         )
 
         raise KopokopoAuthenticationError(
             error_message,
             status_code=response.status_code,
             error_code=error_code,
+            **diagnostic_details,
         )
 
     def get_access_token(self) -> str:

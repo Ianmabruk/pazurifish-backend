@@ -28,7 +28,7 @@ class KopokopoConfig:
     api_key: str
 
     # User agent for API requests
-    user_agent: str = "PazuriFish/1.0 PaymentIntegration"
+    user_agent: str = "PazuriFish / 1.0 Backend payment integration"
 
     # Till number (buy goods shortcode) - required for payment initiation
     till_number: str = ""

@@ -59,20 +59,20 @@ from app.payments.kopokopo.webhook import kopokopo_webhook_bp
 def validate_kopokopo_production_config() -> None:
     """
     Validate Kopo Kopo production configuration at startup.
-    
+
     Ensures all required production credentials are present and correctly formatted.
     Raises RuntimeError with descriptive message if validation fails.
     """
     import logging
     logger = logging.getLogger(__name__)
-    
+
     environment = os.getenv('KOPOKOPO_ENVIRONMENT', '').strip().lower()
     if environment != 'production':
         logger.warning("KOPOKOPO_ENVIRONMENT is not set to 'production' (current: '%s'). Skipping production validation.", environment)
         return
-    
+
     logger.info("Validating Kopo Kopo production configuration...")
-    
+
     required_vars = {
         'KOPOKOPO_BASE_URL': 'https://api.kopokopo.com',
         'KOPOKOPO_TOKEN_URL': 'https://app.kopokopo.com/oauth/token',
@@ -81,45 +81,45 @@ def validate_kopokopo_production_config() -> None:
         'KOPOKOPO_API_KEY': None,
         'KOPOKOPO_TILL_NUMBER': None,
     }
-    
+
     missing = []
     invalid = []
-    
+
     for var, expected_value in required_vars.items():
         value = os.getenv(var)
         if not value or not value.strip():
             missing.append(var)
             continue
-        
+
         # Check for leading/trailing whitespace
         if value != value.strip():
             invalid.append(f"{var} has leading/trailing whitespace")
-        
+
         # Validate specific values
         if expected_value and value.strip() != expected_value:
             invalid.append(f"{var} must be '{expected_value}' in production (got '{value.strip()}')")
-    
+
     # Validate BACKEND_URL for callback URL generation
     backend_url = os.getenv('BACKEND_URL', '').strip().rstrip('/')
     if not backend_url:
         # Fallback to RENDER_EXTERNAL_URL
         backend_url = os.getenv('RENDER_EXTERNAL_URL', '').strip().rstrip('/')
-    
+
     if not backend_url:
         missing.append('BACKEND_URL (or RENDER_EXTERNAL_URL)')
     elif not backend_url.startswith('https://'):
         invalid.append(f"BACKEND_URL must use HTTPS (got '{backend_url}')")
-    
+
     if missing:
         error_msg = f"Missing required Kopo Kopo production environment variables: {', '.join(missing)}"
         logger.error(error_msg)
         raise RuntimeError(error_msg)
-    
+
     if invalid:
         error_msg = f"Invalid Kopo Kopo production configuration: {'; '.join(invalid)}"
         logger.error(error_msg)
         raise RuntimeError(error_msg)
-    
+
     logger.info("Kopo Kopo production configuration validation passed.")
     logger.info("Callback URL will be: %s/api/payments/kopokopo/webhook", backend_url)
 

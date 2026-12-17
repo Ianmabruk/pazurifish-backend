@@ -87,7 +87,7 @@ services:
       - key: KOPOKOPO_TILL_NUMBER
         sync: false
       - key: KOPOKOPO_USER_AGENT
-        value: "PazuriFish/1.0 PaymentIntegration"
+        value: "PazuriFish / 1.0 Backend payment integration"
       - key: PYTHON_VERSION
         value: "3.11"
     pythonVersion: "3.11"
