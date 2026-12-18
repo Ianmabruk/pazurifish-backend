@@ -11,8 +11,12 @@ from typing import Any, Dict, Optional
 
 from flask import Blueprint, current_app, request, jsonify
 
+from datetime import datetime
+
+from sqlalchemy import update
+
 from app import db
-from app.models import Order
+from app.models import Order, RechargeRequest, WalletAccount, WalletTransaction
 from app.payments.kopokopo.service import (
     KopokopoPaymentService,
     get_kopokopo_payment_service,
@@ -135,6 +139,79 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
         reference,
         status,
     )
+
+    if reference and reference.startswith('recharge_'):
+        try:
+            recharge_id = int(reference.split('_', 1)[1])
+        except (IndexError, ValueError):
+            logger.warning("Invalid wallet recharge reference: %s", reference)
+            return
+
+        recharge = RechargeRequest.query.filter_by(id=recharge_id).first()
+        if not recharge:
+            logger.warning("Wallet recharge not found: %s", recharge_id)
+            return
+
+        kopokopo_payment = KopokopoPayment.query.filter_by(payment_id=payment_id).first()
+        if not kopokopo_payment:
+            kopokopo_payment = KopokopoPayment(
+                payment_id=payment.payment_id,
+                reference=reference,
+                order_id=None,
+                amount=payment.amount,
+                currency=payment.currency or 'KES',
+                phone_number=payment.phone_number,
+                till_number=payment.till_number,
+                status=payment.status,
+                payment_metadata=payment.metadata,
+                request_id=event.get('event_id'),
+            )
+            db.session.add(kopokopo_payment)
+        else:
+            kopokopo_payment.status = payment.status
+            kopokopo_payment.amount = payment.amount
+            kopokopo_payment.updated_at = datetime.utcnow()
+
+        if status == 'completed':
+            now = datetime.utcnow()
+            claimed = db.session.execute(
+                update(RechargeRequest)
+                .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
+                .values(status='approved', approved_at=now, updated_at=now)
+            )
+            if claimed.rowcount == 1:
+                db.session.refresh(recharge)
+                wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).with_for_update().first()
+                if not wallet:
+                    wallet = WalletAccount(customer_id=recharge.customer_id, balance=0.0, total_deposited=0.0, total_spent=0.0)
+                    db.session.add(wallet)
+                    db.session.flush()
+                wallet.balance += recharge.amount
+                wallet.total_deposited += recharge.amount
+                wallet.updated_at = now
+                existing = WalletTransaction.query.filter_by(
+                    account_id=wallet.id,
+                    reference_type='recharge',
+                    reference_id=str(recharge.id),
+                ).first()
+                if not existing:
+                    db.session.add(WalletTransaction(
+                        account_id=wallet.id,
+                        transaction_type='recharge_approved',
+                        amount=recharge.amount,
+                        balance_after=wallet.balance,
+                        reference_type='recharge',
+                        reference_id=str(recharge.id),
+                        description=f'M-Pesa recharge confirmed: {recharge.payment_reference}',
+                        status='completed',
+                    ))
+                kopokopo_payment.completed_at = now
+        elif status in ('failed', 'cancelled'):
+            recharge.status = status
+            recharge.updated_at = datetime.utcnow()
+
+        db.session.commit()
+        return
 
     # Extract order ID from reference (format: "order_{order_id}")
     order_id = None

@@ -18,6 +18,13 @@ from app.models import (
     WalletAccount,
     WalletTransaction,
 )
+from app.payments.kopokopo.models import KopokopoPayment
+from app.payments.kopokopo.service import get_kopokopo_payment_service
+from app.payments.kopokopo.exceptions import (
+    KopokopoAPIError,
+    KopokopoAuthenticationError,
+    KopokopoValidationError,
+)
 from app.loyalty_redemptions import customer_from_request
 from app.routes.auth import get_authenticated_admin
 from app.phone_numbers import normalize_kenyan_phone
@@ -304,6 +311,215 @@ def create_recharge_request():
     db.session.commit()
 
     return jsonify({'recharge': recharge.to_dict()}), 201
+
+
+@wallet_bp.post('/recharge/mpesa/initiate')
+def initiate_mpesa_recharge():
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        amount = float(payload.get('amount', 0) or 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Enter a valid recharge amount.'}), 400
+    if amount < 1:
+        return jsonify({'error': 'Minimum recharge amount is KSh 1.'}), 400
+
+    normalized_phone = normalize_kenyan_phone(payload.get('phone') or customer.phone)
+    if not normalized_phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+    if normalize_kenyan_phone(customer.phone) != normalized_phone:
+        return jsonify({'error': 'M-Pesa must use your verified account mobile number.'}), 403
+
+    recharge = RechargeRequest(
+        customer_id=customer.id,
+        amount=round(amount, 2),
+        payment_method='M-Pesa',
+        status='pending',
+    )
+    db.session.add(recharge)
+    db.session.flush()
+    recharge.payment_reference = f'recharge_{recharge.id}'
+
+    try:
+        service = get_kopokopo_payment_service()
+        callback_url = f"{request.host_url.rstrip('/')}/api/payments/kopokopo/webhook"
+        response = service.initiate_incoming_payment(
+            amount=int(round(amount * 100)),
+            phone_number=normalized_phone,
+            reference=recharge.payment_reference,
+            callback_url=callback_url,
+            metadata={
+                'customer_name': customer.full_name,
+                'recharge_id': recharge.id,
+                'notes': 'Pazuri Fish wallet recharge',
+            },
+            idempotency_key=f'pazuri-wallet-recharge-{recharge.id}',
+        )
+        payment = KopokopoPayment(
+            payment_id=response.payment_id,
+            reference=recharge.payment_reference,
+            order_id=None,
+            amount=int(round(amount * 100)),
+            phone_number=normalized_phone,
+            till_number=service.config.till_number,
+            status='pending',
+            payment_metadata={'recharge_id': recharge.id},
+            request_id=response.request_id,
+        )
+        db.session.add(payment)
+        db.session.commit()
+        return jsonify({
+            'recharge': recharge.to_dict(),
+            'payment': {
+                'payment_id': payment.payment_id,
+                'status': payment.status,
+                'reference': payment.reference,
+                'amount': payment.amount,
+            },
+        }), 201
+    except (KopokopoValidationError, KopokopoAuthenticationError, KopokopoAPIError) as exc:
+        db.session.rollback()
+        return jsonify({'error': str(exc)}), 400
+
+
+def _credit_completed_recharge(recharge):
+    if recharge.status != 'pending':
+        return
+
+    now = datetime.utcnow()
+    claimed = db.session.execute(
+        update(RechargeRequest)
+        .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
+        .values(status='approved', approved_at=now, updated_at=now)
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        return
+    db.session.refresh(recharge)
+
+    wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).with_for_update().first()
+    if not wallet:
+        wallet = WalletAccount(customer_id=recharge.customer_id, balance=0.0, total_deposited=0.0, total_spent=0.0)
+        db.session.add(wallet)
+        db.session.flush()
+
+    wallet.balance += recharge.amount
+    wallet.total_deposited += recharge.amount
+    wallet.updated_at = now
+
+    existing = WalletTransaction.query.filter_by(
+        account_id=wallet.id,
+        reference_type='recharge',
+        reference_id=str(recharge.id),
+    ).first()
+    if not existing:
+        db.session.add(WalletTransaction(
+            account_id=wallet.id,
+            transaction_type='recharge_approved',
+            amount=recharge.amount,
+            balance_after=wallet.balance,
+            reference_type='recharge',
+            reference_id=str(recharge.id),
+            description=f'M-Pesa recharge confirmed: {recharge.payment_reference}',
+            status='completed',
+        ))
+    db.session.commit()
+
+
+@wallet_bp.get('/recharge/<int:recharge_id>/status')
+def get_mpesa_recharge_status(recharge_id):
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    recharge = RechargeRequest.query.filter_by(id=recharge_id, customer_id=customer.id).first()
+    if not recharge:
+        return jsonify({'error': 'Recharge request not found.'}), 404
+
+    payment = KopokopoPayment.query.filter_by(reference=recharge.payment_reference).first()
+    if payment:
+        try:
+            status = get_kopokopo_payment_service().get_payment_status(payment.payment_id)
+            payment.status = status.status
+            payment.updated_at = datetime.utcnow()
+            if status.status == 'completed':
+                payment.completed_at = datetime.utcnow()
+                _credit_completed_recharge(recharge)
+        except (KopokopoValidationError, KopokopoAuthenticationError, KopokopoAPIError):
+            db.session.rollback()
+
+    wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+    db.session.commit()
+    return jsonify({
+        'recharge': recharge.to_dict(),
+        'payment': {
+            'payment_id': payment.payment_id,
+            'status': payment.status,
+            'reference': payment.reference,
+            'amount': payment.amount,
+        } if payment else None,
+        'wallet': wallet.to_dict() if wallet else None,
+    })
+
+
+@wallet_bp.post('/recharge/<int:recharge_id>/resend')
+def resend_mpesa_recharge(recharge_id):
+    customer = customer_from_request()
+    if not customer or not customer.is_active:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    recharge = RechargeRequest.query.filter_by(id=recharge_id, customer_id=customer.id).first()
+    if not recharge:
+        return jsonify({'error': 'Recharge request not found.'}), 404
+    if recharge.status != 'pending':
+        return jsonify({'error': 'This recharge prompt is no longer active.'}), 400
+
+    try:
+        service = get_kopokopo_payment_service()
+        callback_url = f"{request.host_url.rstrip('/')}/api/payments/kopokopo/webhook"
+        response = service.initiate_incoming_payment(
+            amount=int(round(recharge.amount * 100)),
+            phone_number=normalize_kenyan_phone(customer.phone),
+            reference=recharge.payment_reference,
+            callback_url=callback_url,
+            metadata={'customer_name': customer.full_name, 'recharge_id': recharge.id, 'notes': 'Pazuri Fish wallet recharge'},
+            idempotency_key=f'pazuri-wallet-recharge-{recharge.id}-resend-{datetime.utcnow().timestamp():.0f}',
+        )
+        payment = KopokopoPayment.query.filter_by(reference=recharge.payment_reference).first()
+        if payment:
+            payment.payment_id = response.payment_id
+            payment.status = 'pending'
+            payment.request_id = response.request_id
+            payment.updated_at = datetime.utcnow()
+        else:
+            payment = KopokopoPayment(
+                payment_id=response.payment_id,
+                reference=recharge.payment_reference,
+                order_id=None,
+                amount=int(round(recharge.amount * 100)),
+                phone_number=normalize_kenyan_phone(customer.phone),
+                till_number=service.config.till_number,
+                status='pending',
+                payment_metadata={'recharge_id': recharge.id},
+                request_id=response.request_id,
+            )
+            db.session.add(payment)
+        db.session.commit()
+        return jsonify({
+            'recharge': recharge.to_dict(),
+            'payment': {
+                'payment_id': payment.payment_id,
+                'status': payment.status,
+                'reference': payment.reference,
+                'amount': payment.amount,
+            },
+        }), 201
+    except (KopokopoValidationError, KopokopoAuthenticationError, KopokopoAPIError) as exc:
+        db.session.rollback()
+        return jsonify({'error': str(exc)}), 400
 
 
 @wallet_bp.get('/recharge/history')
