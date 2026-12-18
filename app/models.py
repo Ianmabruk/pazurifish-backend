@@ -977,6 +977,10 @@ class LoyaltyTransaction(db.Model):
 
     account = db.relationship('LoyaltyAccount', backref=db.backref('transactions', lazy=True, order_by='LoyaltyTransaction.created_at.desc()'))
 
+    __table_args__ = (
+        db.UniqueConstraint('account_id', 'reference_type', 'reference_id', 'transaction_type', name='uq_loyalty_tx_unique'),
+    )
+
     def to_dict(self):
         return {
             'id': self.id,
@@ -1137,6 +1141,10 @@ class WalletTransaction(db.Model):
 
     account = db.relationship('WalletAccount', backref=db.backref('transactions', lazy=True, order_by='WalletTransaction.created_at.desc()'))
 
+    __table_args__ = (
+        db.UniqueConstraint('account_id', 'reference_type', 'reference_id', 'transaction_type', name='uq_wallet_tx_unique'),
+    )
+
     def to_dict(self):
         return {
             'id': self.id,
@@ -1165,6 +1173,9 @@ class RechargeRequest(db.Model):
     admin_note = db.Column(db.Text, default='')
     approved_by = db.Column(db.Integer)
     approved_at = db.Column(db.DateTime)
+    verification_source = db.Column(db.String(40), default='webhook')
+    provider_transaction_ref = db.Column(db.String(200))
+    provider_receipt_number = db.Column(db.String(200))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -1183,6 +1194,9 @@ class RechargeRequest(db.Model):
             'admin_note': self.admin_note,
             'approved_by': self.approved_by,
             'approved_at': self.approved_at.isoformat() if self.approved_at else None,
+            'verification_source': self.verification_source,
+            'provider_transaction_ref': self.provider_transaction_ref,
+            'provider_receipt_number': self.provider_receipt_number,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }

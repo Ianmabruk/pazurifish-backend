@@ -1,9 +1,9 @@
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 from sqlalchemy.orm import joinedload
 from sqlalchemy.exc import IntegrityError
-from decimal import Decimal, InvalidOperation
 
 from app.business_reset import (
     _verify_backup,
@@ -18,6 +18,9 @@ from app.models import (
     BusinessResetRun,
     Category,
     Customer,
+    LoyaltyAccount,
+    LoyaltySettings,
+    LoyaltyTransaction,
     Order,
     OrderItem,
     OrderPaymentVerification,
@@ -28,6 +31,7 @@ from app.models import (
     StockMovement,
 )
 from app.routes.auth import get_authenticated_admin
+from app.routes.wallet import calculate_loyalty_points
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 
@@ -542,13 +546,49 @@ def verify_order_payment(order_id):
     )
     db.session.add(verification)
     new_amount_paid = round(amount_paid + float(amount), 2)
-    order.payment_status = 'PAID' if new_amount_paid >= round(float(order.total or 0), 2) else 'PARTIALLY_PAID'
+    was_fully_paid = amount_paid >= round(float(order.total or 0), 2)
+    will_be_fully_paid = new_amount_paid >= round(float(order.total or 0), 2)
+    order.payment_status = 'PAID' if will_be_fully_paid else 'PARTIALLY_PAID'
     db.session.add(OrderStatusUpdate(
         order_id=order.id,
         status=order.order_status,
         note=f'Payment verified: KSh {float(amount):,.2f} via {payment_method}.',
         admin_id=admin.id,
     ))
+
+    # Award loyalty points when order becomes fully paid
+    if not was_fully_paid and will_be_fully_paid:
+        # Find the customer by phone
+        customer = Customer.query.filter_by(phone=normalize_kenyan_phone(order.customer_phone)).first()
+        if customer and customer.is_active:
+            loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
+            if loyalty_account and loyalty_account.is_active:
+                points_earned = calculate_loyalty_points(float(order.total or 0))
+                if points_earned > 0:
+                    # Check if points already awarded for this order
+                    existing = LoyaltyTransaction.query.filter_by(
+                        account_id=loyalty_account.id,
+                        reference_type='order',
+                        reference_id=str(order.id),
+                        transaction_type='earned',
+                    ).first()
+                    if not existing:
+                        loyalty_account.available_points += points_earned
+                        loyalty_account.total_earned += points_earned
+                        loyalty_account.last_activity_at = datetime.utcnow()
+
+                        loyalty_tx = LoyaltyTransaction(
+                            account_id=loyalty_account.id,
+                            transaction_type='earned',
+                            points=points_earned,
+                            balance_after=loyalty_account.available_points,
+                            reference_type='order',
+                            reference_id=str(order.id),
+                            description=f'Earned {points_earned} points from order {order.order_number}',
+                            order_amount=float(order.total or 0),
+                        )
+                        db.session.add(loyalty_tx)
+
     try:
         db.session.commit()
     except IntegrityError:

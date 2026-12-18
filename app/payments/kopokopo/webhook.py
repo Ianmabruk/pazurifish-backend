@@ -7,16 +7,16 @@ Handles signature verification and event routing.
 
 import json
 import logging
+import os
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 from flask import Blueprint, current_app, request, jsonify
 
-from datetime import datetime
-
 from sqlalchemy import update
 
 from app import db
-from app.models import Order, RechargeRequest, WalletAccount, WalletTransaction
+from app.models import Order, RechargeRequest, WalletAccount, WalletTransaction, Customer, LoyaltyAccount, LoyaltyTransaction, LoyaltySettings
 from app.payments.kopokopo.service import (
     KopokopoPaymentService,
     get_kopokopo_payment_service,
@@ -24,6 +24,9 @@ from app.payments.kopokopo.service import (
 )
 from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
 from app.payments.kopokopo.exceptions import KopokopoWebhookError, KopokopoValidationError
+from app.routes.wallet import calculate_loyalty_points
+from app.phone_numbers import normalize_kenyan_phone
+from app.email_service import get_resend_service, ResendEmailError
 
 logger = logging.getLogger(__name__)
 
@@ -173,40 +176,31 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
             kopokopo_payment.updated_at = datetime.utcnow()
 
         if status == 'completed':
+            # Set to awaiting admin verification - do NOT auto-credit wallet
             now = datetime.utcnow()
             claimed = db.session.execute(
                 update(RechargeRequest)
                 .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
-                .values(status='approved', approved_at=now, updated_at=now)
+                .values(
+                    status='awaiting_verification',
+                    verification_source='kopokopo_webhook',
+                    provider_transaction_ref=payment.payment_id,
+                    provider_receipt_number=payment.metadata.get('receipt_number') if payment.metadata else None,
+                    updated_at=now
+                )
             )
             if claimed.rowcount == 1:
                 db.session.refresh(recharge)
-                wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).with_for_update().first()
-                if not wallet:
-                    wallet = WalletAccount(customer_id=recharge.customer_id, balance=0.0, total_deposited=0.0, total_spent=0.0)
-                    db.session.add(wallet)
-                    db.session.flush()
-                wallet.balance += recharge.amount
-                wallet.total_deposited += recharge.amount
-                wallet.updated_at = now
-                existing = WalletTransaction.query.filter_by(
-                    account_id=wallet.id,
-                    reference_type='recharge',
-                    reference_id=str(recharge.id),
-                ).first()
-                if not existing:
-                    db.session.add(WalletTransaction(
-                        account_id=wallet.id,
-                        transaction_type='recharge_approved',
-                        amount=recharge.amount,
-                        balance_after=wallet.balance,
-                        reference_type='recharge',
-                        reference_id=str(recharge.id),
-                        description=f'M-Pesa recharge confirmed: {recharge.payment_reference}',
-                        status='completed',
-                    ))
                 kopokopo_payment.completed_at = now
-        elif status in ('failed', 'cancelled'):
+                logger.info("Recharge %s set to awaiting_verification via webhook", recharge_id)
+
+                # Send email notifications (fire-and-forget, don't block webhook)
+                _send_recharge_notification_emails(
+                    recharge=recharge,
+                    kopokopo_payment=kopokopo_payment,
+                    confirmed_at=now,
+                )
+        elif status in ('failed', 'cancelled', 'expired'):
             recharge.status = status
             recharge.updated_at = datetime.utcnow()
 
@@ -260,10 +254,14 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
             kopokopo_payment.failure_reason = payment.failure_reason
 
     # Update order payment status based on webhook event
+    was_fully_paid = str(order.payment_status or '').upper() == 'PAID'
+    will_be_fully_paid = False
+    
     if payment.status == 'completed':
         if payment_amount_matches_order(payment, order.total):
             order.payment_status = 'PAID'
             order.paid_at = payment.completed_at or payment.updated_at
+            will_be_fully_paid = True
             logger.info("Order %s marked as PAID via Kopo Kopo webhook", order.id)
         else:
             logger.error(
@@ -279,6 +277,39 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
     elif payment.status == 'expired' and str(order.payment_status or '').upper() != 'PAID':
         order.payment_status = 'EXPIRED'
         logger.info("Order %s marked as EXPIRED via Kopo Kopo webhook", order.id)
+
+    # Award loyalty points when order becomes fully paid
+    if not was_fully_paid and will_be_fully_paid:
+        customer = Customer.query.filter_by(phone=normalize_kenyan_phone(order.customer_phone)).first()
+        if customer and customer.is_active:
+            loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
+            if loyalty_account and loyalty_account.is_active:
+                points_earned = calculate_loyalty_points(float(order.total or 0))
+                if points_earned > 0:
+                    # Check if points already awarded for this order
+                    existing = LoyaltyTransaction.query.filter_by(
+                        account_id=loyalty_account.id,
+                        reference_type='order',
+                        reference_id=str(order.id),
+                        transaction_type='earned',
+                    ).first()
+                    if not existing:
+                        loyalty_account.available_points += points_earned
+                        loyalty_account.total_earned += points_earned
+                        loyalty_account.last_activity_at = datetime.utcnow()
+
+                        loyalty_tx = LoyaltyTransaction(
+                            account_id=loyalty_account.id,
+                            transaction_type='earned',
+                            points=points_earned,
+                            balance_after=loyalty_account.available_points,
+                            reference_type='order',
+                            reference_id=str(order.id),
+                            description=f'Earned {points_earned} points from order {order.order_number}',
+                            order_amount=float(order.total or 0),
+                        )
+                        db.session.add(loyalty_tx)
+                        logger.info("Awarded %d loyalty points to customer %s for order %s", points_earned, customer.id, order.id)
 
     try:
         db.session.commit()
@@ -307,6 +338,74 @@ def _mark_webhook_processed(event_id: Optional[str]) -> None:
     except Exception as exc:
         logger.error("Failed to mark webhook as processed: %s", exc)
         db.session.rollback()
+
+
+def _send_recharge_notification_emails(
+    recharge: RechargeRequest,
+    kopokopo_payment: KopokopoPayment,
+    confirmed_at: datetime,
+) -> None:
+    """
+    Send email notifications for a completed wallet recharge.
+
+    Sends:
+    1. Admin notification (awaiting verification)
+    2. Customer notification (payment received, awaiting verification)
+
+    Email failures are logged but don't affect the financial transaction.
+    """
+    try:
+        email_service = get_resend_service()
+    except ResendEmailError as exc:
+        logger.warning("Resend email service not configured: %s", exc)
+        return
+
+    customer = recharge.customer
+    if not customer:
+        logger.warning("Cannot send recharge emails: customer not found for recharge %s", recharge.id)
+        return
+
+    # Prepare common data
+    amount = float(recharge.amount or 0)
+    kopokopo_ref = kopokopo_payment.payment_id
+    mpesa_receipt = kopokopo_payment.payment_metadata.get('receipt_number') if kopokopo_payment.payment_metadata else None
+
+    # 1. Send admin notification
+    admin_email = os.getenv('RECHARGE_ADMIN_EMAIL', '').strip()
+    if admin_email:
+        try:
+            email_service.send_admin_recharge_notification(
+                admin_email=admin_email,
+                customer_name=customer.full_name,
+                customer_email=customer.email,
+                customer_phone=customer.phone,
+                amount=amount,
+                kopokopo_ref=kopokopo_ref,
+                mpesa_receipt=mpesa_receipt,
+                confirmed_at=confirmed_at,
+            )
+            logger.info("Admin recharge notification email sent for recharge %s", recharge.id)
+        except ResendEmailError as exc:
+            logger.error("Failed to send admin recharge notification for recharge %s: %s", recharge.id, exc)
+        except Exception as exc:
+            logger.exception("Unexpected error sending admin recharge notification for recharge %s: %s", recharge.id, exc)
+
+    # 2. Send customer notification (if customer has email)
+    if customer.email:
+        try:
+            email_service.send_customer_recharge_received(
+                customer_email=customer.email,
+                customer_name=customer.full_name,
+                amount=amount,
+                kopokopo_ref=kopokopo_ref,
+                mpesa_receipt=mpesa_receipt,
+                confirmed_at=confirmed_at,
+            )
+            logger.info("Customer recharge received notification email sent for recharge %s", recharge.id)
+        except ResendEmailError as exc:
+            logger.error("Failed to send customer recharge notification for recharge %s: %s", recharge.id, exc)
+        except Exception as exc:
+            logger.exception("Unexpected error sending customer recharge notification for recharge %s: %s", recharge.id, exc)
 
 
 @kopokopo_webhook_bp.route('/test', methods=['POST'])
