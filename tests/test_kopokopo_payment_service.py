@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from flask import Flask
@@ -227,6 +227,31 @@ def test_polling_only_marks_an_order_paid_for_exact_kes_amount(
         db.session.refresh(order)
 
         assert order.payment_status == expected_order_status
+
+
+def test_polling_selects_only_recent_pending_payments(payment_client):
+    app, _, _ = payment_client
+    with app.app_context():
+        db.session.add(KopokopoPayment(
+            id=2,
+            payment_id='payment-expired',
+            reference='order-expired',
+            order_id=None,
+            amount=12345,
+            currency='KES',
+            phone_number='+254712345678',
+            till_number='123456',
+            status='pending',
+            created_at=datetime.utcnow() - timedelta(
+                seconds=PaymentPollingService.MAX_POLL_WINDOW + 1
+            ),
+        ))
+        db.session.commit()
+
+        service = PaymentPollingService(service=object(), app=app)
+        pending = service._get_pending_payments_for_polling()
+
+        assert [payment.payment_id for payment in pending] == ['payment-existing']
 
 
 def test_webhook_amount_mismatch_does_not_mark_order_paid(payment_client):

@@ -199,6 +199,20 @@ def ensure_schema_compatibility():
                     f'Cannot migrate stock_movements.product_id on {dialect}.'
                 )
 
+    if 'recharge_requests' in tables:
+        recharge_columns = {
+            column['name']
+            for column in inspector.get_columns('recharge_requests')
+        }
+        for column_name, ddl in {
+            'verification_source': "ALTER TABLE recharge_requests ADD COLUMN verification_source VARCHAR(40) DEFAULT 'webhook'",
+            'provider_transaction_ref': 'ALTER TABLE recharge_requests ADD COLUMN provider_transaction_ref VARCHAR(200)',
+            'provider_receipt_number': 'ALTER TABLE recharge_requests ADD COLUMN provider_receipt_number VARCHAR(200)',
+        }.items():
+            if column_name not in recharge_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
     if 'products' in tables:
         product_columns = {column['name'] for column in inspector.get_columns('products')}
         if 'specifications' not in product_columns:
