@@ -208,6 +208,8 @@ def ensure_schema_compatibility():
             'verification_source': "ALTER TABLE recharge_requests ADD COLUMN verification_source VARCHAR(40) DEFAULT 'webhook'",
             'provider_transaction_ref': 'ALTER TABLE recharge_requests ADD COLUMN provider_transaction_ref VARCHAR(200)',
             'provider_receipt_number': 'ALTER TABLE recharge_requests ADD COLUMN provider_receipt_number VARCHAR(200)',
+            'rejected_by': 'ALTER TABLE recharge_requests ADD COLUMN rejected_by INTEGER',
+            'rejected_at': 'ALTER TABLE recharge_requests ADD COLUMN rejected_at TIMESTAMP',
         }.items():
             if column_name not in recharge_columns:
                 with db.engine.begin() as conn:

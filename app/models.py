@@ -1176,6 +1176,8 @@ class RechargeRequest(db.Model):
     verification_source = db.Column(db.String(40), default='webhook')
     provider_transaction_ref = db.Column(db.String(200))
     provider_receipt_number = db.Column(db.String(200))
+    rejected_by = db.Column(db.Integer)
+    rejected_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
