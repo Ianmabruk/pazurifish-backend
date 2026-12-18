@@ -13,10 +13,13 @@ from app.business_reset import (
 )
 from app.extensions import db
 from app.models import (
+    AnalyticsEvent,
     BusinessResetBackupChunk,
     BusinessResetRun,
+    Category,
     Customer,
     Order,
+    OrderItem,
     OrderPaymentVerification,
     OrderStatusUpdate,
     OverviewBaseline,
@@ -38,6 +41,105 @@ def require_admin():
         )
         return False
     return get_authenticated_admin() is not None
+
+
+@admin_bp.post('/analytics/events')
+def track_public_admin_analytics():
+    payload = request.get_json(silent=True) or {}
+    event_type = str(payload.get('event_type') or 'page_view').strip().lower()[:50]
+    visitor_id = str(payload.get('visitor_id') or '').strip()[:80]
+    path = str(payload.get('path') or '/').strip()[:255]
+    page_title = str(payload.get('page_title') or '').strip()[:255]
+    if not visitor_id:
+        return jsonify({'error': 'A visitor identifier is required.'}), 400
+    allowed = {
+        'page_view', 'homepage_view', 'shop_view', 'category_view',
+        'product_view', 'menu_view', 'account_view', 'loyalty_view',
+        'checkout_start', 'customer_activity',
+    }
+    if event_type not in allowed:
+        event_type = 'customer_activity'
+
+    customer_id = None
+    auth = request.headers.get('Authorization', '')
+    if auth.startswith('Bearer '):
+        customer = get_authenticated_admin()
+        if customer is not None:
+            customer_id = getattr(customer, 'id', None)
+
+    event = AnalyticsEvent(
+        event_type=event_type,
+        visitor_id=visitor_id,
+        customer_id=customer_id,
+        country='Kenya',
+        path=path,
+        page_title=page_title,
+    )
+    db.session.add(event)
+    db.session.commit()
+    return jsonify({'tracked': True}), 201
+
+
+@admin_bp.post('/analytics/reset')
+def reset_admin_analytics():
+    if not require_admin():
+        return jsonify({'error': 'Unauthorized'}), 401
+    AnalyticsEvent.query.delete()
+    baseline = db.session.get(OverviewBaseline, 1)
+    if baseline is None:
+        db.session.add(OverviewBaseline(id=1, created_at=datetime.utcnow()))
+    else:
+        baseline.created_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({'reset': True, 'baseline_at': datetime.utcnow().isoformat()})
+
+
+@admin_bp.get('/analytics/report')
+def get_admin_analytics_report():
+    if not require_admin():
+        return jsonify({'error': 'Unauthorized'}), 401
+    baseline = initialize_overview_baseline()
+    start = baseline.created_at
+    overview = build_overview_report()
+
+    events = AnalyticsEvent.query.filter(
+        AnalyticsEvent.created_at >= start,
+    ).all()
+    unique_visitors = len({event.visitor_id for event in events if event.visitor_id})
+    unique_customers = len({
+        event.customer_id for event in events
+        if event.customer_id is not None
+    })
+    day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    chart = []
+    for offset in range(6, -1, -1):
+        chart_day = day_start - timedelta(days=offset)
+        count = sum(
+            1 for event in events
+            if event.created_at is not None
+            and chart_day <= event.created_at < chart_day + timedelta(days=1)
+        )
+        chart.append({'date': chart_day.date().isoformat(), 'visitors': count})
+
+    return jsonify({
+        'overview': overview,
+        'visitor_analytics': {
+            'unique_visitors': unique_visitors,
+            'registered_customers': unique_customers,
+            'customer_activity_events': len(events),
+            'returning_visitors': max(
+                0,
+                len([
+                    visitor_id for visitor_id in {
+                        event.visitor_id for event in events
+                    }
+                    if sum(1 for event in events if event.visitor_id == visitor_id) > 1
+                ]),
+            ),
+            'chart': chart,
+            'location': {'country': 'Kenya', 'visitors': unique_visitors},
+        },
+    })
 
 
 def initialize_overview_baseline():
@@ -163,6 +265,28 @@ def build_overview_report():
             product_totals[item.product_name] = product_totals.get(item.product_name, 0) + int(item.quantity or 0)
     top_products = sorted(product_totals.items(), key=lambda item: (-item[1], item[0]))[:5]
 
+    category_totals = {
+        'Raw Fish Butchery': {'units': 0, 'revenue': 0.0},
+        'Cooked Fish and Kraft Kitchen': {'units': 0, 'revenue': 0.0},
+        'Combos and Snacks': {'units': 0, 'revenue': 0.0},
+        'Others': {'units': 0, 'revenue': 0.0},
+    }
+    for order in orders:
+        for item in order.items:
+            if not item.product_id:
+                continue
+            product = db.session.get(Product, item.product_id)
+            source_category = str(product.category if product and product.category else '').strip()
+            normalized = 'Others'
+            if source_category.lower() in {'raw fish butchery', 'fish butchery', 'raw fish'}:
+                normalized = 'Raw Fish Butchery'
+            elif 'cooked' in source_category.lower() or 'kraft' in source_category.lower():
+                normalized = 'Cooked Fish and Kraft Kitchen'
+            elif 'combo' in source_category.lower() or 'snack' in source_category.lower():
+                normalized = 'Combos and Snacks'
+            category_totals[normalized]['units'] += int(item.quantity or 0)
+            category_totals[normalized]['revenue'] += float(item.total_price or 0)
+
     recent_orders = [{
         'order_number': order.order_number,
         'customer_name': order.customer_name or 'Customer',
@@ -222,6 +346,10 @@ def build_overview_report():
             {'product_name': name, 'quantity_sold': quantity}
             for name, quantity in top_products
         ],
+        'category_sales': [
+            {'category': name, 'units': values['units'], 'revenue': round(values['revenue'], 2)}
+            for name, values in category_totals.items()
+        ],
     }
 
 
@@ -229,7 +357,10 @@ def build_overview_report():
 def guard_admin():
     if request.method == 'OPTIONS':
         return None
-    if request.path.startswith('/api/admin/') and request.path not in {'/api/admin/content/hero'}:
+    if request.path.startswith('/api/admin/') and request.path not in {
+        '/api/admin/content/hero',
+        '/api/admin/analytics/events',
+    }:
         if not require_admin():
             return jsonify({'error': 'Unauthorized'}), 401
 

@@ -1,12 +1,9 @@
-import json
 import math
 from urllib.parse import urlsplit
 
 from flask import Blueprint, jsonify, request
-from sqlalchemy.exc import IntegrityError
-
 from app.extensions import db
-from app.models import AdminSetting, MenuPoster
+from app.models import MenuPoster
 from app.routes.auth import get_authenticated_admin
 
 
@@ -110,81 +107,6 @@ def create_menu_poster():
     poster = MenuPoster(**fields, source_type='upload')
     db.session.add(poster)
     db.session.commit()
-    return jsonify({'poster': poster.to_dict()}), 201
-
-
-@menu_posters_bp.post('/admin/menu/posters/import-featured')
-def import_featured_menu_poster():
-    unauthorized = _admin_required()
-    if unauthorized:
-        return unauthorized
-    payload = request.get_json(silent=True)
-    featured_id = payload.get('featured_menu_id') if isinstance(payload, dict) else None
-    if isinstance(featured_id, bool) or not isinstance(featured_id, int) or featured_id <= 0:
-        return jsonify({'error': 'A valid Featured Menu entry is required.'}), 400
-
-    setting = AdminSetting.query.filter_by(key='featured_menu_config').first()
-    try:
-        config = json.loads(setting.value) if setting and setting.value else {}
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Featured Menu configuration is unavailable.'}), 503
-    items = config.get('items') if isinstance(config, dict) else None
-    featured_item = next(
-        (
-            item for item in items
-            if isinstance(item, dict) and item.get('id') == featured_id
-        ),
-        None,
-    ) if isinstance(items, list) else None
-    if not featured_item or featured_item.get('visible') is False:
-        return jsonify({'error': 'That Featured Menu entry is unavailable for import.'}), 404
-
-    image_url = _safe_image_url(featured_item.get('image_url'))
-    title = str(featured_item.get('name') or '').strip()
-    try:
-        price = float(featured_item.get('price'))
-    except (TypeError, ValueError):
-        price = 0
-    if not image_url or not title or not math.isfinite(price) or price <= 0:
-        return jsonify({'error': 'The Featured Menu entry needs an image, title, and positive price.'}), 400
-
-    existing = MenuPoster.query.filter_by(
-        source_type='featured_menu',
-        source_featured_menu_id=featured_id,
-    ).first()
-    if existing:
-        if not existing.is_deleted:
-            return jsonify({'error': 'That Featured Menu entry has already been imported.', 'poster': existing.to_dict()}), 409
-        existing.title = title[:200]
-        existing.category = str(featured_item.get('category') or 'Featured Menu').strip()[:100] or 'Featured Menu'
-        existing.description = str(featured_item.get('description') or '').strip()[:500]
-        existing.image_url = image_url
-        existing.price = price
-        existing.is_deleted = False
-        existing.is_published = True
-        last_order = db.session.query(db.func.max(MenuPoster.display_order)).filter_by(is_deleted=False).scalar()
-        existing.display_order = (last_order or 0) + 1
-        db.session.commit()
-        return jsonify({'poster': existing.to_dict(), 'restored': True}), 201
-
-    last_order = db.session.query(db.func.max(MenuPoster.display_order)).filter_by(is_deleted=False).scalar()
-    poster = MenuPoster(
-        title=title[:200],
-        category=str(featured_item.get('category') or 'Featured Menu').strip()[:100] or 'Featured Menu',
-        description=str(featured_item.get('description') or '').strip()[:500],
-        image_url=image_url,
-        price=price,
-        source_type='featured_menu',
-        source_featured_menu_id=featured_id,
-        is_published=True,
-        display_order=(last_order or 0) + 1,
-    )
-    db.session.add(poster)
-    try:
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
-        return jsonify({'error': 'That Featured Menu entry has already been imported.'}), 409
     return jsonify({'poster': poster.to_dict()}), 201
 
 

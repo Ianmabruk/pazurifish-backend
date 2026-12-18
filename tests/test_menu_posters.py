@@ -70,7 +70,7 @@ def test_schema_upgrade_adds_nullable_menu_poster_order_reference():
         assert {'variation_id', 'variation_name', 'menu_poster_id'}.issubset(columns)
 
 
-def test_menu_poster_admin_operations_preserve_featured_menu_source(monkeypatch):
+def test_menu_poster_admin_operations_remain_independent(monkeypatch):
     app, client, headers = _admin_client(monkeypatch)
     with app.app_context():
         db.session.add(AdminSetting(
@@ -96,24 +96,12 @@ def test_menu_poster_admin_operations_preserve_featured_menu_source(monkeypatch)
         headers=headers,
         json={'featured_menu_id': 8},
     )
-    assert imported.status_code == 201
-    source_poster = imported.get_json()['poster']
-    assert source_poster['source_type'] == 'featured_menu'
-    assert source_poster['source_featured_menu_id'] == 8
-    assert source_poster['image_url'] == '/images/categories/combos/family-feast.jpg'
-
-    duplicate = client.post(
-        '/api/admin/menu/posters/import-featured',
-        headers=headers,
-        json={'featured_menu_id': 8},
-    )
-    assert duplicate.status_code == 409
+    assert imported.status_code == 404
 
     created = client.post('/api/admin/menu/posters', headers=headers, json=_poster_payload(display_order=2))
     assert created.status_code == 201
     uploaded_poster = created.get_json()['poster']
     assert [poster['id'] for poster in client.get('/api/menu/posters').get_json()['posters']] == [
-        source_poster['id'],
         uploaded_poster['id'],
     ]
 
@@ -123,24 +111,15 @@ def test_menu_poster_admin_operations_preserve_featured_menu_source(monkeypatch)
         json=_poster_payload(is_published=False),
     )
     assert unpublished.status_code == 200
-    assert [poster['id'] for poster in client.get('/api/menu/posters').get_json()['posters']] == [source_poster['id']]
+    assert client.get('/api/menu/posters').get_json()['posters'] == []
 
-    deleted = client.delete(f"/api/admin/menu/posters/{source_poster['id']}", headers=headers)
+    deleted = client.delete(f"/api/admin/menu/posters/{uploaded_poster['id']}", headers=headers)
     assert deleted.status_code == 200
     assert client.get('/api/menu/posters').get_json()['posters'] == []
     with app.app_context():
-        assert db.session.get(MenuPoster, source_poster['id']).is_deleted is True
+        assert db.session.get(MenuPoster, uploaded_poster['id']).is_deleted is True
         stored_setting = db.session.query(AdminSetting).filter_by(key='featured_menu_config').one()
         assert json.loads(stored_setting.value)['items'][0]['name'] == 'Family Fish Combo'
-
-    restored = client.post(
-        '/api/admin/menu/posters/import-featured',
-        headers=headers,
-        json={'featured_menu_id': 8},
-    )
-    assert restored.status_code == 201
-    assert restored.get_json()['poster']['id'] == source_poster['id']
-    assert restored.get_json()['restored'] is True
 
 
 def test_menu_poster_order_uses_server_price_and_keeps_poster_reference(monkeypatch):

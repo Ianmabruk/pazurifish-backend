@@ -384,6 +384,19 @@ class OverviewBaseline(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
+class AnalyticsEvent(db.Model):
+    __tablename__ = 'analytics_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_type = db.Column(db.String(50), nullable=False, index=True)
+    visitor_id = db.Column(db.String(80), nullable=False, index=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=True, index=True)
+    country = db.Column(db.String(80), nullable=False, default='Kenya', index=True)
+    path = db.Column(db.String(255), nullable=False, default='/')
+    page_title = db.Column(db.String(255), nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
 class Order(db.Model):
     __tablename__ = 'orders'
 

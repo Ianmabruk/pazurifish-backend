@@ -661,9 +661,11 @@ def create_app():
         app,
         resources={r'/api/.*': {'origins': cors_origins}},
         methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allow_headers=['Content-Type', 'Authorization'],
+        allow_headers=['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'Cache-Control', 'X-Request-ID'],
         supports_credentials=False,
         max_age=86400,
+        send_wildcard=False,
+        always_send=True,
     )
 
     # Rate limiting
