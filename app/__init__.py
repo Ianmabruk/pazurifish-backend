@@ -52,6 +52,7 @@ from app.routes.customer_auth import customer_auth_bp
 from app.routes.loyalty import loyalty_bp
 from app.routes.legal import legal_bp
 from app.routes.wallet import wallet_bp
+from app.routes.menu_posters import menu_posters_bp
 from app.payments.kopokopo.routes import kopokopo_bp
 from app.payments.kopokopo.webhook import kopokopo_webhook_bp
 
@@ -230,10 +231,16 @@ def ensure_schema_compatibility():
         for column_name, ddl in {
             'variation_id': 'ALTER TABLE order_items ADD COLUMN variation_id INTEGER',
             'variation_name': 'ALTER TABLE order_items ADD COLUMN variation_name VARCHAR(100)',
+            'menu_poster_id': 'ALTER TABLE order_items ADD COLUMN menu_poster_id INTEGER REFERENCES menu_posters(id) ON DELETE SET NULL',
         }.items():
             if column_name not in order_item_columns:
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                'CREATE INDEX IF NOT EXISTS ix_order_items_menu_poster_id '
+                'ON order_items(menu_poster_id)'
+            ))
 
     if 'offers' in tables:
         offer_columns = {column['name'] for column in inspector.get_columns('offers')}
@@ -1120,6 +1127,7 @@ def create_app():
     app.register_blueprint(loyalty_bp)
     app.register_blueprint(legal_bp)
     app.register_blueprint(wallet_bp)
+    app.register_blueprint(menu_posters_bp)
     app.register_blueprint(kopokopo_bp)
     app.register_blueprint(kopokopo_webhook_bp)
 

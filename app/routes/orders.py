@@ -10,6 +10,7 @@ from app.models import (
     DeliveryDestination,
     DeliveryZone,
     LegalAcceptance,
+    MenuPoster,
     Order,
     OrderItem,
     OrderStatusUpdate,
@@ -84,6 +85,41 @@ def create_order():
     subtotal = 0.0
     prepared_items = []
     for item in items:
+        if not isinstance(item, dict):
+            return jsonify({'error': 'Order items must be objects.'}), 400
+        poster_id = item.get('poster_id')
+        if poster_id is not None:
+            if item.get('product_id') is not None:
+                return jsonify({'error': 'An order item cannot be both a product and a menu poster.'}), 400
+            if isinstance(poster_id, bool) or isinstance(item.get('quantity'), bool):
+                return jsonify({'error': 'Menu poster and quantity must be valid integers.'}), 400
+            try:
+                poster_id = int(poster_id)
+                quantity = int(item.get('quantity', 0) or 0)
+            except (TypeError, ValueError):
+                return jsonify({'error': 'Menu poster and quantity must be valid integers.'}), 400
+            if poster_id <= 0 or quantity <= 0:
+                return jsonify({'error': 'Menu poster and quantity must be greater than zero.'}), 400
+            poster = MenuPoster.query.filter_by(
+                id=poster_id,
+                is_published=True,
+                is_deleted=False,
+            ).first()
+            if poster is None:
+                return jsonify({'error': 'The selected menu poster is no longer available.'}), 400
+            unit_price = float(poster.price)
+            line_total = unit_price * quantity
+            subtotal += line_total
+            prepared_items.append({
+                'product': None,
+                'poster': poster,
+                'quantity': quantity,
+                'unit_price': unit_price,
+                'line_total': line_total,
+                'variation': None,
+            })
+            continue
+
         product_id = item.get('product_id')
         product = Product.query.get(product_id) if product_id else None
         if product is None:
@@ -110,6 +146,7 @@ def create_order():
         subtotal += line_total
         prepared_items.append({
             'product': product,
+            'poster': None,
             'quantity': quantity,
             'unit_price': unit_price,
             'line_total': line_total,
@@ -324,6 +361,18 @@ def create_order():
     for item in prepared_items:
         product = item['product']
         quantity = item['quantity']
+        poster = item.get('poster')
+        if poster is not None:
+            db.session.add(OrderItem(
+                order_id=order.id,
+                menu_poster_id=poster.id,
+                product_name=poster.title,
+                quantity=quantity,
+                unit_price=item['unit_price'],
+                total_price=item['line_total'],
+            ))
+            continue
+
         product_update = db.session.execute(
             update(Product)
             .where(

@@ -18,6 +18,7 @@ from sqlalchemy.exc import OperationalError
 from zoneinfo import ZoneInfo
 
 import requests
+from PIL import Image
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ['PAZURI_AUTO_SEED_CATALOG'] = 'true'
@@ -71,6 +72,13 @@ from app.models import (
     WalletTransaction,
     WhatsAppMessage,
 )
+
+
+def valid_png_bytes():
+    image = Image.new('RGB', (1, 1), color='white')
+    stream = io.BytesIO()
+    image.save(stream, format='PNG')
+    return stream.getvalue()
 
 
 def create_order(client, payload, headers=None):
@@ -849,7 +857,7 @@ def test_admin_can_assign_kitchen_serving_sizes(monkeypatch):
         'status': 'Active',
         'selected_specifications': json.dumps(['Non-Spicy']),
         'serving_sizes': json.dumps(['2–3 People', '4–5 People']),
-        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'kitchen.png'),
+        'image': (io.BytesIO(valid_png_bytes()), 'kitchen.png'),
     }, content_type='multipart/form-data')
     assert response.status_code == 201
     product = response.get_json()['product']
@@ -885,7 +893,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     ])
 
     def record_cloudinary_upload(image, **_kwargs):
-        cloudinary_files.append((image.filename, image.stream.read(12)))
+        cloudinary_files.append(image[:12])
         return next(upload_results)
 
     cloudinary_upload = Mock(side_effect=record_cloudinary_upload)
@@ -903,7 +911,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     create_headers = {**headers, 'Idempotency-Key': 'product-create-test-001'}
     created = client.post('/api/admin/products', headers=create_headers, data={
         **product_data,
-        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'product.png'),
+        'image': (io.BytesIO(valid_png_bytes()), 'product.png'),
     }, content_type='multipart/form-data')
     assert created.status_code == 201
     product = created.get_json()['product']
@@ -912,7 +920,8 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     assert product['sku'] != product_data['sku']
     assert product['image_url'] == 'https://res.cloudinary.com/test/image/upload/product.png'
     cloudinary_upload.assert_called_once()
-    assert cloudinary_files == [('product.png', b'\x89PNG\r\n\x1a\nvali')]
+    assert cloudinary_files[0][:4] == b'RIFF'
+    assert cloudinary_files[0][8:12] == b'WEBP'
     retry = client.post('/api/admin/products', headers=create_headers, json={
         'name': 'Persistence Test Product',
     })
@@ -925,7 +934,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
 
     second_created = client.post('/api/admin/products', headers=headers, data={
         **product_data,
-        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'product.png'),
+        'image': (io.BytesIO(valid_png_bytes()), 'product.png'),
     }, content_type='multipart/form-data')
     assert second_created.status_code == 201
     second_product = second_created.get_json()['product']
@@ -948,7 +957,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     replaced_image = client.put(
         f"/api/admin/products/{product['id']}",
         headers=headers,
-        data={'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nreplacement image'), 'replacement.png')},
+        data={'image': (io.BytesIO(valid_png_bytes()), 'replacement.png')},
         content_type='multipart/form-data',
     )
     assert replaced_image.status_code == 200
@@ -974,7 +983,7 @@ def test_admin_product_creation_persists_without_description_and_generates_uniqu
     failed_upload = client.post('/api/admin/products', headers=headers, data={
         **product_data,
         'name': 'Product With Failed Upload',
-        'image': (io.BytesIO(b'\x89PNG\r\n\x1a\nvalid image payload'), 'failed.png'),
+        'image': (io.BytesIO(valid_png_bytes()), 'failed.png'),
     }, content_type='multipart/form-data')
     assert failed_upload.status_code == 502
     with app.app_context():
