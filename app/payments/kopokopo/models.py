@@ -13,6 +13,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -32,7 +33,11 @@ class KopokopoPayment(db.Model):
 
     __tablename__ = 'kopokopo_payments'
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, 'sqlite'),
+        primary_key=True,
+        autoincrement=True,
+    )
 
     # Kopo Kopo payment ID (e.g., "in_1234567890")
     payment_id: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
@@ -128,7 +133,11 @@ class KopokopoWebhookEvent(db.Model):
 
     __tablename__ = 'kopokopo_webhook_events'
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, 'sqlite'),
+        primary_key=True,
+        autoincrement=True,
+    )
 
     # Kopo Kopo event ID
     event_id: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)

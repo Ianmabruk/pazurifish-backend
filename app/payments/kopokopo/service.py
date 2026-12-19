@@ -390,17 +390,17 @@ class KopokopoPaymentService:
         Returns:
             True if signature is valid
         """
-        api_key = self.config.api_key
-        if not api_key:
-            logger.warning("Webhook API key not configured, rejecting signature verification")
+        client_secret = self.config.client_secret
+        if not client_secret:
+            logger.warning("KopoKopo client secret not configured, rejecting signature verification")
             return False
 
         if not signature:
             return False
 
-        # Kopo Kopo signs webhook bodies with HMAC-SHA256 using the application API key.
+        # KopoKopo's webhook guide specifies the OAuth application's client secret.
         expected = hmac.new(
-            api_key.encode('utf-8'),
+            client_secret.encode('utf-8'),
             payload,
             hashlib.sha256,
         ).hexdigest()

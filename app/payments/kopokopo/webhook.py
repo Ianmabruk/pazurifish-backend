@@ -7,26 +7,24 @@ Handles signature verification and event routing.
 
 import json
 import logging
-import os
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from flask import Blueprint, current_app, request, jsonify
 
-from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 
 from app import db
-from app.models import Order, RechargeRequest, WalletAccount, WalletTransaction, Customer, LoyaltyAccount, LoyaltyTransaction, LoyaltySettings
+from app.models import Order, RechargeRequest, Customer, LoyaltyAccount, LoyaltyTransaction
 from app.payments.kopokopo.service import (
-    KopokopoPaymentService,
     get_kopokopo_payment_service,
     payment_amount_matches_order,
 )
 from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
-from app.payments.kopokopo.exceptions import KopokopoWebhookError, KopokopoValidationError
-from app.routes.wallet import calculate_loyalty_points
+from app.payments.kopokopo.exceptions import KopokopoWebhookError
+from app.routes.wallet import calculate_loyalty_points, _send_wallet_credited_email
 from app.phone_numbers import normalize_kenyan_phone
-from app.email_service import get_resend_service, ResendEmailError
+from app.wallet_recharges import RechargeVerificationError, process_verified_recharge
 
 logger = logging.getLogger(__name__)
 
@@ -80,39 +78,113 @@ def handle_webhook():
         logger.error("Invalid webhook event: %s", exc)
         return jsonify({'error': 'Invalid event'}), 400
 
-    # Store webhook event for audit
-    _store_webhook_event(payload, event)
+    event_id = event.get('event_id')
+    if not event_id:
+        return jsonify({'error': 'Webhook event is missing its provider event ID.'}), 400
+
+    try:
+        webhook_event, duplicate_processed = _store_webhook_event(payload, event)
+    except Exception:
+        logger.exception("Unable to persist KopoKopo webhook event %s", event_id)
+        db.session.rollback()
+        return jsonify({'error': 'Unable to record webhook event.'}), 503
+    if duplicate_processed:
+        return jsonify({'status': 'duplicate'}), 200
 
     # Process event based on type
     try:
-        _process_webhook_event(event)
+        payment = event.get('payment')
+        attempt = (
+            KopokopoPayment.query.filter_by(payment_id=payment.payment_id).first()
+            if payment else None
+        )
+        if attempt and attempt.order_id is None and attempt.reference.startswith('recharge_'):
+            verified_payment = service.get_payment_status(payment.payment_id)
+            if verified_payment.payment_id != attempt.payment_id or verified_payment.reference != attempt.reference:
+                raise RechargeVerificationError(
+                    'Provider payment ID or recharge reference does not match the stored attempt.',
+                )
+            event['payment'] = verified_payment
+        _process_webhook_event(event, webhook_event=webhook_event)
+    except RechargeVerificationError as exc:
+        db.session.rollback()
+        logger.warning("KopoKopo webhook %s failed recharge validation: %s", event_id, exc)
+        _record_webhook_failure(event_id, str(exc), event.get('payment'))
+        if exc.retryable:
+            return jsonify({'error': 'Recharge attempt is not available yet; retry the event.'}), 503
+        return jsonify({'status': 'rejected', 'error': 'Payment could not be matched to a recharge.'}), 200
     except Exception as exc:
         logger.exception("Error processing webhook event: %s", exc)
-        # Return 200 to prevent Kopo Kopo retries for processing errors
-        # (we log and handle internally)
-        return jsonify({'status': 'processed'}), 200
+        db.session.rollback()
+        _record_webhook_failure(event_id, str(exc))
+        return jsonify({'error': 'Webhook processing failed; retry the event.'}), 503
 
     return jsonify({'status': 'received'}), 200
 
 
-def _store_webhook_event(payload: Dict[str, Any], event: Dict[str, Any]) -> None:
-    """Store webhook event for audit trail."""
+def _store_webhook_event(payload: Dict[str, Any], event: Dict[str, Any]):
+    """Persist a provider event and identify already completed duplicate deliveries."""
+    event_id = event.get('event_id') or payload.get('id')
+    existing = KopokopoWebhookEvent.query.filter_by(event_id=event_id).with_for_update().first()
+    if existing:
+        return existing, bool(existing.processed)
+
+    webhook_event = KopokopoWebhookEvent(
+        event_id=event_id,
+        event_type=event.get('event_type') or payload.get('type') or 'unknown',
+        payment_id=event.get('payment').payment_id if event.get('payment') else None,
+        payload=payload,
+        processed=False,
+    )
     try:
-        webhook_event = KopokopoWebhookEvent(
-            event_id=event.get('event_id') or payload.get('id'),
-            event_type=event.get('event_type') or payload.get('type'),
-            payment_id=event.get('payment', {}).get('payment_id') if event.get('payment') else None,
-            payload=payload,
-            processed=False,
-        )
         db.session.add(webhook_event)
         db.session.commit()
-    except Exception as exc:
-        logger.error("Failed to store webhook event: %s", exc)
+    except IntegrityError:
+        db.session.rollback()
+        existing = KopokopoWebhookEvent.query.filter_by(event_id=event_id).with_for_update().first()
+        if existing:
+            return existing, bool(existing.processed)
+        raise
+    return webhook_event, False
+
+
+def _record_webhook_failure(event_id: str, error: str, provider_payment=None) -> None:
+    """Record an unsuccessful delivery so transient failures remain retryable."""
+    try:
+        webhook_event = KopokopoWebhookEvent.query.filter_by(event_id=event_id).first()
+        if webhook_event:
+            if provider_payment and provider_payment.status == 'completed':
+                local_payment = KopokopoPayment.query.filter_by(
+                    payment_id=provider_payment.payment_id,
+                ).with_for_update().first()
+                if local_payment and local_payment.reference.startswith('recharge_'):
+                    local_payment.status = provider_payment.status
+                    local_payment.amount = provider_payment.amount
+                    local_payment.currency = provider_payment.currency or local_payment.currency
+                    local_payment.phone_number = provider_payment.phone_number or local_payment.phone_number
+                    local_payment.payment_metadata = provider_payment.metadata or local_payment.payment_metadata
+                    local_payment.failure_reason = error[:1000]
+                    local_payment.completed_at = provider_payment.completed_at or datetime.utcnow()
+                    local_payment.updated_at = datetime.utcnow()
+                    recharge = RechargeRequest.query.filter_by(
+                        payment_reference=local_payment.reference,
+                    ).with_for_update().first()
+                    if recharge and recharge.status in {'pending', 'awaiting_verification'}:
+                        recharge.status = 'failed'
+                        recharge.verification_source = 'kopokopo_webhook'
+                        recharge.provider_transaction_ref = local_payment.payment_id
+                        recharge.provider_receipt_number = (provider_payment.metadata or {}).get('receipt_number')
+                        recharge.updated_at = datetime.utcnow()
+            webhook_event.processed = False
+            webhook_event.processing_error = error[:4000]
+            webhook_event.processed_at = None
+            db.session.commit()
+    except Exception:
+        logger.exception("Unable to record failure for KopoKopo webhook %s", event_id)
         db.session.rollback()
 
 
-def _process_webhook_event(event: Dict[str, Any]) -> None:
+def _process_webhook_event(event: Dict[str, Any], webhook_event=None) -> None:
     """
     Process a validated webhook event.
 
@@ -128,8 +200,7 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
     payment = event.get('payment')
 
     if not payment:
-        logger.warning("Webhook event missing payment data: %s", event_type)
-        return
+        raise RechargeVerificationError(f'Webhook event is missing payment data: {event_type}')
 
     payment_id = payment.payment_id
     reference = payment.reference  # This should be our order reference (e.g., "order_123")
@@ -144,82 +215,60 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
     )
 
     if reference and reference.startswith('recharge_'):
-        try:
-            recharge_id = int(reference.split('_', 1)[1])
-        except (IndexError, ValueError):
-            logger.warning("Invalid wallet recharge reference: %s", reference)
-            return
-
-        recharge = RechargeRequest.query.filter_by(id=recharge_id).first()
-        if not recharge:
-            logger.warning("Wallet recharge not found: %s", recharge_id)
-            return
-
         kopokopo_payment = KopokopoPayment.query.filter_by(payment_id=payment_id).first()
         if not kopokopo_payment:
-            kopokopo_payment = KopokopoPayment(
-                payment_id=payment.payment_id,
-                reference=reference,
-                order_id=None,
-                amount=payment.amount,
-                currency=payment.currency or 'KES',
-                phone_number=payment.phone_number,
-                till_number=payment.till_number,
-                status=payment.status,
-                payment_metadata=payment.metadata,
-                request_id=event.get('event_id'),
+            raise RechargeVerificationError(
+                'Provider payment does not match a known recharge attempt.',
+                retryable=True,
             )
-            db.session.add(kopokopo_payment)
-        else:
-            kopokopo_payment.status = payment.status
+        if kopokopo_payment.reference != reference:
+            raise RechargeVerificationError('Provider payment reference does not match the stored attempt.')
+
+        if status == 'completed':
+            recharge, wallet, credited = process_verified_recharge(
+                payment,
+                source='kopokopo_webhook',
+                webhook_event=webhook_event,
+            )
+            if credited:
+                _send_wallet_credited_email(
+                    customer=recharge.customer,
+                    recharge=recharge,
+                    wallet=wallet,
+                    kopokopo_payment=kopokopo_payment,
+                    verified_at=recharge.approved_at or datetime.utcnow(),
+                )
+        elif status in ('failed', 'cancelled', 'expired'):
+            recharge_id = int(reference.removeprefix('recharge_'))
+            recharge = RechargeRequest.query.filter_by(id=recharge_id, payment_reference=reference).with_for_update().first()
+            if not recharge:
+                raise RechargeVerificationError('Recharge request was not found for the provider reference.')
+            kopokopo_payment.status = status
             kopokopo_payment.amount = payment.amount
             kopokopo_payment.currency = payment.currency or kopokopo_payment.currency
             kopokopo_payment.phone_number = payment.phone_number or kopokopo_payment.phone_number
-            kopokopo_payment.till_number = payment.till_number or kopokopo_payment.till_number
             kopokopo_payment.payment_metadata = payment.metadata or kopokopo_payment.payment_metadata
+            kopokopo_payment.failure_reason = payment.failure_reason
             kopokopo_payment.updated_at = datetime.utcnow()
-
-        notification_confirmation = None
-        if status == 'completed':
-            payment_matches_recharge = payment_amount_matches_order(payment, recharge.amount)
-            now = datetime.utcnow()
-            claimed = db.session.execute(
-                update(RechargeRequest)
-                .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
-                .values(
-                    status='awaiting_verification' if payment_matches_recharge else 'payment_mismatch',
-                    verification_source='kopokopo_webhook',
-                    provider_transaction_ref=payment.payment_id,
-                    provider_receipt_number=payment.metadata.get('receipt_number') if payment.metadata else None,
-                    updated_at=now
-                )
-            )
-            if claimed.rowcount == 1:
-                db.session.refresh(recharge)
-                kopokopo_payment.completed_at = now
-                if payment_matches_recharge:
-                    logger.info("Recharge %s set to awaiting_verification via webhook", recharge_id)
-                    notification_confirmation = now
-                else:
-                    logger.error(
-                        "Kopo Kopo payment amount or currency mismatch for recharge %s; "
-                        "requiring manual investigation",
-                        recharge_id,
-                    )
-        elif status in ('failed', 'cancelled', 'expired'):
-            db.session.execute(
-                update(RechargeRequest)
-                .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
-                .values(status=status, updated_at=datetime.utcnow())
-            )
-
-        db.session.commit()
-        if notification_confirmation:
-            _send_recharge_notification_emails(
-                recharge=recharge,
-                kopokopo_payment=kopokopo_payment,
-                confirmed_at=notification_confirmation,
-            )
+            if recharge.status == 'pending':
+                recharge.status = 'failed'
+                recharge.verification_source = 'kopokopo_webhook'
+                recharge.updated_at = datetime.utcnow()
+            if webhook_event:
+                webhook_event.processed = True
+                webhook_event.processing_error = None
+                webhook_event.processed_at = datetime.utcnow()
+            db.session.commit()
+        else:
+            kopokopo_payment.status = status
+            kopokopo_payment.amount = payment.amount
+            kopokopo_payment.currency = payment.currency or kopokopo_payment.currency
+            kopokopo_payment.updated_at = datetime.utcnow()
+            if webhook_event:
+                webhook_event.processed = True
+                webhook_event.processing_error = None
+                webhook_event.processed_at = datetime.utcnow()
+            db.session.commit()
         return
 
     # Extract order ID from reference (format: "order_{order_id}")
@@ -326,101 +375,18 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
                         db.session.add(loyalty_tx)
                         logger.info("Awarded %d loyalty points to customer %s for order %s", points_earned, customer.id, order.id)
 
+    if webhook_event:
+        webhook_event.processed = True
+        webhook_event.processing_error = None
+        webhook_event.processed_at = datetime.utcnow()
     try:
         db.session.commit()
-
-        # Mark webhook event as processed
-        _mark_webhook_processed(event.get('event_id') or event.get('event_type'))
 
         logger.info("Successfully processed webhook for order %s, payment %s", order.id, payment_id)
     except Exception as exc:
         logger.exception("Failed to commit webhook processing for order %s: %s", order.id, exc)
         db.session.rollback()
         raise
-
-
-def _mark_webhook_processed(event_id: Optional[str]) -> None:
-    """Mark webhook event as processed."""
-    if not event_id:
-        return
-    try:
-        webhook_event = KopokopoWebhookEvent.query.filter_by(event_id=event_id).first()
-        if webhook_event:
-            from datetime import datetime
-            webhook_event.processed = True
-            webhook_event.processed_at = datetime.utcnow()
-            db.session.commit()
-    except Exception as exc:
-        logger.error("Failed to mark webhook as processed: %s", exc)
-        db.session.rollback()
-
-
-def _send_recharge_notification_emails(
-    recharge: RechargeRequest,
-    kopokopo_payment: KopokopoPayment,
-    confirmed_at: datetime,
-) -> None:
-    """
-    Send email notifications for a completed wallet recharge.
-
-    Sends:
-    1. Admin notification (awaiting verification)
-    2. Customer notification (payment received, awaiting verification)
-
-    Email failures are logged but don't affect the financial transaction.
-    """
-    try:
-        email_service = get_resend_service()
-    except ResendEmailError as exc:
-        logger.warning("Resend email service not configured: %s", exc)
-        return
-
-    customer = recharge.customer
-    if not customer:
-        logger.warning("Cannot send recharge emails: customer not found for recharge %s", recharge.id)
-        return
-
-    # Prepare common data
-    amount = float(recharge.amount or 0)
-    kopokopo_ref = kopokopo_payment.payment_id
-    mpesa_receipt = kopokopo_payment.payment_metadata.get('receipt_number') if kopokopo_payment.payment_metadata else None
-
-    # 1. Send admin notification
-    admin_email = os.getenv('RECHARGE_ADMIN_EMAIL', '').strip()
-    if admin_email:
-        try:
-            email_service.send_admin_recharge_notification(
-                admin_email=admin_email,
-                customer_name=customer.full_name,
-                customer_email=customer.email,
-                customer_phone=customer.phone,
-                amount=amount,
-                kopokopo_ref=kopokopo_ref,
-                mpesa_receipt=mpesa_receipt,
-                confirmed_at=confirmed_at,
-            )
-            logger.info("Admin recharge notification email sent for recharge %s", recharge.id)
-        except ResendEmailError as exc:
-            logger.error("Failed to send admin recharge notification for recharge %s: %s", recharge.id, exc)
-        except Exception as exc:
-            logger.exception("Unexpected error sending admin recharge notification for recharge %s: %s", recharge.id, exc)
-
-    # 2. Send customer notification (if customer has email)
-    if customer.email:
-        try:
-            email_service.send_customer_recharge_received(
-                customer_email=customer.email,
-                customer_name=customer.full_name,
-                amount=amount,
-                kopokopo_ref=kopokopo_ref,
-                mpesa_receipt=mpesa_receipt,
-                confirmed_at=confirmed_at,
-            )
-            logger.info("Customer recharge received notification email sent for recharge %s", recharge.id)
-        except ResendEmailError as exc:
-            logger.error("Failed to send customer recharge notification for recharge %s: %s", recharge.id, exc)
-        except Exception as exc:
-            logger.exception("Unexpected error sending customer recharge notification for recharge %s: %s", recharge.id, exc)
 
 
 @kopokopo_webhook_bp.route('/test', methods=['POST'])
@@ -443,6 +409,13 @@ def test_webhook():
     service = get_kopokopo_payment_service()
     try:
         event = service.parse_webhook_event(payload)
+        payment = event.get('payment')
+        attempt = (
+            KopokopoPayment.query.filter_by(payment_id=payment.payment_id).first()
+            if payment else None
+        )
+        if attempt and attempt.order_id is None and attempt.reference.startswith('recharge_'):
+            event['payment'] = service.get_payment_status(payment.payment_id)
         _process_webhook_event(event)
     except Exception as exc:
         logger.exception("Test webhook error: %s", exc)

@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -38,7 +38,8 @@ import app.routes.orders as order_routes
 import app.routes.products as product_routes
 from app.config import Config, _normalize_database_url, _postgres_engine_options
 import app.config as app_config
-from app.payments.kopokopo.models import KopokopoPayment
+from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
+from app.payments.kopokopo.service import PaymentStatus
 from app.extensions import db
 from app.models import (
     AdminSetting,
@@ -498,7 +499,7 @@ def test_admin_login_requires_valid_credentials():
     assert 'token' in payload
 
 
-def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
+def test_admin_approval_route_cannot_credit_recharges(monkeypatch):
     app = create_app()
     client = app.test_client()
     headers = _authorized_admin_headers(client, monkeypatch)
@@ -535,16 +536,244 @@ def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
 
     url = f'/api/wallet/admin/recharges/{recharge_id}/approve'
     approved = client.post(url, headers=headers, json={'admin_note': 'Verified', 'confirm_receipt': True})
-    repeated = client.post(url, headers=headers, json={'admin_note': 'Verified again', 'confirm_receipt': True})
 
-    assert approved.status_code == 200
-    assert repeated.status_code == 400
+    assert approved.status_code == 410
     with app.app_context():
         wallet = db.session.get(WalletAccount, wallet_id)
-        assert wallet.balance == 75
-        assert wallet.total_deposited == 75
+        assert wallet.balance == 25
+        assert wallet.total_deposited == 25
+        assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == 0
+        assert db.session.get(RechargeRequest, recharge_id).status == 'awaiting_verification'
+
+
+def test_customer_status_poll_automatically_credits_verified_payment(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    customer_token = 'customer-auto-recharge-token'
+    with app.app_context():
+        customer = Customer(
+            full_name='Customer Recharge Poll',
+            phone='254700000040',
+            auth_token=customer_token,
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=27.35,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            payment_id='customer-poll-payment-1',
+            reference=recharge.payment_reference,
+            amount=2735,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+            payment_metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+        )
+        db.session.add(payment)
+        db.session.commit()
+        recharge_id = recharge.id
+        provider_status = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=2735,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id, 'receipt_number': 'POLL-RECEIPT'},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+    monkeypatch.setattr(
+        'app.routes.wallet.get_kopokopo_payment_service',
+        lambda: SimpleNamespace(get_payment_status=lambda payment_id: provider_status),
+    )
+    headers = {'Authorization': f'Bearer {customer_token}'}
+    first = client.get(f'/api/wallet/recharge/{recharge_id}/status', headers=headers)
+    second = client.get(f'/api/wallet/recharge/{recharge_id}/status', headers=headers)
+
+    assert first.status_code == second.status_code == 200
+    assert first.get_json()['recharge']['status'] == 'approved'
+    assert first.get_json()['payment']['status'] == 'completed'
+    assert first.get_json()['wallet']['balance'] == 27.35
+    with app.app_context():
+        wallet = WalletAccount.query.filter_by(customer_id=customer.id).one()
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        assert recharge.provider_receipt_number == 'POLL-RECEIPT'
+        assert wallet.balance == 27.35
+        assert WalletTransaction.query.filter_by(
+            reference_id=str(recharge_id),
+            transaction_type='recharge_approved',
+        ).count() == 1
+
+
+def test_successful_webhook_is_audited_and_duplicate_does_not_double_credit(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        customer = Customer(full_name='Webhook Auto Customer', phone='254700000041')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=40,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            payment_id='webhook-auto-payment-1',
+            reference=recharge.payment_reference,
+            amount=4000,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+            payment_metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+        )
+        db.session.add(payment)
+        db.session.commit()
+        recharge_id = recharge.id
+        callback_payment = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='processing',
+            amount=4000,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+        provider_payment = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=4000,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id, 'receipt_number': 'WEBHOOK-RECEIPT'},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+    provider = SimpleNamespace(
+        verify_webhook_signature=lambda raw, signature: True,
+        parse_webhook_event=lambda payload: {
+            'event_type': 'incoming_payment',
+            'event_id': payload['id'],
+            'payment': callback_payment,
+        },
+        get_payment_status=lambda payment_id: provider_payment,
+    )
+    monkeypatch.setattr(
+        'app.payments.kopokopo.webhook.get_kopokopo_payment_service',
+        lambda: provider,
+    )
+    payload = {'id': 'webhook-auto-event-1', 'topic': 'incoming_payment'}
+    first = client.post('/api/payments/kopokopo/webhook', json=payload, headers={
+        'X-KopoKopo-Signature': 'test-signature',
+    })
+    duplicate = client.post('/api/payments/kopokopo/webhook', json=payload, headers={
+        'X-KopoKopo-Signature': 'test-signature',
+    })
+
+    assert first.status_code == 200
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()['status'] == 'duplicate'
+    admin_headers = _authorized_admin_headers(client, monkeypatch)
+    dashboard = client.get(
+        '/api/wallet/admin/recharges?search=webhook-auto-payment-1',
+        headers=admin_headers,
+    )
+    assert dashboard.status_code == 200
+    dashboard_recharge = dashboard.get_json()['recharges'][0]
+    assert dashboard_recharge['payment_status'] == 'completed'
+    assert dashboard_recharge['recharge_status'] == 'approved'
+    assert dashboard_recharge['wallet_credit_status'] == 'completed'
+    assert dashboard_recharge['transaction_reference'] == 'webhook-auto-payment-1'
+    with app.app_context():
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).one()
+        webhook_event = KopokopoWebhookEvent.query.filter_by(event_id='webhook-auto-event-1').one()
+        assert recharge.status == 'approved'
+        assert wallet.balance == 40
         assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == 1
-        assert db.session.get(RechargeRequest, recharge_id).status == 'verified_and_credited'
+        assert webhook_event.processed is True
+        assert webhook_event.processing_error is None
+
+
+def test_webhook_returns_retryable_error_when_recharge_attempt_is_not_persisted(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        customer = Customer(full_name='Webhook Retry Customer', phone='254700000042')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=15,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        db.session.commit()
+        recharge_id = recharge.id
+        callback_payment = PaymentStatus(
+            payment_id='not-yet-persisted-payment',
+            status='completed',
+            amount=1500,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+    provider = SimpleNamespace(
+        verify_webhook_signature=lambda raw, signature: True,
+        parse_webhook_event=lambda payload: {
+            'event_type': 'incoming_payment',
+            'event_id': payload['id'],
+            'payment': callback_payment,
+        },
+        get_payment_status=lambda payment_id: pytest.fail('Unknown attempts should not be queried.'),
+    )
+    monkeypatch.setattr(
+        'app.payments.kopokopo.webhook.get_kopokopo_payment_service',
+        lambda: provider,
+    )
+    response = client.post(
+        '/api/payments/kopokopo/webhook',
+        json={'id': 'webhook-retry-event', 'topic': 'incoming_payment'},
+        headers={'X-KopoKopo-Signature': 'test-signature'},
+    )
+
+    assert response.status_code == 503
+    with app.app_context():
+        webhook_event = KopokopoWebhookEvent.query.filter_by(event_id='webhook-retry-event').one()
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        assert webhook_event.processed is False
+        assert webhook_event.processing_error
+        assert recharge.status == 'pending'
 
 
 def test_pending_and_failed_recharges_cannot_be_approved(monkeypatch):
@@ -587,7 +816,7 @@ def test_pending_and_failed_recharges_cannot_be_approved(monkeypatch):
         for recharge_id in recharge_ids
     ]
 
-    assert [response.status_code for response in responses] == [400, 400]
+    assert [response.status_code for response in responses] == [410, 410]
     with app.app_context():
         assert db.session.get(WalletAccount, wallet_id).balance == 10
         assert WalletTransaction.query.count() == 0
@@ -709,7 +938,7 @@ def test_admin_recharge_dashboard_returns_separate_verified_statuses(monkeypatch
     assert len(result) == 1
     assert result[0]['payment_status'] == 'completed'
     assert result[0]['payment_verified'] is True
-    assert result[0]['approval_status'] == 'awaiting_approval'
+    assert result[0]['approval_status'] == 'pending'
     assert result[0]['provider_receipt_number'] == 'receipt-dashboard-test'
 
 

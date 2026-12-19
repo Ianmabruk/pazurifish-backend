@@ -4,7 +4,6 @@ import secrets
 
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import func
-from sqlalchemy import update
 
 from app.extensions import db
 from app.models import (
@@ -32,6 +31,7 @@ from app.loyalty_redemptions import customer_from_request
 from app.routes.auth import get_authenticated_admin
 from app.phone_numbers import normalize_kenyan_phone
 from app.email_service import get_resend_service, ResendEmailError
+from app.wallet_recharges import RechargeVerificationError, process_verified_recharge
 from app.pin_security import hash_pin
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -56,17 +56,35 @@ def _serialize_recharges(recharges):
     ).order_by(KopokopoPayment.updated_at.desc()).all() if references else []
     payments_by_reference = {}
     for payment in payments:
-        payments_by_reference.setdefault(payment.reference, payment)
+        payments_by_reference.setdefault(payment.reference, []).append(payment)
 
     serialized = []
     for recharge in recharges:
-        payment = payments_by_reference.get(recharge.payment_reference)
+        matching_payments = payments_by_reference.get(recharge.payment_reference, [])
+        payment = next(
+            (item for item in matching_payments if item.payment_id == recharge.provider_transaction_ref),
+            matching_payments[0] if matching_payments else None,
+        )
         item = recharge.to_dict()
         wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).first()
+        credited_entry = WalletTransaction.query.filter(
+            WalletTransaction.reference_type == 'recharge',
+            WalletTransaction.reference_id == str(recharge.id),
+            WalletTransaction.transaction_type.in_(['recharge_approved', 'recharge_verified']),
+            WalletTransaction.status.in_(['completed', 'successful']),
+        ).first()
+        recharge_status = (
+            'approved' if recharge.status in {'approved', 'verified_and_credited'}
+            else 'failed' if recharge.status in {'failed', 'cancelled', 'expired', 'payment_mismatch', 'rejected'}
+            else 'pending'
+        )
         item.update({
             'payment_provider': 'Kopo Kopo' if recharge.payment_method == 'M-Pesa' else None,
             'payment_status': payment.status if payment else 'not_initiated',
             'payment_id': payment.payment_id if payment else None,
+            'verified_amount': round(payment.amount / 100, 2) if payment and payment.status == 'completed' else None,
+            'recharge_status': recharge_status,
+            'wallet_credit_status': 'completed' if credited_entry else 'pending',
             'payment_verified': bool(
                 payment
                 and payment.status == 'completed'
@@ -414,6 +432,7 @@ def initiate_mpesa_recharge():
             metadata={
                 'customer_name': customer.full_name,
                 'recharge_id': recharge.id,
+                'customer_id': customer.id,
                 'notes': 'Pazuri Fish wallet recharge',
             },
             idempotency_key=f'pazuri-wallet-recharge-{recharge.id}',
@@ -426,7 +445,7 @@ def initiate_mpesa_recharge():
             phone_number=normalized_phone,
             till_number=service.config.till_number,
             status='pending',
-            payment_metadata={'recharge_id': recharge.id},
+            payment_metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
             request_id=response.request_id,
         )
         db.session.add(payment)
@@ -454,50 +473,6 @@ def initiate_mpesa_recharge():
         }), 202
 
 
-def _credit_completed_recharge(recharge):
-    if recharge.status != 'pending':
-        return
-
-    now = datetime.utcnow()
-    claimed = db.session.execute(
-        update(RechargeRequest)
-        .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
-        .values(status='approved', approved_at=now, updated_at=now)
-    )
-    if claimed.rowcount != 1:
-        db.session.rollback()
-        return
-    db.session.refresh(recharge)
-
-    wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).with_for_update().first()
-    if not wallet:
-        wallet = WalletAccount(customer_id=recharge.customer_id, balance=0.0, total_deposited=0.0, total_spent=0.0)
-        db.session.add(wallet)
-        db.session.flush()
-
-    wallet.balance += recharge.amount
-    wallet.total_deposited += recharge.amount
-    wallet.updated_at = now
-
-    existing = WalletTransaction.query.filter_by(
-        account_id=wallet.id,
-        reference_type='recharge',
-        reference_id=str(recharge.id),
-    ).first()
-    if not existing:
-        db.session.add(WalletTransaction(
-            account_id=wallet.id,
-            transaction_type='recharge_approved',
-            amount=recharge.amount,
-            balance_after=wallet.balance,
-            reference_type='recharge',
-            reference_id=str(recharge.id),
-            description=f'M-Pesa recharge confirmed: {recharge.payment_reference}',
-            status='completed',
-        ))
-    db.session.commit()
-
-
 @wallet_bp.get('/recharge/<int:recharge_id>/status')
 def get_mpesa_recharge_status(recharge_id):
     customer = customer_from_request()
@@ -508,35 +483,73 @@ def get_mpesa_recharge_status(recharge_id):
     if not recharge:
         return jsonify({'error': 'Recharge request not found.'}), 404
 
-    payment = KopokopoPayment.query.filter_by(reference=recharge.payment_reference).first()
-    if payment:
+    payment_query = KopokopoPayment.query.filter_by(reference=recharge.payment_reference)
+    payment = (
+        payment_query.filter_by(payment_id=recharge.provider_transaction_ref).first()
+        if recharge.provider_transaction_ref
+        else payment_query.order_by(KopokopoPayment.created_at.desc()).first()
+    )
+    credited_now = False
+    if payment and recharge.status not in {'approved', 'verified_and_credited', 'failed', 'cancelled', 'expired', 'rejected'}:
         try:
             status = get_kopokopo_payment_service().get_payment_status(payment.payment_id)
-            payment.status = status.status
-            payment.amount = status.amount
-            payment.currency = status.currency or ''
-            payment.updated_at = datetime.utcnow()
             if status.status == 'completed':
-                payment.completed_at = datetime.utcnow()
-                if recharge.status == 'pending':
-                    if payment_amount_matches_order(status, recharge.amount):
-                        recharge.status = 'awaiting_verification'
-                        recharge.verification_source = 'kopokopo_polling'
-                        recharge.provider_transaction_ref = payment.payment_id
-                        recharge.provider_receipt_number = status.metadata.get('receipt_number') if status.metadata else None
+                try:
+                    recharge, wallet, credited_now = process_verified_recharge(
+                        status,
+                        source='kopokopo_customer_polling',
+                    )
+                    payment = KopokopoPayment.query.filter_by(payment_id=status.payment_id).one()
+                except RechargeVerificationError:
+                    db.session.rollback()
+                    payment = KopokopoPayment.query.filter_by(payment_id=status.payment_id).first()
+                    if payment:
+                        payment.status = status.status
+                        payment.amount = status.amount
+                        payment.currency = status.currency
+                        payment.phone_number = status.phone_number or payment.phone_number
+                        payment.payment_metadata = status.metadata or payment.payment_metadata
+                        payment.completed_at = status.completed_at or datetime.utcnow()
+                        payment.updated_at = datetime.utcnow()
+                    recharge = RechargeRequest.query.filter_by(id=recharge_id, customer_id=customer.id).first()
+                    if recharge and recharge.status in {'pending', 'awaiting_verification'}:
+                        recharge.status = 'failed'
+                        recharge.verification_source = 'kopokopo_customer_polling'
+                        recharge.provider_transaction_ref = status.payment_id
+                        recharge.provider_receipt_number = (status.metadata or {}).get('receipt_number')
                         recharge.updated_at = datetime.utcnow()
-                    else:
-                        recharge.status = 'payment_mismatch'
-                        recharge.updated_at = datetime.utcnow()
+                    db.session.commit()
             elif status.status in ('failed', 'cancelled', 'expired'):
-                if recharge.status == 'pending':
-                    recharge.status = status.status
-                    recharge.updated_at = datetime.utcnow()
+                payment.status = status.status
+                payment.amount = status.amount
+                payment.currency = status.currency or payment.currency
+                payment.failure_reason = status.failure_reason
+                payment.updated_at = datetime.utcnow()
+                recharge.status = 'failed'
+                recharge.verification_source = 'kopokopo_customer_polling'
+                recharge.updated_at = datetime.utcnow()
+                db.session.commit()
+            else:
+                payment.status = status.status
+                payment.amount = status.amount
+                payment.currency = status.currency or payment.currency
+                payment.phone_number = status.phone_number or payment.phone_number
+                payment.payment_metadata = status.metadata or payment.payment_metadata
+                payment.updated_at = datetime.utcnow()
+                db.session.commit()
         except (KopokopoValidationError, KopokopoAuthenticationError, KopokopoAPIError):
             db.session.rollback()
+            return jsonify({'error': 'Unable to verify payment status with KopoKopo. Please retry.'}), 503
 
     wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
-    db.session.commit()
+    if credited_now and payment and wallet:
+        _send_wallet_credited_email(
+            customer=customer,
+            recharge=recharge,
+            wallet=wallet,
+            kopokopo_payment=payment,
+            verified_at=recharge.approved_at or datetime.utcnow(),
+        )
     return jsonify({
         'recharge': recharge.to_dict(),
         'payment': {
@@ -574,28 +587,26 @@ def resend_mpesa_recharge(recharge_id):
             phone_number=normalize_kenyan_phone(customer.phone),
             reference=recharge.payment_reference,
             callback_url=callback_url,
-            metadata={'customer_name': customer.full_name, 'recharge_id': recharge.id, 'notes': 'Pazuri Fish wallet recharge'},
+            metadata={
+                'customer_name': customer.full_name,
+                'recharge_id': recharge.id,
+                'customer_id': customer.id,
+                'notes': 'Pazuri Fish wallet recharge',
+            },
             idempotency_key=f'pazuri-wallet-recharge-{recharge.id}-resend-{datetime.utcnow().timestamp():.0f}',
         )
-        payment = KopokopoPayment.query.filter_by(reference=recharge.payment_reference).first()
-        if payment:
-            payment.payment_id = response.payment_id
-            payment.status = 'pending'
-            payment.request_id = response.request_id
-            payment.updated_at = datetime.utcnow()
-        else:
-            payment = KopokopoPayment(
-                payment_id=response.payment_id,
-                reference=recharge.payment_reference,
-                order_id=None,
-                amount=int(round(recharge.amount * 100)),
-                phone_number=normalize_kenyan_phone(customer.phone),
-                till_number=service.config.till_number,
-                status='pending',
-                payment_metadata={'recharge_id': recharge.id},
-                request_id=response.request_id,
-            )
-            db.session.add(payment)
+        payment = KopokopoPayment(
+            payment_id=response.payment_id,
+            reference=recharge.payment_reference,
+            order_id=None,
+            amount=int(round(recharge.amount * 100)),
+            phone_number=normalize_kenyan_phone(customer.phone),
+            till_number=service.config.till_number,
+            status='pending',
+            payment_metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+            request_id=response.request_id,
+        )
+        db.session.add(payment)
         db.session.commit()
         return jsonify({
             'recharge': recharge.to_dict(),
@@ -653,7 +664,7 @@ def admin_list_recharges():
         elif status in {'successful', 'awaiting_approval'}:
             query = query.filter(RechargeRequest.status == 'awaiting_verification')
         elif status in {'failed', 'failure'}:
-            query = query.filter(RechargeRequest.status.in_(['failed', 'cancelled', 'expired', 'payment_mismatch']))
+            query = query.filter(RechargeRequest.status.in_(['failed', 'cancelled', 'expired', 'payment_mismatch', 'rejected']))
         elif status in {'pending', 'pending_verification'}:
             query = query.filter(RechargeRequest.status == 'pending')
         else:
@@ -684,112 +695,10 @@ def admin_list_recharges():
 @wallet_bp.post('/admin/recharges/<int:recharge_id>/verify')
 @wallet_bp.post('/admin/recharges/<int:recharge_id>/approve')
 def admin_verify_recharge(recharge_id):
-    """
-    Verify a wallet recharge deposit that has been confirmed by Kopo Kopo.
-    This endpoint is used by administrators to credit the customer's wallet
-    after manually verifying the payment was received.
-    
-    The recharge must be in 'awaiting_verification' status (set by webhook).
-    """
     admin = require_admin()
     if not admin:
         return jsonify({'error': 'Unauthorized'}), 401
-
-    payload = request.get_json(silent=True) or {}
-    admin_note = str(payload.get('admin_note', '')).strip()
-    if payload.get('confirm_receipt') is not True:
-        return jsonify({'error': 'Confirm the top-up payment was received before verifying it.'}), 400
-
-    recharge = RechargeRequest.query.get_or_404(recharge_id)
-    if recharge.status != 'awaiting_verification':
-        return jsonify({'error': 'This recharge request is not awaiting verification.'}), 400
-
-    # Verify the Kopo Kopo payment record exists and is completed
-    kopokopo_payment = KopokopoPayment.query.filter_by(reference=recharge.payment_reference).first()
-    if not kopokopo_payment:
-        return jsonify({'error': 'No Kopo Kopo payment record found for this recharge.'}), 400
-    if kopokopo_payment.status != 'completed':
-        return jsonify({'error': 'Kopo Kopo payment is not completed. Cannot verify.'}), 400
-    if not payment_amount_matches_order(kopokopo_payment, recharge.amount):
-        return jsonify({'error': 'Kopo Kopo payment amount or currency does not match this recharge.'}), 400
-
-    now = datetime.utcnow()
-    claimed = db.session.execute(
-        update(RechargeRequest)
-        .where(
-            RechargeRequest.id == recharge_id,
-            RechargeRequest.status == 'awaiting_verification',
-        )
-        .values(
-            status='verified_and_credited',
-            admin_note=admin_note,
-            approved_by=admin.id,
-            approved_at=now,
-            updated_at=now,
-        )
-    )
-    if claimed.rowcount != 1:
-        db.session.rollback()
-        return jsonify({'error': 'This recharge request has already been processed.'}), 400
-    db.session.refresh(recharge)
-
-    customer = Customer.query.get(recharge.customer_id)
-    if not customer:
-        db.session.rollback()
-        return jsonify({'error': 'Customer not found.'}), 404
-
-    wallet = WalletAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
-    if not wallet:
-        wallet = WalletAccount(customer_id=customer.id, balance=0.0, total_deposited=0.0, total_spent=0.0)
-        db.session.add(wallet)
-        db.session.flush()
-
-    wallet.balance += recharge.amount
-    wallet.total_deposited += recharge.amount
-    wallet.updated_at = now
-    wallet_balance_before = round(wallet.balance - recharge.amount, 2)
-
-    # Check for duplicate wallet transaction
-    existing = WalletTransaction.query.filter_by(
-        account_id=wallet.id,
-        reference_type='recharge',
-        reference_id=str(recharge.id),
-        transaction_type='recharge_verified',
-    ).first()
-    if not existing:
-        wallet_tx = WalletTransaction(
-            account_id=wallet.id,
-            transaction_type='recharge_verified',
-            amount=recharge.amount,
-            balance_before=wallet_balance_before,
-            balance_after=wallet.balance,
-            reference_type='recharge',
-            reference_id=str(recharge.id),
-            description=f'Recharge verified and credited: {recharge.payment_reference} (Kopo Kopo: {kopokopo_payment.payment_id})',
-            status='completed',
-            admin_id=admin.id,
-        )
-        db.session.add(wallet_tx)
-    else:
-        # Transaction already exists - this prevents duplicate credits
-        current_app.logger.warning("Duplicate verification attempt for recharge %s - wallet transaction already exists", recharge_id)
-        db.session.rollback()
-        return jsonify({'error': 'This recharge has already been verified and credited.'}), 409
-
-    db.session.commit()
-
-    current_app.logger.info("Admin %s verified recharge %s for customer %s, amount %s", admin.id, recharge_id, customer.id, recharge.amount)
-
-    # Send customer notification email (wallet credited)
-    _send_wallet_credited_email(
-        customer=customer,
-        recharge=recharge,
-        wallet=wallet,
-        kopokopo_payment=kopokopo_payment,
-        verified_at=now,
-    )
-
-    return jsonify({'recharge': recharge.to_dict(), 'wallet': wallet.to_dict()})
+    return jsonify({'error': 'Recharge approvals are automatic after KopoKopo payment verification.'}), 410
 
 
 @wallet_bp.post('/admin/recharges/<int:recharge_id>/reject')
@@ -797,36 +706,7 @@ def admin_reject_recharge(recharge_id):
     admin = require_admin()
     if not admin:
         return jsonify({'error': 'Unauthorized'}), 401
-
-    payload = request.get_json(silent=True) or {}
-    admin_note = str(payload.get('admin_note', '')).strip()
-
-    recharge = RechargeRequest.query.get_or_404(recharge_id)
-    if recharge.status not in ('pending', 'awaiting_verification', 'payment_mismatch'):
-        return jsonify({'error': 'This recharge request has already been processed.'}), 400
-
-    now = datetime.utcnow()
-    claimed = db.session.execute(
-        update(RechargeRequest)
-        .where(
-            RechargeRequest.id == recharge_id,
-            RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch']),
-        )
-        .values(
-            status='rejected',
-            admin_note=admin_note,
-            rejected_by=admin.id,
-            rejected_at=now,
-            updated_at=now,
-        )
-    )
-    if claimed.rowcount != 1:
-        db.session.rollback()
-        return jsonify({'error': 'This recharge request has already been processed.'}), 400
-    db.session.refresh(recharge)
-    db.session.commit()
-
-    return jsonify({'recharge': recharge.to_dict()})
+    return jsonify({'error': 'Recharge outcomes are determined automatically from provider verification.'}), 410
 
 
 @wallet_bp.get('/admin/wallets')
@@ -1074,7 +954,7 @@ def _send_wallet_credited_email(
     verified_at: datetime,
 ) -> None:
     """
-    Send email notification to customer when wallet is credited after admin verification.
+    Send email notification after a verified recharge credits the wallet.
 
     Email failures are logged but don't affect the financial transaction.
     """

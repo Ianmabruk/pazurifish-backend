@@ -6,15 +6,12 @@ without relying on webhook delivery.
 """
 
 import logging
-import os
 import threading
 import time
 from datetime import datetime, timedelta
 from typing import List, Optional
 
 from flask import current_app
-from sqlalchemy import update
-
 from app import db
 from app.models import Order, Customer, LoyaltyAccount, LoyaltyTransaction, RechargeRequest
 from app.payments.kopokopo.models import KopokopoPayment
@@ -24,9 +21,9 @@ from app.payments.kopokopo.service import (
     payment_amount_matches_order,
 )
 from app.payments.kopokopo.exceptions import KopokopoAPIError, KopokopoAuthenticationError
-from app.routes.wallet import calculate_loyalty_points
+from app.routes.wallet import calculate_loyalty_points, _send_wallet_credited_email
 from app.phone_numbers import normalize_kenyan_phone
-from app.email_service import get_resend_service, ResendEmailError
+from app.wallet_recharges import RechargeVerificationError, process_verified_recharge
 
 logger = logging.getLogger(__name__)
 
@@ -207,7 +204,11 @@ class PaymentPollingService:
             return
 
         # Update local payment record
-        self._update_payment_from_status(payment, status)
+        try:
+            self._update_payment_from_status(payment, status)
+        except Exception:
+            db.session.rollback()
+            raise
 
         # Check if we should stop polling this payment
         if status.status in self.TERMINAL_STATUSES:
@@ -216,7 +217,6 @@ class PaymentPollingService:
 
     def _update_payment_from_status(self, payment: KopokopoPayment, status) -> None:
         """Update local payment record from Kopo Kopo status."""
-        previous_status = payment.status
         new_status = status.status
 
         payment.status = new_status
@@ -226,13 +226,60 @@ class PaymentPollingService:
         payment.till_number = status.till_number or payment.till_number
         payment.payment_metadata = status.metadata or payment.payment_metadata
         payment.updated_at = status.updated_at or datetime.utcnow()
-        recharge_notification = None
-
         if status.completed_at:
             payment.completed_at = status.completed_at
 
         if status.failure_reason:
             payment.failure_reason = status.failure_reason
+
+        if not payment.order_id and payment.reference.startswith('recharge_'):
+            if new_status == 'completed':
+                try:
+                    recharge, wallet, credited = process_verified_recharge(
+                        status,
+                        source='kopokopo_background_polling',
+                    )
+                except RechargeVerificationError as exc:
+                    db.session.rollback()
+                    payment = KopokopoPayment.query.filter_by(payment_id=status.payment_id).first()
+                    recharge = RechargeRequest.query.filter_by(payment_reference=payment.reference).first()
+                    if payment:
+                        payment.status = status.status
+                        payment.amount = status.amount
+                        payment.currency = status.currency or payment.currency
+                        payment.phone_number = status.phone_number or payment.phone_number
+                        payment.payment_metadata = status.metadata or payment.payment_metadata
+                        payment.failure_reason = str(exc)
+                        payment.completed_at = status.completed_at or datetime.utcnow()
+                        payment.updated_at = datetime.utcnow()
+                    if recharge and recharge.status in {'pending', 'awaiting_verification'}:
+                        recharge.status = 'failed'
+                        recharge.verification_source = 'kopokopo_background_polling'
+                        recharge.provider_transaction_ref = status.payment_id
+                        recharge.provider_receipt_number = (status.metadata or {}).get('receipt_number')
+                        recharge.updated_at = datetime.utcnow()
+                    db.session.commit()
+                    logger.error("Recharge payment %s failed verification: %s", status.payment_id, exc)
+                    return
+
+                if credited:
+                    local_payment = KopokopoPayment.query.filter_by(payment_id=status.payment_id).one()
+                    _send_wallet_credited_email(
+                        customer=recharge.customer,
+                        recharge=recharge,
+                        wallet=wallet,
+                        kopokopo_payment=local_payment,
+                        verified_at=recharge.approved_at or datetime.utcnow(),
+                    )
+                return
+
+            recharge = RechargeRequest.query.filter_by(payment_reference=payment.reference).with_for_update().first()
+            if recharge and new_status in ('failed', 'cancelled', 'expired') and recharge.status in {'pending', 'awaiting_verification'}:
+                recharge.status = 'failed'
+                recharge.verification_source = 'kopokopo_background_polling'
+                recharge.updated_at = datetime.utcnow()
+            db.session.commit()
+            return
 
         # Update order payment status if this is a terminal status
         if new_status in self.TERMINAL_STATUSES and payment.order_id:
@@ -296,75 +343,12 @@ class PaymentPollingService:
                                     db.session.add(loyalty_tx)
                                     logger.info("Awarded %d loyalty points to customer %s for order %s via polling", points_earned, customer.id, order.id)
 
-        # Handle recharge payments (where order_id is None)
-        elif new_status in self.TERMINAL_STATUSES and not payment.order_id:
-            # This is a wallet recharge payment
-            if new_status == 'completed':
-                # Find the recharge request by reference
-                if payment.reference and payment.reference.startswith('recharge_'):
-                    try:
-                        recharge_id = int(payment.reference.split('_', 1)[1])
-                    except (IndexError, ValueError):
-                        logger.warning("Invalid wallet recharge reference in polling: %s", payment.reference)
-                    else:
-                        recharge = RechargeRequest.query.filter_by(id=recharge_id).first()
-                        if recharge and recharge.status == 'pending':
-                            now = datetime.utcnow()
-                            payment_matches_recharge = payment_amount_matches_order(status, recharge.amount)
-                            claimed = db.session.execute(
-                                update(RechargeRequest)
-                                .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
-                                .values(
-                                    status='awaiting_verification' if payment_matches_recharge else 'payment_mismatch',
-                                    verification_source='kopokopo_polling',
-                                    provider_transaction_ref=payment.payment_id,
-                                    provider_receipt_number=status.metadata.get('receipt_number') if status.metadata else None,
-                                    updated_at=now
-                                )
-                            )
-                            if claimed.rowcount == 1:
-                                db.session.refresh(recharge)
-                                payment.completed_at = now
-                                if payment_matches_recharge:
-                                    logger.info("Recharge %s set to awaiting_verification via polling", recharge_id)
-                                    recharge_notification = (recharge, now)
-                                else:
-                                    logger.error(
-                                        "Kopo Kopo payment amount or currency mismatch for recharge %s; "
-                                        "requiring manual investigation",
-                                        recharge_id,
-                                    )
-            elif new_status in ('failed', 'cancelled', 'expired'):
-                if payment.reference and payment.reference.startswith('recharge_'):
-                    try:
-                        recharge_id = int(payment.reference.split('_', 1)[1])
-                    except (IndexError, ValueError):
-                        logger.warning("Invalid wallet recharge reference in polling: %s", payment.reference)
-                    else:
-                        db.session.execute(
-                            update(RechargeRequest)
-                            .where(
-                                RechargeRequest.id == recharge_id,
-                                RechargeRequest.status == 'pending',
-                            )
-                            .values(status=new_status, updated_at=datetime.utcnow())
-                        )
-                        logger.info("Recharge %s set to %s via polling", recharge_id, new_status)
-
         try:
             db.session.commit()
         except Exception:
             logger.exception("Failed to commit payment status update for payment %s", payment.payment_id)
             db.session.rollback()
             return
-
-        if recharge_notification:
-            recharge, confirmed_at = recharge_notification
-            _send_recharge_notification_emails_polling(
-                recharge=recharge,
-                kopokopo_payment=payment,
-                confirmed_at=confirmed_at,
-            )
 
     def _cleanup_payment_tracking(self, payment_id: str) -> None:
         """Clean up tracking data for a completed payment."""
@@ -405,74 +389,6 @@ class PaymentPollingService:
             except Exception as exc:
                 logger.exception("Error in immediate poll for payment %s: %s", payment_id, exc)
                 return False
-
-
-def _send_recharge_notification_emails_polling(
-    recharge: RechargeRequest,
-    kopokopo_payment: KopokopoPayment,
-    confirmed_at: datetime,
-) -> None:
-    """
-    Send email notifications for a completed wallet recharge (from polling).
-
-    Sends:
-    1. Admin notification (awaiting verification)
-    2. Customer notification (payment received, awaiting verification)
-
-    Email failures are logged but don't affect the financial transaction.
-    """
-    try:
-        email_service = get_resend_service()
-    except ResendEmailError as exc:
-        logger.warning("Resend email service not configured: %s", exc)
-        return
-
-    customer = recharge.customer
-    if not customer:
-        logger.warning("Cannot send recharge emails: customer not found for recharge %s", recharge.id)
-        return
-
-    # Prepare common data
-    amount = float(recharge.amount or 0)
-    kopokopo_ref = kopokopo_payment.payment_id
-    mpesa_receipt = kopokopo_payment.payment_metadata.get('receipt_number') if kopokopo_payment.payment_metadata else None
-
-    # 1. Send admin notification
-    admin_email = os.getenv('RECHARGE_ADMIN_EMAIL', '').strip()
-    if admin_email:
-        try:
-            email_service.send_admin_recharge_notification(
-                admin_email=admin_email,
-                customer_name=customer.full_name,
-                customer_email=customer.email,
-                customer_phone=customer.phone,
-                amount=amount,
-                kopokopo_ref=kopokopo_ref,
-                mpesa_receipt=mpesa_receipt,
-                confirmed_at=confirmed_at,
-            )
-            logger.info("Admin recharge notification email sent for recharge %s (polling)", recharge.id)
-        except ResendEmailError as exc:
-            logger.error("Failed to send admin recharge notification for recharge %s (polling): %s", recharge.id, exc)
-        except Exception as exc:
-            logger.exception("Unexpected error sending admin recharge notification for recharge %s (polling): %s", recharge.id, exc)
-
-    # 2. Send customer notification (if customer has email)
-    if customer.email:
-        try:
-            email_service.send_customer_recharge_received(
-                customer_email=customer.email,
-                customer_name=customer.full_name,
-                amount=amount,
-                kopokopo_ref=kopokopo_ref,
-                mpesa_receipt=mpesa_receipt,
-                confirmed_at=confirmed_at,
-            )
-            logger.info("Customer recharge received notification email sent for recharge %s (polling)", recharge.id)
-        except ResendEmailError as exc:
-            logger.error("Failed to send customer recharge notification for recharge %s (polling): %s", recharge.id, exc)
-        except Exception as exc:
-            logger.exception("Unexpected error sending customer recharge notification for recharge %s (polling): %s", recharge.id, exc)
 
 
 # Global polling service instance

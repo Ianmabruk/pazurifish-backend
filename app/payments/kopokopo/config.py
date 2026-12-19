@@ -24,7 +24,7 @@ class KopokopoConfig:
     client_id: str
     client_secret: str
 
-    # Kopo Kopo API key used to verify webhook signatures
+    # Legacy deployment credential; webhook signatures use the OAuth client secret.
     api_key: str
 
     # User agent for API requests
@@ -90,7 +90,7 @@ def get_kopokopo_config() -> KopokopoConfig:
     - KOPOKOPO_BASE_URL: Base API URL (e.g., https://sandbox.kopokopo.com)
     - KOPOKOPO_CLIENT_ID: Application client ID
     - KOPOKOPO_CLIENT_SECRET: Application client secret
-    - KOPOKOPO_API_KEY: API key used to verify webhook signatures
+    - KOPOKOPO_API_KEY: Existing deployment credential retained for compatibility
     - KOPOKOPO_TOKEN_URL: OAuth token URL
 
     Optional environment variables:

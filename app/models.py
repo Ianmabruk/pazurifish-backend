@@ -1213,7 +1213,7 @@ class RechargeRequest(db.Model):
             'verified_and_credited': 'approved',
             'approved': 'approved',
             'rejected': 'rejected',
-        }.get(self.status, 'awaiting_approval')
+        }.get(self.status, 'pending')
         return {
             'id': self.id,
             'customer_id': self.customer_id,

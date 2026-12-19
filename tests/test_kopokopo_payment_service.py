@@ -1,14 +1,17 @@
 import os
+import hashlib
+import hmac
 from datetime import datetime, timedelta
 
 import pytest
 from flask import Flask
+from sqlalchemy import event
 
 os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ.setdefault('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
 
 from app import db
-from app.models import AdminSetting, Customer, Order, RechargeRequest
+from app.models import AdminSetting, Customer, Order, RechargeRequest, WalletAccount, WalletTransaction
 from app.payments.kopokopo import routes as kopokopo_routes
 from app.payments.kopokopo.config import KopokopoConfig
 from app.payments.kopokopo.models import KopokopoPayment
@@ -20,6 +23,7 @@ from app.payments.kopokopo.service import (
     payment_amount_matches_order,
 )
 from app.payments.kopokopo.webhook import _process_webhook_event
+from app.wallet_recharges import RechargeVerificationError, process_verified_recharge
 
 
 def make_config():
@@ -117,6 +121,24 @@ def test_success_status_converts_kes_amount_to_minor_units():
     assert status.reference == 'order_44'
     assert payment_amount_matches_order(status, 123.45)
     assert not payment_amount_matches_order(status, 123.46)
+
+
+def test_webhook_signature_uses_kopokopo_oauth_client_secret():
+    service = KopokopoPaymentService(client=StubClient(), config=make_config())
+    payload = b'{"id":"event-test"}'
+    client_secret_signature = hmac.new(
+        b'test-client-secret',
+        payload,
+        hashlib.sha256,
+    ).hexdigest()
+    legacy_api_key_signature = hmac.new(
+        b'test-api-key',
+        payload,
+        hashlib.sha256,
+    ).hexdigest()
+
+    assert service.verify_webhook_signature(payload, client_secret_signature)
+    assert not service.verify_webhook_signature(payload, legacy_api_key_signature)
 
 
 @pytest.fixture
@@ -284,19 +306,14 @@ def test_webhook_amount_mismatch_does_not_mark_order_paid(payment_client):
 
 @pytest.mark.parametrize(
     ('reported_amount', 'expected_recharge_status'),
-    [(5000, 'awaiting_verification'), (4999, 'payment_mismatch')],
+    [(5000, 'approved'), (4999, 'failed')],
 )
 def test_polling_commits_only_verified_recharge_amounts(
     payment_client,
-    monkeypatch,
     reported_amount,
     expected_recharge_status,
 ):
     app, _, _ = payment_client
-    monkeypatch.setattr(
-        'app.payments.kopokopo.polling._send_recharge_notification_emails_polling',
-        lambda **kwargs: None,
-    )
     with app.app_context():
         customer = Customer(full_name='Recharge Customer', phone='+254712345679')
         db.session.add(customer)
@@ -342,25 +359,27 @@ def test_polling_commits_only_verified_recharge_amounts(
 
         recharge = db.session.get(RechargeRequest, recharge_id)
         assert recharge.status == expected_recharge_status
-        assert recharge.provider_receipt_number == 'receipt-test'
+        if expected_recharge_status == 'approved':
+            assert recharge.provider_receipt_number == 'receipt-test'
+            wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).one()
+            assert wallet.balance == 50
+            assert wallet.total_deposited == 50
+            assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == 1
+        else:
+            assert WalletAccount.query.filter_by(customer_id=recharge.customer_id).first() is None
         assert KopokopoPayment.query.filter_by(payment_id=payment.payment_id).one().status == 'completed'
 
 
 @pytest.mark.parametrize(
-    ('reported_amount', 'expected_recharge_status'),
-    [(5000, 'awaiting_verification'), (4999, 'payment_mismatch')],
+    ('reported_amount', 'should_credit'),
+    [(5000, True), (4999, False)],
 )
-def test_webhook_awaits_admin_only_for_matching_recharge_payment(
+def test_webhook_automatically_credits_only_exact_verified_recharge_payment(
     payment_client,
-    monkeypatch,
     reported_amount,
-    expected_recharge_status,
+    should_credit,
 ):
     app, _, _ = payment_client
-    monkeypatch.setattr(
-        'app.payments.kopokopo.webhook._send_recharge_notification_emails',
-        lambda **kwargs: None,
-    )
     with app.app_context():
         customer = Customer(full_name='Webhook Recharge Customer', phone='+254712345680')
         db.session.add(customer)
@@ -401,12 +420,129 @@ def test_webhook_awaits_admin_only_for_matching_recharge_payment(
             updated_at=datetime.utcnow(),
             currency='KES',
         )
-        _process_webhook_event({
+        event = {
             'event_type': 'Incoming Payment Request',
             'event_id': f'event-recharge-{reported_amount}',
             'payment': status,
-        })
+        }
+        if should_credit:
+            _process_webhook_event(event)
+        else:
+            with pytest.raises(RechargeVerificationError):
+                _process_webhook_event(event)
         recharge = db.session.get(RechargeRequest, recharge_id)
-        assert recharge.status == expected_recharge_status
-        assert recharge.provider_receipt_number == 'receipt-test'
+        assert recharge.status == ('approved' if should_credit else 'pending')
+        assert recharge.provider_receipt_number == ('receipt-test' if should_credit else None)
         assert recharge.approved_by is None
+        wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).first()
+        assert (wallet.balance if wallet else 0) == (50 if should_credit else 0)
+        assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == int(should_credit)
+
+
+def test_verified_recharge_credit_is_idempotent(payment_client):
+    app, _, _ = payment_client
+    with app.app_context():
+        customer = Customer(full_name='Idempotent Recharge Customer', phone='+254712345681')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            payment_id='payment-idempotent-recharge',
+            id=5,
+            reference=recharge.payment_reference,
+            amount=5000,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+        )
+        db.session.add(payment)
+        db.session.commit()
+        status = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=5000,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+        _, _, first_credit = process_verified_recharge(status, 'test')
+        _, _, duplicate_credit = process_verified_recharge(status, 'test')
+
+        wallet = WalletAccount.query.filter_by(customer_id=customer.id).one()
+        assert first_credit is True
+        assert duplicate_credit is False
+        assert wallet.balance == 50
+        assert wallet.total_deposited == 50
+        assert WalletTransaction.query.filter_by(reference_id=str(recharge.id)).count() == 1
+
+
+def test_failed_wallet_ledger_insert_rolls_back_recharge_credit(payment_client):
+    app, _, _ = payment_client
+    with app.app_context():
+        customer = Customer(full_name='Rollback Recharge Customer', phone='+254712345682')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            id=6,
+            payment_id='payment-rollback-recharge',
+            reference=recharge.payment_reference,
+            amount=5000,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+        )
+        db.session.add(payment)
+        db.session.commit()
+        status = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=5000,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+        def fail_ledger_insert(mapper, connection, ledger_entry):
+            raise RuntimeError('simulated wallet ledger failure')
+
+        event.listen(WalletTransaction, 'before_insert', fail_ledger_insert)
+        try:
+            with pytest.raises(RuntimeError, match='simulated wallet ledger failure'):
+                process_verified_recharge(status, 'test')
+        finally:
+            event.remove(WalletTransaction, 'before_insert', fail_ledger_insert)
+            db.session.rollback()
+
+        recharge = db.session.get(RechargeRequest, recharge.id)
+        wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
+        assert recharge.status == 'pending'
+        assert wallet is None
+        assert WalletTransaction.query.filter_by(reference_id=str(recharge.id)).count() == 0
