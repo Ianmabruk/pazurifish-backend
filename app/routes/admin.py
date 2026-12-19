@@ -603,8 +603,57 @@ def verify_order_payment(order_id):
 @admin_bp.delete('/orders/<int:order_id>')
 def cancel_order(order_id):
     order = Order.query.get_or_404(order_id)
-    order.order_status = 'CANCELLED'
     admin = get_authenticated_admin()
+    
+    # Check if order was paid with wallet and refund if needed
+    wallet_payments = OrderPaymentVerification.query.filter_by(
+        order_id=order.id,
+        payment_method='Account Balance',
+        verification_source='wallet_atomic'
+    ).all()
+    
+    if wallet_payments:
+        # Find the wallet transaction and refund
+        for payment in wallet_payments:
+            # Check if already refunded
+            existing_refund = WalletTransaction.query.filter_by(
+                reference_type='order_refund',
+                reference_id=str(order.id)
+            ).first()
+            if not existing_refund:
+                # Get wallet and refund
+                customer = Customer.query.filter_by(phone=normalize_kenyan_phone(order.customer_phone)).first()
+                if customer:
+                    wallet = WalletAccount.query.filter_by(customer_id=customer.id).with_for_update().first()
+                    if wallet:
+                        refund_amount = float(payment.amount or 0)
+                        wallet.balance = round(float(wallet.balance or 0) + refund_amount, 2)
+                        wallet.updated_at = datetime.utcnow()
+                        
+                        db.session.add(WalletTransaction(
+                            account_id=wallet.id,
+                            transaction_type='refund',
+                            amount=refund_amount,
+                            balance_after=wallet.balance,
+                            reference_type='order_refund',
+                            reference_id=str(order.id),
+                            description=f'Refund for cancelled order {order.order_number}',
+                            status='completed',
+                            admin_id=admin.id,
+                        ))
+                        
+                        # Also create a reversal payment verification
+                        db.session.add(OrderPaymentVerification(
+                            order_id=order.id,
+                            payment_method='Account Balance Refund',
+                            payment_reference=f'REFUND-{order.id}',
+                            amount=-refund_amount,
+                            verification_source='wallet_atomic',
+                            note=f'Wallet refund for cancelled order {order.order_number}',
+                            verified_by=admin.id,
+                        ))
+    
+    order.order_status = 'CANCELLED'
     db.session.add(OrderStatusUpdate(
         order_id=order.id,
         status='CANCELLED',

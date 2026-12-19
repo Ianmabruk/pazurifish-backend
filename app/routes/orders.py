@@ -299,6 +299,12 @@ def create_order():
     
     total = round(subtotal + delivery_fee - discount, 2)
     use_prepaid_balance = payload.get('use_prepaid_balance') is True
+    prepaid_amount = payload.get('prepaid_amount')
+    if prepaid_amount is not None:
+        try:
+            prepaid_amount = float(prepaid_amount)
+        except (TypeError, ValueError):
+            prepaid_amount = None
     prepaid_customer = None
     prepaid_wallet = None
     if use_prepaid_balance:
@@ -310,12 +316,24 @@ def create_order():
         prepaid_wallet = WalletAccount.query.filter_by(customer_id=prepaid_customer.id).with_for_update().first()
         if prepaid_wallet is None:
             return jsonify({'error': 'No prepaid account is available for this customer.'}), 404
-        if float(prepaid_wallet.balance or 0) < total:
-            return jsonify({
-                'error': 'Your account balance is insufficient for this purchase. Recharge your account or choose direct M-Pesa payment.',
-                'available_balance': float(prepaid_wallet.balance or 0),
-                'order_total': total,
-            }), 402
+        
+        # Determine amount to deduct from wallet
+        wallet_balance = float(prepaid_wallet.balance or 0)
+        if prepaid_amount is not None and prepaid_amount > 0:
+            # Partial wallet payment: use min of requested amount, wallet balance, and order total
+            wallet_deduction = min(prepaid_amount, wallet_balance, total)
+        else:
+            # Full wallet payment: require wallet balance >= total
+            if wallet_balance < total:
+                return jsonify({
+                    'error': 'Your account balance is insufficient for this purchase. Recharge your account or choose direct M-Pesa payment.',
+                    'available_balance': wallet_balance,
+                    'order_total': total,
+                }), 402
+            wallet_deduction = total
+        
+        if wallet_deduction <= 0:
+            return jsonify({'error': 'No wallet balance available for deduction.'}), 400
 
     order_time = datetime.utcnow()
     temporary_order_number = f'TMP-{uuid4().hex}'
@@ -450,25 +468,33 @@ def create_order():
         ))
 
     if use_prepaid_balance and prepaid_wallet is not None:
-        prepaid_wallet.balance = round(float(prepaid_wallet.balance or 0) - total, 2)
-        prepaid_wallet.total_spent = round(float(prepaid_wallet.total_spent or 0) + total, 2)
+        wallet_balance_before = float(prepaid_wallet.balance or 0)
+        prepaid_wallet.balance = round(wallet_balance_before - wallet_deduction, 2)
+        prepaid_wallet.total_spent = round(float(prepaid_wallet.total_spent or 0) + wallet_deduction, 2)
         prepaid_wallet.updated_at = datetime.utcnow()
-        order.payment_status = 'PAID'
-        order.paid_at = datetime.utcnow()
+        
+        # Determine payment status based on whether wallet covers full amount
+        remaining_after_wallet = round(total - wallet_deduction, 2)
+        if remaining_after_wallet <= 0:
+            order.payment_status = 'PAID'
+            order.paid_at = datetime.utcnow()
+        else:
+            order.payment_status = 'PARTIALLY_PAID'
         order.order_status = 'PENDING_CONFIRMATION'
+        
         payment_reference = f"wallet_order_{order.id}"
         db.session.add(OrderPaymentVerification(
             order_id=order.id,
             payment_method='Account Balance',
             payment_reference=payment_reference,
-            amount=total,
+            amount=wallet_deduction,
             verification_source='wallet_atomic',
-            note='Paid using prepaid account balance.',
+            note=f'Paid using prepaid account balance. Remaining: {remaining_after_wallet}',
         ))
         db.session.add(WalletTransaction(
             account_id=prepaid_wallet.id,
             transaction_type='purchase_deduction',
-            amount=-total,
+            amount=-wallet_deduction,
             balance_after=prepaid_wallet.balance,
             reference_type='order',
             reference_id=str(order.id),
