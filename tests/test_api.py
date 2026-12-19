@@ -547,6 +547,172 @@ def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
         assert db.session.get(RechargeRequest, recharge_id).status == 'verified_and_credited'
 
 
+def test_pending_and_failed_recharges_cannot_be_approved(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(full_name='Unverified Recharger', phone='254700000014')
+        db.session.add(customer)
+        db.session.flush()
+        wallet = WalletAccount(
+            customer_id=customer.id,
+            balance=10,
+            total_deposited=10,
+            total_spent=0,
+        )
+        pending = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge-pending-test',
+            status='pending',
+        )
+        failed = RechargeRequest(
+            customer_id=customer.id,
+            amount=75,
+            payment_reference='recharge-failed-test',
+            status='failed',
+        )
+        db.session.add_all([wallet, pending, failed])
+        db.session.commit()
+        recharge_ids = [pending.id, failed.id]
+        wallet_id = wallet.id
+
+    responses = [
+        client.post(
+            f'/api/wallet/admin/recharges/{recharge_id}/approve',
+            headers=headers,
+            json={'confirm_receipt': True},
+        )
+        for recharge_id in recharge_ids
+    ]
+
+    assert [response.status_code for response in responses] == [400, 400]
+    with app.app_context():
+        assert db.session.get(WalletAccount, wallet_id).balance == 10
+        assert WalletTransaction.query.count() == 0
+
+
+def test_wallet_summary_creates_persistent_wallet_for_existing_customer():
+    app = create_app()
+    client = app.test_client()
+    token = 'legacy-customer-wallet-summary-token'
+
+    with app.app_context():
+        customer = Customer(
+            full_name='Legacy Wallet Customer',
+            phone='254700000011',
+            auth_token=token,
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        db.session.add_all([
+            RechargeRequest(
+                customer_id=customer.id,
+                amount=12,
+                payment_reference='legacy-pending-recharge',
+                status='pending',
+            ),
+            RechargeRequest(
+                customer_id=customer.id,
+                amount=25,
+                payment_reference='legacy-mismatched-recharge',
+                status='payment_mismatch',
+            ),
+        ])
+        db.session.commit()
+        customer_id = customer.id
+
+    response = client.get(
+        '/api/wallet/summary',
+        headers={'Authorization': f'Bearer {token}'},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()['wallet']['balance'] == 0
+    assert response.get_json()['pending_recharge'] == 12
+    with app.app_context():
+        wallet = WalletAccount.query.filter_by(customer_id=customer_id).one()
+        assert wallet.balance == 0
+
+
+def test_customer_token_cannot_approve_recharge():
+    app = create_app()
+    client = app.test_client()
+    token = 'customer-cannot-approve-token'
+
+    with app.app_context():
+        customer = Customer(
+            full_name='Wallet Customer',
+            phone='254700000012',
+            auth_token=token,
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_customer-auth-test',
+            status='awaiting_verification',
+        )
+        db.session.add(recharge)
+        db.session.commit()
+        recharge_id = recharge.id
+
+    response = client.post(
+        f'/api/wallet/admin/recharges/{recharge_id}/approve',
+        headers={'Authorization': f'Bearer {token}'},
+        json={'confirm_receipt': True},
+    )
+
+    assert response.status_code == 401
+
+
+def test_admin_recharge_dashboard_returns_separate_verified_statuses(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(full_name='Dashboard Customer', phone='254700000013')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_dashboard-test',
+            provider_transaction_ref='provider-dashboard-test',
+            provider_receipt_number='receipt-dashboard-test',
+            status='awaiting_verification',
+        )
+        payment = KopokopoPayment(
+            id=987655,
+            payment_id='payment-dashboard-test',
+            reference='recharge_dashboard-test',
+            amount=5000,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='completed',
+        )
+        db.session.add_all([recharge, payment])
+        db.session.commit()
+
+    response = client.get(
+        '/api/wallet/admin/recharges?status=successful&search=provider-dashboard-test',
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    result = response.get_json()['recharges']
+    assert len(result) == 1
+    assert result[0]['payment_status'] == 'completed'
+    assert result[0]['payment_verified'] is True
+    assert result[0]['approval_status'] == 'awaiting_approval'
+    assert result[0]['provider_receipt_number'] == 'receipt-dashboard-test'
+
+
 def test_latest_orders_requires_admin_and_reports_new_order_cursor(monkeypatch):
     app = create_app()
     client = app.test_client()

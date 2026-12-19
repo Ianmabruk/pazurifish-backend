@@ -67,6 +67,11 @@ def _serialize_recharges(recharges):
             'payment_provider': 'Kopo Kopo' if recharge.payment_method == 'M-Pesa' else None,
             'payment_status': payment.status if payment else 'not_initiated',
             'payment_id': payment.payment_id if payment else None,
+            'payment_verified': bool(
+                payment
+                and payment.status == 'completed'
+                and payment_amount_matches_order(payment, recharge.amount)
+            ),
             'available_balance_before_approval': round(float(wallet.balance or 0), 2) if wallet else 0.0,
             'transaction_reference': recharge.provider_transaction_ref or (payment.payment_id if payment else None),
         })
@@ -299,7 +304,14 @@ def get_wallet_summary():
 
     wallet = WalletAccount.query.filter_by(customer_id=customer.id).first()
     if not wallet:
-        return jsonify({'wallet': None, 'totals': {'deposited': 0.0, 'spent': 0.0}, 'transactions': []})
+        wallet = WalletAccount(
+            customer_id=customer.id,
+            balance=0.0,
+            total_deposited=0.0,
+            total_spent=0.0,
+        )
+        db.session.add(wallet)
+        db.session.commit()
 
     completed = WalletTransaction.query.filter(
         WalletTransaction.account_id == wallet.id,
@@ -316,7 +328,7 @@ def get_wallet_summary():
     pending_recharge = sum(
         float(recharge.amount or 0)
         for recharge in RechargeRequest.query.filter_by(customer_id=customer.id).filter(
-            RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch'])
+            RechargeRequest.status.in_(['pending', 'awaiting_verification'])
         ).all()
     )
     return jsonify({
@@ -638,17 +650,21 @@ def admin_list_recharges():
     if status:
         if status in {'approved', 'verified'}:
             query = query.filter(RechargeRequest.status.in_(['approved', 'verified_and_credited']))
+        elif status in {'successful', 'awaiting_approval'}:
+            query = query.filter(RechargeRequest.status == 'awaiting_verification')
         elif status in {'failed', 'failure'}:
-            query = query.filter(RechargeRequest.status.in_(['rejected', 'failed', 'cancelled', 'expired', 'payment_mismatch']))
-        elif status == 'pending':
-            query = query.filter(RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch']))
+            query = query.filter(RechargeRequest.status.in_(['failed', 'cancelled', 'expired', 'payment_mismatch']))
+        elif status in {'pending', 'pending_verification'}:
+            query = query.filter(RechargeRequest.status == 'pending')
         else:
             query = query.filter(RechargeRequest.status == status)
     if search:
         query = query.filter(
             Customer.full_name.ilike(f'%{search}%') |
             Customer.phone.ilike(f'%{search}%') |
-            RechargeRequest.payment_reference.ilike(f'%{search}%')
+            RechargeRequest.payment_reference.ilike(f'%{search}%') |
+            RechargeRequest.provider_transaction_ref.ilike(f'%{search}%') |
+            RechargeRequest.provider_receipt_number.ilike(f'%{search}%')
         )
 
     query = query.order_by(RechargeRequest.created_at.desc())
@@ -694,13 +710,8 @@ def admin_verify_recharge(recharge_id):
         return jsonify({'error': 'No Kopo Kopo payment record found for this recharge.'}), 400
     if kopokopo_payment.status != 'completed':
         return jsonify({'error': 'Kopo Kopo payment is not completed. Cannot verify.'}), 400
-    if str(kopokopo_payment.currency or '').upper() != 'KES':
-        return jsonify({'error': 'Kopo Kopo payment currency is not KES. Cannot verify.'}), 400
-
-    # Double-check the amount matches
-    expected_amount_cents = int(round(recharge.amount * 100))
-    if kopokopo_payment.amount != expected_amount_cents:
-        return jsonify({'error': f'Payment amount mismatch. Expected {expected_amount_cents} cents, got {kopokopo_payment.amount}.'}), 400
+    if not payment_amount_matches_order(kopokopo_payment, recharge.amount):
+        return jsonify({'error': 'Kopo Kopo payment amount or currency does not match this recharge.'}), 400
 
     now = datetime.utcnow()
     claimed = db.session.execute(
@@ -799,7 +810,7 @@ def admin_reject_recharge(recharge_id):
         update(RechargeRequest)
         .where(
             RechargeRequest.id == recharge_id,
-            RechargeRequest.status.in_(['pending', 'awaiting_verification']),
+            RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch']),
         )
         .values(
             status='rejected',
@@ -849,7 +860,7 @@ def admin_list_wallets():
         ).scalar()
         pending_recharges = db.session.query(func.coalesce(func.sum(RechargeRequest.amount), 0)).filter(
             RechargeRequest.customer_id == wallet.customer_id,
-            RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch']),
+            RechargeRequest.status.in_(['pending', 'awaiting_verification']),
         ).scalar()
         spent = db.session.query(func.coalesce(func.sum(WalletTransaction.amount), 0)).filter(
             WalletTransaction.account_id == wallet.id,
@@ -886,7 +897,7 @@ def admin_wallet_detail(wallet_id):
     transactions = WalletTransaction.query.filter_by(account_id=wallet.id).order_by(WalletTransaction.created_at.desc()).limit(100).all()
     recharges = RechargeRequest.query.filter_by(customer_id=wallet.customer_id).order_by(RechargeRequest.created_at.desc()).limit(100).all()
     approved_recharge = sum(float(recharge.amount or 0) for recharge in recharges if recharge.status in {'approved', 'verified_and_credited'})
-    pending_recharge = sum(float(recharge.amount or 0) for recharge in recharges if recharge.status in {'pending', 'awaiting_verification', 'payment_mismatch'})
+    pending_recharge = sum(float(recharge.amount or 0) for recharge in recharges if recharge.status in {'pending', 'awaiting_verification'})
     amount_spent = sum(abs(float(transaction.amount or 0)) for transaction in transactions if transaction.transaction_type in {'purchase_deduction', 'purchase'} and transaction.status in {'completed', 'successful'})
 
     return jsonify({

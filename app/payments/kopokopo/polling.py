@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import List, Optional
 
 from flask import current_app
+from sqlalchemy import update
 
 from app import db
 from app.models import Order, Customer, LoyaltyAccount, LoyaltyTransaction, RechargeRequest
@@ -219,7 +220,13 @@ class PaymentPollingService:
         new_status = status.status
 
         payment.status = new_status
+        payment.amount = status.amount
+        payment.currency = status.currency or payment.currency
+        payment.phone_number = status.phone_number or payment.phone_number
+        payment.till_number = status.till_number or payment.till_number
+        payment.payment_metadata = status.metadata or payment.payment_metadata
         payment.updated_at = status.updated_at or datetime.utcnow()
+        recharge_notification = None
 
         if status.completed_at:
             payment.completed_at = status.completed_at
@@ -303,11 +310,12 @@ class PaymentPollingService:
                         recharge = RechargeRequest.query.filter_by(id=recharge_id).first()
                         if recharge and recharge.status == 'pending':
                             now = datetime.utcnow()
+                            payment_matches_recharge = payment_amount_matches_order(status, recharge.amount)
                             claimed = db.session.execute(
                                 update(RechargeRequest)
                                 .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
                                 .values(
-                                    status='awaiting_verification',
+                                    status='awaiting_verification' if payment_matches_recharge else 'payment_mismatch',
                                     verification_source='kopokopo_polling',
                                     provider_transaction_ref=payment.payment_id,
                                     provider_receipt_number=status.metadata.get('receipt_number') if status.metadata else None,
@@ -317,13 +325,15 @@ class PaymentPollingService:
                             if claimed.rowcount == 1:
                                 db.session.refresh(recharge)
                                 payment.completed_at = now
-                                logger.info("Recharge %s set to awaiting_verification via polling", recharge_id)
-                                # Send email notifications
-                                _send_recharge_notification_emails_polling(
-                                    recharge=recharge,
-                                    kopokopo_payment=payment,
-                                    confirmed_at=now,
-                                )
+                                if payment_matches_recharge:
+                                    logger.info("Recharge %s set to awaiting_verification via polling", recharge_id)
+                                    recharge_notification = (recharge, now)
+                                else:
+                                    logger.error(
+                                        "Kopo Kopo payment amount or currency mismatch for recharge %s; "
+                                        "requiring manual investigation",
+                                        recharge_id,
+                                    )
             elif new_status in ('failed', 'cancelled', 'expired'):
                 if payment.reference and payment.reference.startswith('recharge_'):
                     try:
@@ -331,23 +341,30 @@ class PaymentPollingService:
                     except (IndexError, ValueError):
                         logger.warning("Invalid wallet recharge reference in polling: %s", payment.reference)
                     else:
-                        recharge = RechargeRequest.query.filter_by(id=recharge_id).first()
-                        if recharge and recharge.status == 'pending':
-                            recharge.status = new_status
-                            recharge.updated_at = datetime.utcnow()
-                            logger.info("Recharge %s set to %s via polling", recharge_id, new_status)
+                        db.session.execute(
+                            update(RechargeRequest)
+                            .where(
+                                RechargeRequest.id == recharge_id,
+                                RechargeRequest.status == 'pending',
+                            )
+                            .values(status=new_status, updated_at=datetime.utcnow())
+                        )
+                        logger.info("Recharge %s set to %s via polling", recharge_id, new_status)
 
-                try:
-                    db.session.commit()
-                except Exception as exc:
-                    logger.exception("Failed to commit order status update for order %s: %s", payment.order_id, exc)
-                    db.session.rollback()
-            else:
-                try:
-                    db.session.commit()
-                except Exception as exc:
-                    logger.exception("Failed to commit payment status update for payment %s: %s", payment.payment_id, exc)
-                    db.session.rollback()
+        try:
+            db.session.commit()
+        except Exception:
+            logger.exception("Failed to commit payment status update for payment %s", payment.payment_id)
+            db.session.rollback()
+            return
+
+        if recharge_notification:
+            recharge, confirmed_at = recharge_notification
+            _send_recharge_notification_emails_polling(
+                recharge=recharge,
+                kopokopo_payment=payment,
+                confirmed_at=confirmed_at,
+            )
 
     def _cleanup_payment_tracking(self, payment_id: str) -> None:
         """Clean up tracking data for a completed payment."""

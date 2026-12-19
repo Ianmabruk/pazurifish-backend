@@ -1209,6 +1209,11 @@ class RechargeRequest(db.Model):
             'expired': 'Expired',
             'payment_mismatch': 'Failed',
         }.get(self.status, str(self.status).replace('_', ' ').title())
+        approval_status = {
+            'verified_and_credited': 'approved',
+            'approved': 'approved',
+            'rejected': 'rejected',
+        }.get(self.status, 'awaiting_approval')
         return {
             'id': self.id,
             'customer_id': self.customer_id,
@@ -1220,6 +1225,7 @@ class RechargeRequest(db.Model):
             'payment_method': self.payment_method,
             'status': self.status,
             'status_display': status_display,
+            'approval_status': approval_status,
             'admin_note': self.admin_note,
             'approved_by': self.approved_by,
             'approved_at': self.approved_at.isoformat() if self.approved_at else None,

@@ -173,16 +173,21 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
         else:
             kopokopo_payment.status = payment.status
             kopokopo_payment.amount = payment.amount
+            kopokopo_payment.currency = payment.currency or kopokopo_payment.currency
+            kopokopo_payment.phone_number = payment.phone_number or kopokopo_payment.phone_number
+            kopokopo_payment.till_number = payment.till_number or kopokopo_payment.till_number
+            kopokopo_payment.payment_metadata = payment.metadata or kopokopo_payment.payment_metadata
             kopokopo_payment.updated_at = datetime.utcnow()
 
+        notification_confirmation = None
         if status == 'completed':
-            # Set to awaiting admin verification - do NOT auto-credit wallet
+            payment_matches_recharge = payment_amount_matches_order(payment, recharge.amount)
             now = datetime.utcnow()
             claimed = db.session.execute(
                 update(RechargeRequest)
                 .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
                 .values(
-                    status='awaiting_verification',
+                    status='awaiting_verification' if payment_matches_recharge else 'payment_mismatch',
                     verification_source='kopokopo_webhook',
                     provider_transaction_ref=payment.payment_id,
                     provider_receipt_number=payment.metadata.get('receipt_number') if payment.metadata else None,
@@ -192,19 +197,29 @@ def _process_webhook_event(event: Dict[str, Any]) -> None:
             if claimed.rowcount == 1:
                 db.session.refresh(recharge)
                 kopokopo_payment.completed_at = now
-                logger.info("Recharge %s set to awaiting_verification via webhook", recharge_id)
-
-                # Send email notifications (fire-and-forget, don't block webhook)
-                _send_recharge_notification_emails(
-                    recharge=recharge,
-                    kopokopo_payment=kopokopo_payment,
-                    confirmed_at=now,
-                )
+                if payment_matches_recharge:
+                    logger.info("Recharge %s set to awaiting_verification via webhook", recharge_id)
+                    notification_confirmation = now
+                else:
+                    logger.error(
+                        "Kopo Kopo payment amount or currency mismatch for recharge %s; "
+                        "requiring manual investigation",
+                        recharge_id,
+                    )
         elif status in ('failed', 'cancelled', 'expired'):
-            recharge.status = status
-            recharge.updated_at = datetime.utcnow()
+            db.session.execute(
+                update(RechargeRequest)
+                .where(RechargeRequest.id == recharge.id, RechargeRequest.status == 'pending')
+                .values(status=status, updated_at=datetime.utcnow())
+            )
 
         db.session.commit()
+        if notification_confirmation:
+            _send_recharge_notification_emails(
+                recharge=recharge,
+                kopokopo_payment=kopokopo_payment,
+                confirmed_at=notification_confirmation,
+            )
         return
 
     # Extract order ID from reference (format: "order_{order_id}")

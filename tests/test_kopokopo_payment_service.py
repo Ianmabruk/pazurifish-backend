@@ -8,7 +8,7 @@ os.environ['DATABASE_URL'] = 'sqlite:///:memory:'
 os.environ.setdefault('ADMIN_ALLOWED_EMAILS', 'ian@gmail.com')
 
 from app import db
-from app.models import AdminSetting, Order
+from app.models import AdminSetting, Customer, Order, RechargeRequest
 from app.payments.kopokopo import routes as kopokopo_routes
 from app.payments.kopokopo.config import KopokopoConfig
 from app.payments.kopokopo.models import KopokopoPayment
@@ -280,3 +280,133 @@ def test_webhook_amount_mismatch_does_not_mark_order_paid(payment_client):
         db.session.refresh(order)
 
         assert order.payment_status == 'PENDING'
+
+
+@pytest.mark.parametrize(
+    ('reported_amount', 'expected_recharge_status'),
+    [(5000, 'awaiting_verification'), (4999, 'payment_mismatch')],
+)
+def test_polling_commits_only_verified_recharge_amounts(
+    payment_client,
+    monkeypatch,
+    reported_amount,
+    expected_recharge_status,
+):
+    app, _, _ = payment_client
+    monkeypatch.setattr(
+        'app.payments.kopokopo.polling._send_recharge_notification_emails_polling',
+        lambda **kwargs: None,
+    )
+    with app.app_context():
+        customer = Customer(full_name='Recharge Customer', phone='+254712345679')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            id=3,
+            payment_id=f'payment-recharge-{reported_amount}',
+            reference=recharge.payment_reference,
+            order_id=None,
+            amount=reported_amount,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+        )
+        db.session.add(payment)
+        db.session.commit()
+        recharge_id = recharge.id
+
+        status = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=reported_amount,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'receipt_number': 'receipt-test'},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+        PaymentPollingService(service=object(), app=app)._update_payment_from_status(payment, status)
+        db.session.expire_all()
+
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        assert recharge.status == expected_recharge_status
+        assert recharge.provider_receipt_number == 'receipt-test'
+        assert KopokopoPayment.query.filter_by(payment_id=payment.payment_id).one().status == 'completed'
+
+
+@pytest.mark.parametrize(
+    ('reported_amount', 'expected_recharge_status'),
+    [(5000, 'awaiting_verification'), (4999, 'payment_mismatch')],
+)
+def test_webhook_awaits_admin_only_for_matching_recharge_payment(
+    payment_client,
+    monkeypatch,
+    reported_amount,
+    expected_recharge_status,
+):
+    app, _, _ = payment_client
+    monkeypatch.setattr(
+        'app.payments.kopokopo.webhook._send_recharge_notification_emails',
+        lambda **kwargs: None,
+    )
+    with app.app_context():
+        customer = Customer(full_name='Webhook Recharge Customer', phone='+254712345680')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            id=4,
+            payment_id=f'webhook-recharge-{reported_amount}',
+            reference=recharge.payment_reference,
+            order_id=None,
+            amount=reported_amount,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+        )
+        db.session.add(payment)
+        db.session.commit()
+        recharge_id = recharge.id
+
+        status = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=reported_amount,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'receipt_number': 'receipt-test'},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+        _process_webhook_event({
+            'event_type': 'Incoming Payment Request',
+            'event_id': f'event-recharge-{reported_amount}',
+            'payment': status,
+        })
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        assert recharge.status == expected_recharge_status
+        assert recharge.provider_receipt_number == 'receipt-test'
+        assert recharge.approved_by is None
