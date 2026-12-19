@@ -6,6 +6,7 @@ from sqlalchemy import text, update
 from sqlalchemy.orm import joinedload
 
 from app.extensions import db
+from app.google_maps import GoogleMapsError
 from app.models import (
     Customer,
     DeliveryDestination,
@@ -187,13 +188,16 @@ def create_order():
         if not (-90 <= customer_lat <= 90) or not (-180 <= customer_lon <= 180):
             return jsonify({'error': 'Invalid coordinates.'}), 400
         
-        delivery_result = calculate_delivery_zone(
-            customer_lat, 
-            customer_lon,
-            destination_name=str(payload.get('destination_name') or '').strip(),
-            destination_address=str(payload.get('destination_address') or customer.get('instructions') or '').strip(),
-            use_driving_distance=True
-        )
+        try:
+            delivery_result = calculate_delivery_zone(
+                customer_lat,
+                customer_lon,
+                destination_name=str(payload.get('destination_name') or '').strip(),
+                destination_address=str(payload.get('destination_address') or customer.get('instructions') or '').strip(),
+                use_driving_distance=True,
+            )
+        except GoogleMapsError as error:
+            return jsonify({'error': error.message, 'code': error.provider_status}), error.status_code
         
         if not delivery_result.within_max_radius:
             return jsonify({
@@ -240,13 +244,16 @@ def create_order():
         
         # If destination has coordinates, calculate driving distance for zone/fee
         if destination.latitude is not None and destination.longitude is not None:
-            delivery_result = calculate_delivery_zone(
-                destination.latitude,
-                destination.longitude,
-                destination_name=destination.name,
-                destination_address=destination.address,
-                use_driving_distance=True
-            )
+            try:
+                delivery_result = calculate_delivery_zone(
+                    destination.latitude,
+                    destination.longitude,
+                    destination_name=destination.name,
+                    destination_address=destination.address,
+                    use_driving_distance=True,
+                )
+            except GoogleMapsError as error:
+                return jsonify({'error': error.message, 'code': error.provider_status}), error.status_code
             
             if not delivery_result.within_max_radius:
                 return jsonify({
@@ -316,22 +323,17 @@ def create_order():
         prepaid_wallet = WalletAccount.query.filter_by(customer_id=prepaid_customer.id).with_for_update().first()
         if prepaid_wallet is None:
             return jsonify({'error': 'No prepaid account is available for this customer.'}), 404
-        
+
         # Determine amount to deduct from wallet
         wallet_balance = float(prepaid_wallet.balance or 0)
-        if prepaid_amount is not None and prepaid_amount > 0:
-            # Partial wallet payment: use min of requested amount, wallet balance, and order total
-            wallet_deduction = min(prepaid_amount, wallet_balance, total)
-        else:
-            # Full wallet payment: require wallet balance >= total
-            if wallet_balance < total:
-                return jsonify({
-                    'error': 'Your account balance is insufficient for this purchase. Recharge your account or choose direct M-Pesa payment.',
-                    'available_balance': wallet_balance,
-                    'order_total': total,
-                }), 402
-            wallet_deduction = total
-        
+        if wallet_balance < total:
+            return jsonify({
+                'error': 'Your account balance is insufficient for this purchase. Recharge your account or choose direct M-Pesa payment.',
+                'available_balance': wallet_balance,
+                'order_total': total,
+            }), 402
+        wallet_deduction = total
+
         if wallet_deduction <= 0:
             return jsonify({'error': 'No wallet balance available for deduction.'}), 400
 
@@ -472,16 +474,12 @@ def create_order():
         prepaid_wallet.balance = round(wallet_balance_before - wallet_deduction, 2)
         prepaid_wallet.total_spent = round(float(prepaid_wallet.total_spent or 0) + wallet_deduction, 2)
         prepaid_wallet.updated_at = datetime.utcnow()
-        
-        # Determine payment status based on whether wallet covers full amount
+
         remaining_after_wallet = round(total - wallet_deduction, 2)
-        if remaining_after_wallet <= 0:
-            order.payment_status = 'PAID'
-            order.paid_at = datetime.utcnow()
-        else:
-            order.payment_status = 'PARTIALLY_PAID'
+        order.payment_status = 'PAID'
+        order.paid_at = datetime.utcnow()
         order.order_status = 'PENDING_CONFIRMATION'
-        
+
         payment_reference = f"wallet_order_{order.id}"
         db.session.add(OrderPaymentVerification(
             order_id=order.id,
@@ -495,6 +493,7 @@ def create_order():
             account_id=prepaid_wallet.id,
             transaction_type='purchase_deduction',
             amount=-wallet_deduction,
+            balance_before=wallet_balance_before,
             balance_after=prepaid_wallet.balance,
             reference_type='order',
             reference_id=str(order.id),

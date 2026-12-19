@@ -1,6 +1,6 @@
 FISH_BUTCHERIES = 'Raw Fish Butchery'
-FISH_AND_CRAFT_KITCHEN = 'Cooked Fish and Craft Kitchen'
-COMBOS_AND_SNACKS = 'Combos and Snacks'
+FISH_AND_CRAFT_KITCHEN = 'Cooked Fish & Kraft Kitchen'
+COMBOS_AND_SNACKS = 'Combos & Snacks'
 
 def canonical_category_name(name: str) -> str:
     normalized = str(name or '').strip().lower()
@@ -25,7 +25,7 @@ def canonical_category_name(name: str) -> str:
         'kitchen',
     }:
         return FISH_AND_CRAFT_KITCHEN
-    if normalized in {'combos', 'combos and snacks', 'combos & snacks'}:
+    if normalized in {'combos', 'combos and snacks', 'combos & snacks', 'combos snacks'}:
         return COMBOS_AND_SNACKS
     if normalized in {'others', 'other', 'drinks', 'miscellaneous', 'accessories', 'merchandise'}:
         return 'Others'

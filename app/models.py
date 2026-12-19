@@ -1131,6 +1131,7 @@ class WalletTransaction(db.Model):
     account_id = db.Column(db.Integer, db.ForeignKey('wallet_accounts.id'), nullable=False)
     transaction_type = db.Column(db.String(50), nullable=False)
     amount = db.Column(db.Float, nullable=False)
+    balance_before = db.Column(db.Float)
     balance_after = db.Column(db.Float, nullable=False)
     reference_type = db.Column(db.String(50))
     reference_id = db.Column(db.String(120))
@@ -1146,16 +1147,29 @@ class WalletTransaction(db.Model):
     )
 
     def to_dict(self):
+        display_type = {
+            'recharge_approved': 'Recharge',
+            'recharge_verified': 'Recharge',
+            'purchase_deduction': 'Purchase',
+            'purchase': 'Purchase',
+            'refund': 'Refund',
+            'adjustment': 'Adjustment',
+        }.get(self.transaction_type, self.transaction_type.replace('_', ' ').title())
         return {
             'id': self.id,
+            'transaction_id': self.id,
             'account_id': self.account_id,
             'transaction_type': self.transaction_type,
+            'transaction_type_display': display_type,
             'amount': float(self.amount),
+            'balance_before': float(self.balance_before) if self.balance_before is not None else None,
             'balance_after': float(self.balance_after),
             'reference_type': self.reference_type,
             'reference_id': self.reference_id,
+            'order_id': int(self.reference_id) if self.reference_type == 'order' and str(self.reference_id).isdigit() else None,
+            'payment_method': 'Account Balance' if self.transaction_type in {'purchase_deduction', 'purchase'} else None,
             'description': self.description,
-            'status': self.status,
+            'status': 'Successful' if self.status in {'completed', 'successful'} and self.transaction_type in {'purchase_deduction', 'purchase'} else self.status,
             'admin_id': self.admin_id,
             'created_at': self.created_at.isoformat() if self.created_at else None,
         }
@@ -1184,15 +1198,28 @@ class RechargeRequest(db.Model):
     customer = db.relationship('Customer', backref=db.backref('recharge_requests', lazy=True))
 
     def to_dict(self):
+        status_display = {
+            'pending': 'Pending',
+            'awaiting_verification': 'Awaiting Verification',
+            'verified_and_credited': 'Approved',
+            'approved': 'Approved',
+            'rejected': 'Rejected',
+            'failed': 'Failed',
+            'cancelled': 'Cancelled',
+            'expired': 'Expired',
+            'payment_mismatch': 'Failed',
+        }.get(self.status, str(self.status).replace('_', ' ').title())
         return {
             'id': self.id,
             'customer_id': self.customer_id,
             'customer_name': self.customer.full_name if self.customer else '',
             'phone': self.customer.phone if self.customer else '',
             'amount': float(self.amount),
+            'pending_recharge_amount': float(self.amount) if self.status in {'pending', 'awaiting_verification', 'payment_mismatch'} else 0.0,
             'payment_reference': self.payment_reference,
             'payment_method': self.payment_method,
             'status': self.status,
+            'status_display': status_display,
             'admin_note': self.admin_note,
             'approved_by': self.approved_by,
             'approved_at': self.approved_at.isoformat() if self.approved_at else None,

@@ -38,6 +38,7 @@ import app.routes.orders as order_routes
 import app.routes.products as product_routes
 from app.config import Config, _normalize_database_url, _postgres_engine_options
 import app.config as app_config
+from app.payments.kopokopo.models import KopokopoPayment
 from app.extensions import db
 from app.models import (
     AdminSetting,
@@ -279,8 +280,13 @@ def test_gps_order_rejects_locations_beyond_configured_radius(monkeypatch):
     })
     monkeypatch.setattr(
         delivery_service,
-        'get_driving_distance_km',
-        lambda *_args: 11.9 * delivery_service.MILES_TO_KM,
+        'driving_route',
+        lambda *_args: {
+            'distance_meters': 11.9 * delivery_service.MILES_TO_KM * 1000,
+            'duration': '900s',
+            'description': 'Test route',
+            'encoded_polyline': '',
+        },
     )
 
     in_range = client.post('/api/delivery/calculate', json={
@@ -293,8 +299,13 @@ def test_gps_order_rejects_locations_beyond_configured_radius(monkeypatch):
 
     monkeypatch.setattr(
         delivery_service,
-        'get_driving_distance_km',
-        lambda *_args: 13 * delivery_service.MILES_TO_KM,
+        'driving_route',
+        lambda *_args: {
+            'distance_meters': 13 * delivery_service.MILES_TO_KM * 1000,
+            'duration': '900s',
+            'description': 'Test route',
+            'encoded_polyline': '',
+        },
     )
 
     delivery_response = client.post('/api/delivery/calculate', json={
@@ -316,6 +327,59 @@ def test_gps_order_rejects_locations_beyond_configured_radius(monkeypatch):
     assert response.get_json()['max_radius_miles'] == 12.0
     with app.app_context():
         assert Order.query.count() == 0
+
+
+def test_google_maps_endpoints_report_missing_configuration_without_leaking_credentials(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    monkeypatch.delenv('GOOGLE_MAPS_API_KEY', raising=False)
+
+    status = client.get('/api/delivery/google-maps/status')
+    search = client.get('/api/delivery/search?q=Kilimani')
+    route = client.post('/api/delivery/calculate', json={'latitude': -1.29, 'longitude': 36.78})
+
+    assert status.get_json() == {'configured': False, 'provider': 'Google Maps Platform'}
+    assert search.status_code == 503
+    assert search.get_json()['code'] == 'MISSING_API_KEY'
+    assert route.status_code == 503
+    assert route.get_json()['code'] == 'MISSING_API_KEY'
+    assert 'api_key' not in status.get_json()
+
+
+def test_google_maps_search_and_route_response_are_server_proxied(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    monkeypatch.setenv('GOOGLE_MAPS_API_KEY', 'test-key-not-returned')
+    monkeypatch.setattr(delivery_service, 'autocomplete', lambda *_args: [{
+        'place_id': 'google-place-123',
+        'display_name': 'Kilimani, Nairobi, Kenya',
+        'latitude': None,
+        'longitude': None,
+        'address_type': 'neighborhood',
+        'importance': 0,
+    }])
+    monkeypatch.setattr(delivery_service, 'driving_route', lambda *_args: {
+        'distance_meters': 12500,
+        'duration': '1800s',
+        'description': 'Via Ngong Road',
+        'encoded_polyline': 'encoded-test-route',
+    })
+
+    search = client.get('/api/delivery/search?q=Kilimani')
+    route = client.post('/api/delivery/calculate', json={
+        'latitude': -1.29,
+        'longitude': 36.78,
+        'destination_name': 'Kilimani',
+    })
+
+    assert search.status_code == 200
+    assert search.get_json()['suggestions'][0]['place_id'] == 'google-place-123'
+    assert route.status_code == 200
+    payload = route.get_json()
+    assert payload['distance_km'] == 12.5
+    assert payload['duration'] == '1800s'
+    assert payload['route']['description'] == 'Via Ngong Road'
+    assert 'test-key-not-returned' not in route.get_data(as_text=True)
 
 
 def test_hero_and_offer_endpoints_expose_content():
@@ -452,8 +516,19 @@ def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
             customer_id=customer.id,
             amount=50,
             payment_reference='RECHARGE-ONCE-TEST',
+            status='awaiting_verification',
         )
-        db.session.add_all([wallet, recharge])
+        payment = KopokopoPayment(
+            id=987654,
+            payment_id='in-recharge-once-test',
+            reference='RECHARGE-ONCE-TEST',
+            amount=5000,
+            currency='KES',
+            phone_number='254700000010',
+            till_number='123456',
+            status='completed',
+        )
+        db.session.add_all([wallet, recharge, payment])
         db.session.commit()
         recharge_id = recharge.id
         wallet_id = wallet.id
@@ -469,7 +544,7 @@ def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
         assert wallet.balance == 75
         assert wallet.total_deposited == 75
         assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == 1
-        assert db.session.get(RechargeRequest, recharge_id).status == 'approved'
+        assert db.session.get(RechargeRequest, recharge_id).status == 'verified_and_credited'
 
 
 def test_latest_orders_requires_admin_and_reports_new_order_cursor(monkeypatch):

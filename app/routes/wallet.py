@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import secrets
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import func
 from sqlalchemy import update
 
@@ -62,10 +62,13 @@ def _serialize_recharges(recharges):
     for recharge in recharges:
         payment = payments_by_reference.get(recharge.payment_reference)
         item = recharge.to_dict()
+        wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).first()
         item.update({
             'payment_provider': 'Kopo Kopo' if recharge.payment_method == 'M-Pesa' else None,
             'payment_status': payment.status if payment else 'not_initiated',
             'payment_id': payment.payment_id if payment else None,
+            'available_balance_before_approval': round(float(wallet.balance or 0), 2) if wallet else 0.0,
+            'transaction_reference': recharge.provider_transaction_ref or (payment.payment_id if payment else None),
         })
         serialized.append(item)
     return serialized
@@ -310,9 +313,20 @@ def get_wallet_summary():
         spent = float(wallet.total_spent)
 
     latest = WalletTransaction.query.filter_by(account_id=wallet.id).order_by(WalletTransaction.created_at.desc()).limit(4).all()
+    pending_recharge = sum(
+        float(recharge.amount or 0)
+        for recharge in RechargeRequest.query.filter_by(customer_id=customer.id).filter(
+            RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch'])
+        ).all()
+    )
     return jsonify({
         'wallet': wallet.to_dict(),
-        'totals': {'deposited': round(deposited, 2), 'spent': round(spent, 2)},
+        'totals': {
+            'deposited': round(deposited, 2),
+            'spent': round(spent, 2),
+            'pending_recharge': round(pending_recharge, 2),
+        },
+        'pending_recharge': round(pending_recharge, 2),
         'transactions': [tx.to_dict() for tx in latest],
     })
 
@@ -617,12 +631,19 @@ def admin_list_recharges():
 
     page = int(request.args.get('page', 1))
     per_page = int(request.args.get('per_page', 20))
-    status = request.args.get('status', '').strip()
+    status = request.args.get('status', '').strip().lower()
     search = request.args.get('search', '').strip()
 
     query = RechargeRequest.query.join(Customer)
     if status:
-        query = query.filter(RechargeRequest.status == status)
+        if status in {'approved', 'verified'}:
+            query = query.filter(RechargeRequest.status.in_(['approved', 'verified_and_credited']))
+        elif status in {'failed', 'failure'}:
+            query = query.filter(RechargeRequest.status.in_(['rejected', 'failed', 'cancelled', 'expired', 'payment_mismatch']))
+        elif status == 'pending':
+            query = query.filter(RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch']))
+        else:
+            query = query.filter(RechargeRequest.status == status)
     if search:
         query = query.filter(
             Customer.full_name.ilike(f'%{search}%') |
@@ -715,6 +736,7 @@ def admin_verify_recharge(recharge_id):
     wallet.balance += recharge.amount
     wallet.total_deposited += recharge.amount
     wallet.updated_at = now
+    wallet_balance_before = round(wallet.balance - recharge.amount, 2)
 
     # Check for duplicate wallet transaction
     existing = WalletTransaction.query.filter_by(
@@ -728,6 +750,7 @@ def admin_verify_recharge(recharge_id):
             account_id=wallet.id,
             transaction_type='recharge_verified',
             amount=recharge.amount,
+            balance_before=wallet_balance_before,
             balance_after=wallet.balance,
             reference_type='recharge',
             reference_id=str(recharge.id),
@@ -738,13 +761,13 @@ def admin_verify_recharge(recharge_id):
         db.session.add(wallet_tx)
     else:
         # Transaction already exists - this prevents duplicate credits
-        logger.warning("Duplicate verification attempt for recharge %s - wallet transaction already exists", recharge_id)
+        current_app.logger.warning("Duplicate verification attempt for recharge %s - wallet transaction already exists", recharge_id)
         db.session.rollback()
         return jsonify({'error': 'This recharge has already been verified and credited.'}), 409
 
     db.session.commit()
 
-    logger.info("Admin %s verified recharge %s for customer %s, amount %s", admin.id, recharge_id, customer.id, recharge.amount)
+    current_app.logger.info("Admin %s verified recharge %s for customer %s, amount %s", admin.id, recharge_id, customer.id, recharge.amount)
 
     # Send customer notification email (wallet credited)
     _send_wallet_credited_email(
@@ -820,10 +843,27 @@ def admin_list_wallets():
     wallet_rows = []
     for wallet in wallets:
         row = wallet.to_dict()
+        approved_recharges = db.session.query(func.coalesce(func.sum(RechargeRequest.amount), 0)).filter(
+            RechargeRequest.customer_id == wallet.customer_id,
+            RechargeRequest.status.in_(['approved', 'verified_and_credited']),
+        ).scalar()
+        pending_recharges = db.session.query(func.coalesce(func.sum(RechargeRequest.amount), 0)).filter(
+            RechargeRequest.customer_id == wallet.customer_id,
+            RechargeRequest.status.in_(['pending', 'awaiting_verification', 'payment_mismatch']),
+        ).scalar()
+        spent = db.session.query(func.coalesce(func.sum(WalletTransaction.amount), 0)).filter(
+            WalletTransaction.account_id == wallet.id,
+            WalletTransaction.status.in_(['completed', 'successful']),
+            WalletTransaction.transaction_type.in_(['purchase_deduction', 'purchase']),
+        ).scalar()
         row.update({
             'customer_name': wallet.customer.full_name if wallet.customer else '',
             'phone': wallet.customer.phone if wallet.customer else '',
             'email': wallet.customer.email if wallet.customer else '',
+            'total_approved_recharge': round(float(approved_recharges or 0), 2),
+            'pending_recharge_amount': round(float(pending_recharges or 0), 2),
+            'total_amount_spent': round(abs(float(spent or 0)), 2),
+            'total_spent': round(abs(float(spent or 0)), 2),
         })
         wallet_rows.append(row)
 
@@ -845,10 +885,16 @@ def admin_wallet_detail(wallet_id):
     wallet = WalletAccount.query.get_or_404(wallet_id)
     transactions = WalletTransaction.query.filter_by(account_id=wallet.id).order_by(WalletTransaction.created_at.desc()).limit(100).all()
     recharges = RechargeRequest.query.filter_by(customer_id=wallet.customer_id).order_by(RechargeRequest.created_at.desc()).limit(100).all()
+    approved_recharge = sum(float(recharge.amount or 0) for recharge in recharges if recharge.status in {'approved', 'verified_and_credited'})
+    pending_recharge = sum(float(recharge.amount or 0) for recharge in recharges if recharge.status in {'pending', 'awaiting_verification', 'payment_mismatch'})
+    amount_spent = sum(abs(float(transaction.amount or 0)) for transaction in transactions if transaction.transaction_type in {'purchase_deduction', 'purchase'} and transaction.status in {'completed', 'successful'})
 
     return jsonify({
         'wallet': wallet.to_dict(),
         'customer': wallet.customer.to_dict() if wallet.customer else None,
+        'total_approved_recharge': round(approved_recharge, 2),
+        'pending_recharge_amount': round(pending_recharge, 2),
+        'total_amount_spent': round(amount_spent, 2),
         'transactions': [t.to_dict() for t in transactions],
         'recharges': [r.to_dict() for r in recharges],
     })
@@ -876,6 +922,7 @@ def admin_adjust_wallet(wallet_id):
     if new_balance < 0:
         return jsonify({'error': 'Insufficient balance for this adjustment.'}), 400
 
+    balance_before = round(float(wallet.balance or 0), 2)
     wallet.balance = new_balance
     wallet.updated_at = datetime.utcnow()
     if amount > 0:
@@ -887,6 +934,7 @@ def admin_adjust_wallet(wallet_id):
         account_id=wallet.id,
         transaction_type=transaction_type,
         amount=amount,
+        balance_before=balance_before,
         balance_after=wallet.balance,
         reference_type='adjustment',
         reference_id=None,
@@ -935,8 +983,8 @@ def deduct_wallet():
 
     amount_paid = sum(float(payment.amount or 0) for payment in order.payment_verifications)
     amount_due = max(0.0, round(float(order.total or 0) - amount_paid, 2))
-    if amount > amount_due:
-        return jsonify({'error': f'Payment cannot exceed the remaining balance of KSh {amount_due:,.2f}.'}), 400
+    if amount_due <= 0 or round(amount, 2) != round(amount_due, 2):
+        return jsonify({'error': f'Account Balance checkout requires the exact order total of KSh {amount_due:,.2f}.'}), 400
     if wallet.balance < amount:
         return jsonify({'error': f'Insufficient wallet balance. Available: KSh {wallet.balance:,.2f}'}), 400
 
@@ -950,6 +998,7 @@ def deduct_wallet():
     if existing:
         return jsonify({'error': 'Wallet already deducted for this order.'}), 409
 
+    balance_before = round(float(wallet.balance or 0), 2)
     wallet.balance -= amount
     wallet.total_spent += amount
     wallet.updated_at = datetime.utcnow()
@@ -958,6 +1007,7 @@ def deduct_wallet():
         account_id=wallet.id,
         transaction_type='purchase_deduction',
         amount=-amount,
+        balance_before=balance_before,
         balance_after=wallet.balance,
         reference_type='order',
         reference_id=str(order.id),
@@ -1020,11 +1070,11 @@ def _send_wallet_credited_email(
     try:
         email_service = get_resend_service()
     except ResendEmailError as exc:
-        logger.warning("Resend email service not configured: %s", exc)
+        current_app.logger.warning("Resend email service not configured: %s", exc)
         return
 
     if not customer.email:
-        logger.info("Customer %s has no email, skipping wallet credited notification", customer.id)
+        current_app.logger.info("Customer %s has no email, skipping wallet credited notification", customer.id)
         return
 
     try:
@@ -1036,9 +1086,9 @@ def _send_wallet_credited_email(
             transaction_ref=f"{recharge.payment_reference} (Kopo Kopo: {kopokopo_payment.payment_id})",
             verified_at=verified_at,
         )
-        logger.info("Wallet credited notification email sent to customer %s for recharge %s", customer.id, recharge.id)
+        current_app.logger.info("Wallet credited notification email sent to customer %s for recharge %s", customer.id, recharge.id)
     except ResendEmailError as exc:
-        logger.error("Failed to send wallet credited notification for customer %s: %s", customer.id, exc)
+        current_app.logger.error("Failed to send wallet credited notification for customer %s: %s", customer.id, exc)
     except Exception as exc:
-        logger.exception("Unexpected error sending wallet credited notification for customer %s: %s", customer.id, exc)
+        current_app.logger.exception("Unexpected error sending wallet credited notification for customer %s: %s", customer.id, exc)
 

@@ -1,4 +1,5 @@
 import math
+import os
 
 from flask import Blueprint, jsonify, request
 
@@ -15,6 +16,7 @@ from app.delivery_service import (
     ShopCoordinates,
     LocationSuggestion,
 )
+from app.google_maps import GoogleMapsError
 
 delivery_bp = Blueprint('delivery', __name__, url_prefix='/api')
 
@@ -24,6 +26,23 @@ def _admin_required():
     if admin is None:
         return jsonify({'error': 'Unauthorized'}), 401
     return None
+
+
+def _validated_coordinates(payload):
+    latitude = payload.get('latitude')
+    longitude = payload.get('longitude')
+    if latitude is None and longitude is None:
+        return None, None
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        raise ValueError('Latitude and longitude must be valid coordinates.')
+    try:
+        latitude = float(latitude)
+        longitude = float(longitude)
+    except (TypeError, ValueError):
+        raise ValueError('Latitude and longitude must be valid coordinates.')
+    if not math.isfinite(latitude) or not math.isfinite(longitude) or not (-90 <= latitude <= 90) or not (-180 <= longitude <= 180):
+        raise ValueError('Latitude and longitude are outside valid coordinate ranges.')
+    return latitude, longitude
 
 
 @delivery_bp.get('/delivery/zones')
@@ -112,8 +131,11 @@ def delivery_search():
     limit = request.args.get('limit', 10, type=int)
     limit = min(max(limit, 1), 20)
     
-    suggestions = search_locations(query, limit)
-    
+    try:
+        suggestions = search_locations(query, limit)
+    except GoogleMapsError as error:
+        return jsonify({'error': error.message, 'code': error.provider_status}), error.status_code
+
     return jsonify({
         'suggestions': [
             {
@@ -132,7 +154,10 @@ def delivery_search():
 @delivery_bp.get('/delivery/location/<place_id>')
 def delivery_location_details(place_id):
     """Get detailed location information from place_id."""
-    location = get_location_details(place_id)
+    try:
+        location = get_location_details(place_id)
+    except GoogleMapsError as error:
+        return jsonify({'error': error.message, 'code': error.provider_status}), error.status_code
     if not location:
         return jsonify({'error': 'Location not found'}), 404
     
@@ -166,18 +191,26 @@ def delivery_calculate():
     destination_name = str(payload.get('destination_name') or '').strip()
     destination_address = str(payload.get('destination_address') or '').strip()
     
-    result = calculate_delivery_zone(
-        latitude, 
-        longitude,
-        destination_name=destination_name,
-        destination_address=destination_address,
-        use_driving_distance=True
-    )
+    try:
+        result = calculate_delivery_zone(
+            latitude,
+            longitude,
+            destination_name=destination_name,
+            destination_address=destination_address,
+            use_driving_distance=True,
+        )
+    except GoogleMapsError as error:
+        return jsonify({'error': error.message, 'code': error.provider_status}), error.status_code
     
     return jsonify({
         'success': result.within_max_radius,
         'distance_km': result.distance_km,
         'distance_miles': result.distance_miles,
+        'duration': result.duration,
+        'route': {
+            'description': result.route_description,
+            'encoded_polyline': result.encoded_polyline,
+        },
         'zone_number': result.zone_number,
         'delivery_fee': result.delivery_fee,
         'currency': result.currency,
@@ -194,6 +227,14 @@ def delivery_calculate():
         },
         'destination_name': result.destination_name,
         'destination_address': result.destination_address,
+    })
+
+
+@delivery_bp.get('/delivery/google-maps/status')
+def google_maps_status():
+    return jsonify({
+        'configured': bool(os.getenv('GOOGLE_MAPS_API_KEY', '').strip()),
+        'provider': 'Google Maps Platform',
     })
 
 
@@ -348,6 +389,12 @@ def admin_create_destination():
     name = str(payload.get('name') or '').strip()
     if not name:
         return jsonify({'error': 'Destination name is required.'}), 400
+    try:
+        latitude, longitude = _validated_coordinates(payload)
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
+    if latitude is None or longitude is None:
+        return jsonify({'error': 'Select a location on Google Maps before saving this destination.'}), 400
     dtype = str(payload.get('type') or 'apartment').strip()
     corridor = str(payload.get('corridor') or '').strip()
     destination = DeliveryDestination(
@@ -356,8 +403,8 @@ def admin_create_destination():
         type=dtype,
         corridor=corridor,
         address=str(payload.get('address') or '').strip(),
-        latitude=payload.get('latitude'),
-        longitude=payload.get('longitude'),
+        latitude=latitude,
+        longitude=longitude,
         is_active=bool(payload.get('is_active', True)),
     )
     db.session.add(destination)
@@ -374,6 +421,15 @@ def admin_update_destination(destination_id):
     if destination is None:
         return jsonify({'error': 'Destination not found.'}), 404
     payload = request.get_json(silent=True) or {}
+    if 'latitude' in payload or 'longitude' in payload:
+        try:
+            latitude, longitude = _validated_coordinates(payload)
+        except ValueError as error:
+            return jsonify({'error': str(error)}), 400
+        if latitude is None or longitude is None:
+            return jsonify({'error': 'Latitude and longitude must be supplied together.'}), 400
+        destination.latitude = latitude
+        destination.longitude = longitude
     if 'zone_id' in payload:
         zone = db.session.get(DeliveryZone, payload.get('zone_id'))
         if zone is None:
@@ -390,10 +446,6 @@ def admin_update_destination(destination_id):
         destination.corridor = str(payload.get('corridor') or '').strip()
     if 'address' in payload:
         destination.address = str(payload.get('address') or '').strip()
-    if 'latitude' in payload:
-        destination.latitude = payload.get('latitude')
-    if 'longitude' in payload:
-        destination.longitude = payload.get('longitude')
     if 'is_active' in payload:
         destination.is_active = bool(payload.get('is_active'))
     db.session.commit()
