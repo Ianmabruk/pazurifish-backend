@@ -31,6 +31,7 @@ from app.models import (
     OrderItem,
     OrderStatusUpdate,
     Product,
+    ProductSpecification,
     ProductMediaCleanupJob,
     ProductVariation,
     RechargeRequest,
@@ -716,6 +717,9 @@ def bulk_delete_products(product_ids, confirmation):
             db.session.execute(
                 delete(ProductVariation).where(ProductVariation.id.in_(variation_ids))
             )
+        db.session.execute(
+            delete(ProductSpecification).where(ProductSpecification.product_id.in_(deletable_ids))
+        )
         deleted = db.session.execute(delete(Product).where(Product.id.in_(deletable_ids)))
         deleted_count = int(deleted.rowcount or 0)
         if deleted_count != len(deletable_ids):

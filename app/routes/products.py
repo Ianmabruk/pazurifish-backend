@@ -101,9 +101,11 @@ def sync_product_specifications(product: Product, payload: dict):
         label = str(item.get('label') or '').strip()
         if not label:
             continue
+        value = str(item.get('value') or '').strip()
         try:
             quantity_value = float(item.get('quantity_value', 1) or 1)
-            unit = canonical_unit(item.get('unit') or payload.get('unit') or product.unit)
+            raw_unit = str(item.get('unit') or payload.get('unit') or product.unit or 'kg').strip()
+            unit = canonical_unit(raw_unit) if raw_unit.lower() not in {'', 'text'} else 'kg'
             price = float(item.get('price', 0) or 0)
         except (TypeError, ValueError):
             continue
@@ -112,6 +114,7 @@ def sync_product_specifications(product: Product, payload: dict):
         db.session.add(ProductSpecification(
             product_id=product.id,
             label=label,
+            value=value,
             quantity_value=quantity_value,
             unit=unit,
             pricing_type=str(item.get('pricing_type') or 'calculated'),
@@ -303,7 +306,10 @@ def make_product(payload: dict) -> Product:
 def get_products():
     page = max(request.args.get('page', 1, type=int), 1)
     per_page = min(max(request.args.get('per_page', 100, type=int), 1), 100)
-    query = Product.query.filter_by(is_available=True).options(joinedload(Product.variations))
+    query = Product.query.filter_by(is_available=True).options(
+        joinedload(Product.variations),
+        joinedload(Product.specifications_records),
+    )
     category = request.args.get('category', '').strip()
     category_id = request.args.get('category_id')
     search = request.args.get('search', '').strip()
@@ -333,7 +339,10 @@ def get_products():
 
 @products_bp.get('/products/<int:product_id>')
 def get_product(product_id):
-    product = Product.query.get_or_404(product_id)
+    product = Product.query.options(
+        joinedload(Product.variations),
+        joinedload(Product.specifications_records),
+    ).filter_by(id=product_id).first_or_404()
     return jsonify({'product': product.to_dict()})
 
 
@@ -467,7 +476,10 @@ def admin_products():
     admin = get_authenticated_admin()
     if admin is None:
         return jsonify({'error': 'Unauthorized'}), 401
-    products = [product.to_dict() for product in Product.query.options(joinedload(Product.variations)).order_by(Product.name.asc()).all()]
+    products = [product.to_dict() for product in Product.query.options(
+        joinedload(Product.variations),
+        joinedload(Product.specifications_records),
+    ).order_by(Product.name.asc()).all()]
     return jsonify({'products': products})
 
 
@@ -610,6 +622,7 @@ def add_product_specification(product_id):
         return jsonify({'error': 'Product not found'}), 404
     payload = request.get_json(silent=True) or {}
     label = str(payload.get('label') or '').strip()
+    value = str(payload.get('value') or '').strip()
     quantity_value = float(payload.get('quantity_value') or 1)
     unit = str(payload.get('unit') or 'kg').lower()
     pricing_type = str(payload.get('pricing_type') or 'calculated')
@@ -639,6 +652,7 @@ def add_product_specification(product_id):
     spec = ProductSpecification(
         product_id=product.id,
         label=label,
+        value=value,
         quantity_value=quantity_value,
         unit=unit,
         pricing_type=pricing_type,
@@ -669,6 +683,7 @@ def update_product_specification(product_id, spec_id):
         return jsonify({'error': 'Specification not found'}), 404
     payload = request.get_json(silent=True) or {}
     label = str(payload.get('label') or spec.label).strip()
+    value = str(payload.get('value', spec.value) or '').strip()
     quantity_value = float(payload.get('quantity_value', spec.quantity_value))
     unit = str(payload.get('unit', spec.unit) or 'kg').lower()
     pricing_type = str(payload.get('pricing_type', spec.pricing_type) or 'calculated')
@@ -687,6 +702,7 @@ def update_product_specification(product_id, spec_id):
         return jsonify({'error': 'Price cannot be negative'}), 400
     
     spec.label = label
+    spec.value = value
     spec.quantity_value = quantity_value
     spec.unit = unit
     spec.pricing_type = pricing_type

@@ -52,6 +52,13 @@ class Product(db.Model):
     )
 
     variations = db.relationship('ProductVariation', backref='product', lazy=True, cascade='all, delete-orphan')
+    specifications_records = db.relationship(
+        'ProductSpecification',
+        backref='product',
+        lazy=True,
+        cascade='all, delete-orphan',
+        order_by='ProductSpecification.sort_order',
+    )
 
     def to_dict(self):
         try:
@@ -60,7 +67,7 @@ class Product(db.Model):
             serving_sizes = []
         if not isinstance(serving_sizes, list):
             serving_sizes = []
-        explicit_specs = ProductSpecification.query.filter_by(product_id=self.id).order_by(ProductSpecification.sort_order.asc()).all()
+        explicit_specs = self.specifications_records
         specs = []
         if explicit_specs:
             specs = [
@@ -148,6 +155,7 @@ class ProductSpecification(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False, index=True)
     label = db.Column(db.String(200), nullable=False, default='')
+    value = db.Column(db.Text, nullable=False, default='')
     quantity_value = db.Column(db.Float, nullable=False, default=1.0)
     unit = db.Column(db.String(50), nullable=False, default='kg')
     pricing_type = db.Column(db.String(20), nullable=False, default='calculated')
@@ -168,6 +176,7 @@ class ProductSpecification(db.Model):
             'id': self.id,
             'product_id': self.product_id,
             'label': self.label,
+            'value': str(self.value or ''),
             'quantity_value': float(self.quantity_value),
             'unit': self.unit,
             'pricing_type': self.pricing_type,

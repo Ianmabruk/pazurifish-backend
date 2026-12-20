@@ -128,6 +128,20 @@ def ensure_schema_compatibility():
     inspector = inspect(db.engine)
     tables = set(inspector.get_table_names())
 
+    if 'product_specifications' in tables:
+        specification_columns = {
+            column['name'] for column in inspector.get_columns('product_specifications')
+        }
+        if 'value' not in specification_columns:
+            dialect = db.engine.dialect.name
+            ddl = (
+                'ALTER TABLE product_specifications ADD COLUMN value TEXT DEFAULT \'\''
+                if dialect in {'postgresql', 'sqlite'}
+                else 'ALTER TABLE product_specifications ADD COLUMN value TEXT'
+            )
+            with db.engine.begin() as conn:
+                conn.execute(text(ddl))
+
     if 'stock_movements' in tables:
         stock_columns = {
             column['name']: column
