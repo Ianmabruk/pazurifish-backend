@@ -9,6 +9,7 @@ from app.extensions import db
 from app.google_maps import GoogleMapsError
 from app.models import (
     Customer,
+    CustomerActivityEvent,
     DeliveryDestination,
     DeliveryZone,
     LegalAcceptance,
@@ -502,6 +503,28 @@ def create_order():
         ))
 
     db.session.commit()
+    checkout_customer = None
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        checkout_token = auth_header.split(' ', 1)[1].strip()
+        checkout_customer = Customer.query.filter_by(auth_token=checkout_token).first()
+    if checkout_customer is None:
+        phone_variants = {phone, f'+{phone}', f'0{phone[3:]}' if len(phone) >= 4 else ''}
+        phone_variants.discard('')
+        checkout_customer = Customer.query.filter(Customer.phone.in_(list(phone_variants))).first()
+    if checkout_customer is not None:
+        event_key = f'checkout-complete:{order.id}'
+        existing_checkout_event = CustomerActivityEvent.query.filter_by(event_key=event_key).first()
+        if existing_checkout_event is None:
+            db.session.add(CustomerActivityEvent(
+                customer_id=checkout_customer.id,
+                event_type='checkout_complete',
+                event_key=event_key,
+                session_id=str(payload.get('session_id') or '')[:120] or None,
+                order_id=order.id,
+                success=True,
+            ))
+            db.session.commit()
     order_response = Order.query.get(order.id).to_dict()
     try:
         notify_order_created(order)

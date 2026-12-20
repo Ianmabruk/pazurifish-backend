@@ -60,21 +60,26 @@ class Product(db.Model):
             serving_sizes = []
         if not isinstance(serving_sizes, list):
             serving_sizes = []
+        explicit_specs = ProductSpecification.query.filter_by(product_id=self.id).order_by(ProductSpecification.sort_order.asc()).all()
         specs = []
-        if self.specifications:
+        if explicit_specs:
+            specs = [
+                spec.to_dict()
+                for spec in explicit_specs
+                if spec.is_available and str(spec.label or '').strip()
+            ]
+        elif self.specifications:
             try:
-                for spec in json.loads(self.specifications):
-                    if isinstance(spec, dict):
-                        specs.append(spec)
-                    else:
-                        specs.append({'label': str(spec), 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0})
+                legacy_specs = json.loads(self.specifications)
+                if isinstance(legacy_specs, list):
+                    for spec in legacy_specs:
+                        if isinstance(spec, dict):
+                            specs.append(spec)
+                        elif str(spec).strip():
+                            specs.append({'label': str(spec), 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0})
             except (TypeError, ValueError):
-                specs = [{'label': self.specifications or '', 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0}]
-        
-        # Also load explicit specifications from the new model
-        explicit_specs = ProductSpecification.query.filter_by(product_id=self.id, is_available=True).order_by(ProductSpecification.sort_order.asc()).all()
-        for spec in explicit_specs:
-            specs.append(spec.to_dict())
+                if str(self.specifications).strip():
+                    specs = [{'label': self.specifications.strip(), 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0}]
         
         return {
             'id': self.id,
@@ -395,6 +400,21 @@ class AnalyticsEvent(db.Model):
     path = db.Column(db.String(255), nullable=False, default='/')
     page_title = db.Column(db.String(255), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
+class CustomerActivityEvent(db.Model):
+    __tablename__ = 'customer_activity_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False, index=True)
+    event_type = db.Column(db.String(40), nullable=False, index=True)
+    event_key = db.Column(db.String(120), unique=True, index=True)
+    session_id = db.Column(db.String(120), nullable=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=True, index=True)
+    success = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+    customer = db.relationship('Customer', backref=db.backref('activity_events', lazy=True))
 
 
 class Order(db.Model):

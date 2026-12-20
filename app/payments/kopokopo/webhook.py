@@ -25,6 +25,7 @@ from app.payments.kopokopo.exceptions import KopokopoWebhookError
 from app.routes.wallet import calculate_loyalty_points, _send_wallet_credited_email
 from app.phone_numbers import normalize_kenyan_phone
 from app.wallet_recharges import RechargeVerificationError, process_verified_recharge
+from app.order_notifications import notify_payment_confirmed
 
 logger = logging.getLogger(__name__)
 
@@ -381,6 +382,11 @@ def _process_webhook_event(event: Dict[str, Any], webhook_event=None) -> None:
         webhook_event.processed_at = datetime.utcnow()
     try:
         db.session.commit()
+        if will_be_fully_paid:
+            try:
+                notify_payment_confirmed(order)
+            except Exception:
+                logger.exception("Telegram payment confirmation dispatch failed for order %s", order.id)
 
         logger.info("Successfully processed webhook for order %s, payment %s", order.id, payment_id)
     except Exception as exc:

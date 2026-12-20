@@ -12,6 +12,12 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models import AdminPushSubscription, AdminSetting, Order, OrderNotificationDelivery
+from app.telegram_notifications import (
+    format_new_order_message,
+    format_payment_confirmation_message,
+    send_telegram_message,
+    telegram_is_enabled,
+)
 
 
 def _setting(key, default=''):
@@ -250,6 +256,13 @@ def notify_order_created(order):
         if delivery is not None and delivery.status != 'sent':
             _attempt(delivery, lambda: _send_whatsapp(order))
 
+    if telegram_is_enabled():
+        channels_configured = True
+        chat_id = os.getenv('TELEGRAM_CHAT_ID', '').strip()
+        delivery = _delivery(order, 'telegram', chat_id, f'order:{order.id}:telegram:new')
+        if delivery is not None and delivery.status != 'sent':
+            _attempt(delivery, lambda: send_telegram_message(format_new_order_message(order)))
+
     if not channels_configured:
         delivery = _delivery(order, 'push', 'No configured notification channel', f'order:{order.id}:unconfigured')
         if delivery is not None and delivery.status != 'sent':
@@ -263,6 +276,15 @@ def send_test_push(subscription):
         'url': '/admin',
         'test': True,
     })
+
+
+def notify_payment_confirmed(order):
+    if not telegram_is_enabled():
+        return
+    chat_id = os.getenv('TELEGRAM_CHAT_ID', '').strip()
+    delivery = _delivery(order, 'telegram', chat_id, f'order:{order.id}:telegram:paid')
+    if delivery is not None and delivery.status != 'sent':
+        _attempt(delivery, lambda: send_telegram_message(format_payment_confirmation_message(order)))
 
 
 def retry_delivery(delivery):
@@ -281,6 +303,12 @@ def retry_delivery(delivery):
         _send_email(order, _public_order_payload(order))
     elif delivery.channel == 'whatsapp':
         _send_whatsapp(order)
+    elif delivery.channel == 'telegram':
+        if 'paid' in delivery.event_key:
+            _send = lambda: send_telegram_message(format_payment_confirmation_message(order))
+        else:
+            _send = lambda: send_telegram_message(format_new_order_message(order))
+        _send()
     else:
         raise ValueError('This notification channel cannot be retried.')
     _record_result(delivery)

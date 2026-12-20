@@ -1,6 +1,7 @@
 import re
 import secrets
 from datetime import datetime, timedelta
+from uuid import uuid4
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
@@ -9,6 +10,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from app.extensions import db
 from app.models import (
     Customer,
+    CustomerActivityEvent,
     LegalAcceptance,
     LoyaltyAccount,
     LoyaltySettings,
@@ -34,6 +36,23 @@ from app.pin_security import (
 )
 
 customer_auth_bp = Blueprint('customer_auth', __name__, url_prefix='/api/customer')
+
+
+def record_customer_activity(customer, event_type, event_key=None, session_id=None, order_id=None, success=True):
+    if event_key:
+        existing = CustomerActivityEvent.query.filter_by(event_key=event_key).first()
+        if existing is not None:
+            return existing
+    event = CustomerActivityEvent(
+        customer_id=customer.id,
+        event_type=event_type,
+        event_key=event_key,
+        session_id=session_id,
+        order_id=order_id,
+        success=bool(success),
+    )
+    db.session.add(event)
+    return event
 
 
 def validate_pin(pin: str) -> bool:
@@ -80,6 +99,11 @@ def register_customer():
         token = secrets.token_urlsafe(32)
         existing.auth_token = token
         existing.updated_at = datetime.utcnow()
+        record_customer_activity(
+            existing,
+            'login',
+            event_key=f'login:{existing.id}:{token}',
+        )
         db.session.commit()
         loyalty_account = LoyaltyAccount.query.filter_by(customer_id=existing.id).first()
         if loyalty_account is None:
@@ -142,6 +166,11 @@ def register_customer():
                 total_redeemed=0,
             )
             db.session.add(loyalty_account)
+        record_customer_activity(
+            customer,
+            'registration',
+            event_key=f'registration:{customer.id}',
+        )
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -188,6 +217,11 @@ def login_customer():
     token = secrets.token_urlsafe(32)
     customer.auth_token = token
     customer.updated_at = datetime.utcnow()
+    record_customer_activity(
+        customer,
+        'login',
+        event_key=f'login:{customer.id}:{token}',
+    )
     db.session.commit()
 
     loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
@@ -197,6 +231,29 @@ def login_customer():
         'customer': customer.to_dict(),
         'loyalty': loyalty_account.to_dict() if loyalty_account else None,
     }), 200
+
+
+@customer_auth_bp.post('/checkout/start')
+def start_checkout_visit():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+    customer = get_customer_from_token(token)
+    if customer is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    session_id = str(payload.get('session_id') or '').strip()[:120]
+    event_key = f"checkout-start:{customer.id}:{session_id}" if session_id else f"checkout-start:{customer.id}:{uuid4().hex}"
+    record_customer_activity(
+        customer,
+        'checkout_start',
+        event_key=event_key,
+        session_id=session_id or None,
+    )
+    db.session.commit()
+    return jsonify({'tracked': True}), 201
 
 
 @customer_auth_bp.post('/change-pin')

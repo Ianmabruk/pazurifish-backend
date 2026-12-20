@@ -56,6 +56,78 @@ def sync_product_variations(product: Product, payload: dict):
             existing.is_active = False
 
 
+def sync_product_specifications(product: Product, payload: dict):
+    if 'specifications_data' not in payload and 'selected_specifications' not in payload:
+        return
+
+    specifications_data = payload.get('specifications_data', [])
+    if isinstance(specifications_data, str):
+        try:
+            specifications_data = json.loads(specifications_data)
+        except (TypeError, ValueError):
+            specifications_data = []
+
+    if not isinstance(specifications_data, list):
+        specifications_data = []
+
+    if not specifications_data:
+        selected_specifications = payload.get('selected_specifications', [])
+        if isinstance(selected_specifications, str):
+            try:
+                selected_specifications = json.loads(selected_specifications)
+            except (TypeError, ValueError):
+                selected_specifications = []
+        if isinstance(selected_specifications, list):
+            specifications_data = [
+                {
+                    'label': str(item).strip(),
+                    'quantity_value': 1,
+                    'unit': canonical_unit(payload.get('unit') or product.unit),
+                    'pricing_type': 'calculated',
+                    'price': float(product.selling_price or 0),
+                    'is_price_overridden': False,
+                    'is_available': True,
+                    'sort_order': index,
+                }
+                for index, item in enumerate(selected_specifications)
+                if isinstance(item, (str, int, float)) and str(item).strip()
+            ]
+
+    ProductSpecification.query.filter_by(product_id=product.id).delete(synchronize_session=False)
+
+    for index, item in enumerate(specifications_data):
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get('label') or '').strip()
+        if not label:
+            continue
+        try:
+            quantity_value = float(item.get('quantity_value', 1) or 1)
+            unit = canonical_unit(item.get('unit') or payload.get('unit') or product.unit)
+            price = float(item.get('price', 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if quantity_value < 0 or price < 0:
+            continue
+        db.session.add(ProductSpecification(
+            product_id=product.id,
+            label=label,
+            quantity_value=quantity_value,
+            unit=unit,
+            pricing_type=str(item.get('pricing_type') or 'calculated'),
+            price=price,
+            is_price_overridden=bool(item.get('is_price_overridden', False)),
+            is_available=bool(item.get('is_available', True)),
+            sort_order=int(item.get('sort_order', index) if str(item.get('sort_order', index)).isdigit() else index),
+        ))
+    db.session.flush()
+    product.specifications = json.dumps([
+        spec.to_dict()
+        for spec in ProductSpecification.query.filter_by(product_id=product.id).order_by(ProductSpecification.sort_order.asc()).all()
+        if spec.is_available
+    ])
+
+
 def generate_product_sku() -> str:
     existing_numbers = []
     for (sku,) in Product.query.with_entities(Product.sku).all():
@@ -192,10 +264,6 @@ def make_product(payload: dict) -> Product:
             else:
                 specs.append({'label': str(item), 'quantity_value': 1, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0})
         specifications_data = specs
-    
-    # Ensure we have at least one specification
-    if not specifications_data:
-        specifications_data = [{'label': name, 'quantity_value': 1, 'unit': unit, 'pricing_type': 'calculated', 'price': selling_price, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0}]
     
     # Build the specifications text for backward compatibility
     specifications_text_parts = []
@@ -386,6 +454,7 @@ def manage_product(product_id):
     # as specifications_data is already handled above.
     try:
         sync_product_variations(product, payload)
+        sync_product_specifications(product, payload)
         db.session.commit()
     except ValueError as error:
         db.session.rollback()
@@ -452,6 +521,7 @@ def admin_create_product():
     try:
         db.session.flush()
         sync_product_variations(product, payload)
+        sync_product_specifications(product, payload)
         db.session.commit()
     except (IntegrityError, ValueError) as error:
         db.session.rollback()

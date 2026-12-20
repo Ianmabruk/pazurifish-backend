@@ -24,6 +24,7 @@ from app.payments.kopokopo.exceptions import KopokopoAPIError, KopokopoAuthentic
 from app.routes.wallet import calculate_loyalty_points, _send_wallet_credited_email
 from app.phone_numbers import normalize_kenyan_phone
 from app.wallet_recharges import RechargeVerificationError, process_verified_recharge
+from app.order_notifications import notify_payment_confirmed
 
 logger = logging.getLogger(__name__)
 
@@ -343,8 +344,14 @@ class PaymentPollingService:
                                     db.session.add(loyalty_tx)
                                     logger.info("Awarded %d loyalty points to customer %s for order %s via polling", points_earned, customer.id, order.id)
 
+        confirmed_order = order if 'order' in locals() and 'will_be_fully_paid' in locals() and will_be_fully_paid else None
         try:
             db.session.commit()
+            if confirmed_order is not None:
+                try:
+                    notify_payment_confirmed(confirmed_order)
+                except Exception:
+                    logger.exception("Telegram payment confirmation dispatch failed for order %s", confirmed_order.id)
         except Exception:
             logger.exception("Failed to commit payment status update for payment %s", payment.payment_id)
             db.session.rollback()
