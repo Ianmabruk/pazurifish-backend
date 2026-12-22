@@ -62,7 +62,9 @@ def list_offers():
             'display_location': 'offers',
             'is_published': True,
         })
-    return jsonify({'offers': active})
+    response = jsonify({'offers': active})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return response
 
 
 @offers_bp.route('/admin/offers', methods=['GET', 'POST'])

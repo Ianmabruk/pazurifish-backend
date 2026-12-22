@@ -3,7 +3,7 @@ from sqlalchemy import func
 import re
 from urllib.parse import urlparse
 
-from app.category_names import APPROVED_CATEGORY_NAMES, canonical_category_record_name
+from app.category_names import canonical_category_record_name
 from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import Category, Product
@@ -70,10 +70,10 @@ def _validated_boolean(payload, key, default=None):
 
 
 def _category_name_exists(name, exclude_id=None):
-    normalized_name = name.casefold()
+    normalized_name = re.sub(r'\s+', ' ', name).strip().casefold()
     return any(
         category.id != exclude_id
-        and canonical_category_record_name(category.name).casefold() == normalized_name
+        and re.sub(r'\s+', ' ', canonical_category_record_name(category.name)).strip().casefold() == normalized_name
         for category in Category.query.all()
     )
 
@@ -81,13 +81,17 @@ def _category_name_exists(name, exclude_id=None):
 @categories_bp.get('/categories')
 def list_categories():
     categories = Category.query.filter_by(is_active=True).order_by(Category.display_order.asc(), Category.id.asc()).all()
-    return jsonify({'categories': [category.to_dict() for category in categories]})
+    response = jsonify({'categories': [category.to_dict() for category in categories]})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return response
 
 
 @categories_bp.get('/categories/homepage')
 def homepage_categories():
     categories = Category.query.filter_by(is_active=True, show_on_homepage=True).order_by(Category.display_order.asc(), Category.id.asc()).all()
-    return jsonify({'categories': [category.to_dict() for category in categories]})
+    response = jsonify({'categories': [category.to_dict() for category in categories]})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return response
 
 
 @categories_bp.route('/admin/categories', methods=['GET', 'POST'])
@@ -100,8 +104,6 @@ def manage_categories():
         name = canonical_category_record_name(payload.get('name', ''))
         if not name:
             return jsonify({'error': 'Category name is required.'}), 400
-        if name not in APPROVED_CATEGORY_NAMES:
-            return jsonify({'error': 'Only the four approved Pazuri Fish categories are available.'}), 400
         if _category_name_exists(name):
             return jsonify({'error': 'Category already exists.'}), 400
         base_slug = generate_slug(name)
@@ -181,8 +183,6 @@ def manage_category(category_id):
             name = canonical_category_record_name(payload['name'])
             if not name:
                 raise ValueError('Category name is required.')
-            if name not in APPROVED_CATEGORY_NAMES:
-                raise ValueError('Only the four approved Pazuri Fish categories are available.')
             if _category_name_exists(name, exclude_id=category_id):
                 raise ValueError('Category already exists.')
         image_url = _validated_image_url(payload['image_url']) if 'image_url' in payload else None

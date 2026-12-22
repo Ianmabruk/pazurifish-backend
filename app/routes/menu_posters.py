@@ -78,7 +78,9 @@ def list_public_menu_posters():
         is_published=True,
         is_deleted=False,
     ).order_by(MenuPoster.display_order.asc(), MenuPoster.id.asc()).all()
-    return jsonify({'posters': [poster.to_dict(use_cdn=True) for poster in posters]})
+    response = jsonify({'posters': [poster.to_dict(use_cdn=True) for poster in posters]})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return response
 
 
 @menu_posters_bp.get('/admin/menu/posters')

@@ -24,7 +24,6 @@ from app.category_names import (
     FISH_BUTCHERIES,
     FISH_AND_CRAFT_KITCHEN,
     migrate_category_display_names,
-    reconcile_approved_categories,
 )
 from app.delivery_config import (
     ZONE_3_BASE_FEE_KES,
@@ -264,6 +263,12 @@ def ensure_schema_compatibility():
             if column_name not in product_columns:
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
+
+    if 'product_variations' in tables:
+        variation_columns = {column['name'] for column in inspector.get_columns('product_variations')}
+        if 'is_default' not in variation_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE product_variations ADD COLUMN is_default BOOLEAN DEFAULT FALSE'))
 
     if 'order_items' in tables:
         order_item_columns = {column['name'] for column in inspector.get_columns('order_items')}
@@ -1104,7 +1109,6 @@ def create_app():
 
         if seed_initial_catalog_content:
             migrate_fish_kraft_category_name()
-            reconcile_approved_categories(db)
         if os.getenv('PAZURI_MIGRATE_CATEGORY_DISPLAY_NAMES', 'false').strip().lower() in {
             '1', 'true', 'yes', 'on',
         }:

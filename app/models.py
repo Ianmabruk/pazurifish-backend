@@ -127,6 +127,7 @@ class ProductVariation(db.Model):
     selling_price = db.Column(db.Float, nullable=False, default=0.0)
     stock_quantity = db.Column(db.Integer, nullable=False, default=0)
     is_active = db.Column(db.Boolean, nullable=False, default=True, index=True)
+    is_default = db.Column(db.Boolean, nullable=False, default=False, index=True)
     display_order = db.Column(db.Integer, nullable=False, default=0)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -145,6 +146,7 @@ class ProductVariation(db.Model):
             'price': float(self.selling_price),
             'stock_quantity': int(self.stock_quantity),
             'is_active': bool(self.is_active),
+            'is_default': bool(self.is_default),
             'display_order': int(self.display_order),
         }
 

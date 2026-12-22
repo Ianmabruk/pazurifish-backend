@@ -1743,6 +1743,57 @@ def test_loyalty_rules_use_floor_per_ksh100_and_ten_ksh_per_point():
         assert calculate_loyalty_points(500) == 5
 
 
+def test_weight_variations_are_persisted_and_validated(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        product = Product.query.filter_by(unit='kg').first()
+        if product is None:
+            category = Category.query.filter_by(name='Raw Fish Butchery').first()
+            product = Product(
+                name='Weight test tilapia',
+                description='Weight test',
+                category='Raw Fish Butchery',
+                category_id=category.id if category else None,
+                selling_price=500,
+                unit='kg',
+                stock_quantity=20,
+                is_available=True,
+            )
+            db.session.add(product)
+            db.session.commit()
+            product_id = product.id
+        else:
+            product_id = product.id
+
+    response = client.put(
+        f'/api/admin/products/{product_id}',
+        headers=headers,
+        json={
+            'unit': 'kg',
+            'variations': [
+                {'name': '500g', 'selling_price': 250, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
+                {'name': '1kg', 'selling_price': 500, 'stock_quantity': 5, 'is_active': True, 'is_default': False},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert response.get_json()['product']['variations'][0]['name'] == '500g'
+    assert response.get_json()['product']['variations'][0]['is_default'] is True
+
+    duplicate = client.put(
+        f'/api/admin/products/{product_id}',
+        headers=headers,
+        json={'variations': [
+            {'name': '500g', 'selling_price': 250, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
+            {'name': '500g', 'selling_price': 500, 'stock_quantity': 5, 'is_active': True, 'is_default': False},
+        ]},
+    )
+    assert duplicate.status_code == 400
+    assert 'unique' in duplicate.get_json()['error'].lower()
+
+
 def test_product_variation_is_saved_in_order_items():
     app = create_app()
     client = app.test_client()
