@@ -1773,14 +1773,32 @@ def test_weight_variations_are_persisted_and_validated(monkeypatch):
         json={
             'unit': 'kg',
             'variations': [
-                {'name': '500g', 'selling_price': 250, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
-                {'name': '1kg', 'selling_price': 500, 'stock_quantity': 5, 'is_active': True, 'is_default': False},
+                {'name': '200g', 'selling_price': 150, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
+                {'name': '300g', 'selling_price': 220, 'stock_quantity': 7, 'is_active': True, 'is_default': False},
+                {'name': '400g', 'selling_price': 290, 'stock_quantity': 6, 'is_active': True, 'is_default': False},
+                {'name': '500g', 'selling_price': 350, 'stock_quantity': 5, 'is_active': True, 'is_default': False},
+                {'name': '700g', 'selling_price': 480, 'stock_quantity': 4, 'is_active': True, 'is_default': False},
+                {'name': '1kg', 'selling_price': 680, 'stock_quantity': 3, 'is_active': True, 'is_default': False},
+                {'name': '1.1kg', 'selling_price': 740, 'stock_quantity': 2, 'is_active': True, 'is_default': False},
+                {'name': '1.2kg', 'selling_price': 810, 'stock_quantity': 1, 'is_active': True, 'is_default': False},
             ],
         },
     )
     assert response.status_code == 200
-    assert response.get_json()['product']['variations'][0]['name'] == '500g'
+    assert [item['name'] for item in response.get_json()['product']['variations']] == [
+        '200g', '300g', '400g', '500g', '700g', '1kg', '1.1kg', '1.2kg',
+    ]
     assert response.get_json()['product']['variations'][0]['is_default'] is True
+
+    invalid_weight = client.put(
+        f'/api/admin/products/{product_id}',
+        headers=headers,
+        json={'variations': [
+            {'name': '100g', 'selling_price': 100, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
+        ]},
+    )
+    assert invalid_weight.status_code == 400
+    assert '200g' in invalid_weight.get_json()['error']
 
     duplicate = client.put(
         f'/api/admin/products/{product_id}',
@@ -1953,7 +1971,7 @@ def test_category_crud_preserves_product_data_and_deleted_categories_stay_delete
         db.session.commit()
 
     duplicate = client.post('/api/admin/categories', headers=headers, json={
-        'name': 'Raw Fish Butchery',
+        'name': 'Fish Butchery',
         'description': 'Fresh fish selection',
         'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/raw-fish.jpg',
         'display_order': 1,
@@ -2009,6 +2027,29 @@ def test_category_crud_preserves_product_data_and_deleted_categories_stay_delete
         assert saved_product.selling_price == 750
         assert saved_product.stock_quantity == 8
         assert saved_product.image_url.endswith('/product.jpg')
+    updated_homepage = client.get('/api/categories/homepage').get_json()['categories']
+    updated_public_category = next(item for item in updated_homepage if item['id'] == category_id)
+    assert updated_public_category['name'] == 'Raw Fish Butchery'
+    assert updated_public_category['image_url'].endswith('/cooked-fish.jpg')
+
+    created_category = client.post('/api/admin/categories', headers=headers, json={
+        'name': 'Seasonal Catch',
+        'description': 'Seasonal offerings',
+        'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/seasonal-catch.jpg',
+        'display_order': 7,
+    })
+    assert created_category.status_code == 201
+    seasonal = created_category.get_json()['category']
+    assert seasonal['name'] == 'Seasonal Catch'
+    assert seasonal['id'] > 0
+    duplicate_created_category = client.post('/api/admin/categories', headers=headers, json={
+        'name': '  Seasonal   Catch ',
+        'description': 'Duplicate should not be created',
+        'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/seasonal-catch.jpg',
+        'display_order': 8,
+    })
+    assert duplicate_created_category.status_code == 400
+    assert any(item['id'] == seasonal['id'] for item in client.get('/api/categories/homepage').get_json()['categories'])
 
     target_id = next(
         item['id'] for item in existing_categories.get_json()['categories']

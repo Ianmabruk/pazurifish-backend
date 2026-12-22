@@ -18,16 +18,16 @@ from app.routes.auth import get_authenticated_admin
 products_bp = Blueprint('products', __name__, url_prefix='/api')
 
 
-def parse_weight_grams(name: str) -> float:
+def parse_weight_grams(name: str) -> int:
     import re
     match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(g|kg)\s*', str(name).strip(), re.IGNORECASE)
     if not match:
-        raise ValueError('Each weight option must use a value and unit, such as 500g or 1.5kg.')
+        raise ValueError('Each weight option must use a value and unit, such as 200g or 1.1kg.')
     amount = float(match.group(1))
     grams = amount * (1000 if match.group(2).casefold() == 'kg' else 1)
-    if not math.isfinite(grams) or grams <= 0:
-        raise ValueError('Weight options must be positive.')
-    return grams
+    if not math.isfinite(grams) or not grams.is_integer() or grams < 200 or grams % 100 != 0:
+        raise ValueError('Weight options must be at least 200g and increase in 100g increments.')
+    return int(grams)
 
 
 def sync_product_variations(product: Product, payload: dict):
@@ -79,6 +79,8 @@ def sync_product_variations(product: Product, payload: dict):
         variation.stock_quantity = stock
         variation.is_active = bool(variation_payload.get('is_active', True))
         is_default = bool(variation_payload.get('is_default', False))
+        if is_default and not variation.is_active:
+            raise ValueError('The default weight option must be enabled.')
         if is_default:
             default_count += 1
         variation.is_default = is_default
@@ -87,6 +89,8 @@ def sync_product_variations(product: Product, payload: dict):
         seen_ids.add(variation.id)
     if default_count > 1:
         raise ValueError('Only one variation can be the default.')
+    if variations and not any(bool(variation_payload.get('is_active', True)) for variation_payload in variations):
+        raise ValueError('At least one weight option must be enabled.')
     if variations and default_count == 0:
         first_active = next((variation_payload for variation_payload in variations if variation_payload.get('is_active', True)), None)
         if first_active:
@@ -209,8 +213,9 @@ def payload_bool(payload: dict, key: str, default: bool = False) -> bool:
 
 
 def resolve_product_category(name: str, category_id=None) -> Category:
-    canonical_name = canonical_category_name(name).strip()
-    if not canonical_name:
+    requested_name = ' '.join(str(name or '').split())
+    canonical_name = canonical_category_name(requested_name).strip()
+    if not requested_name:
         raise ValueError('Select a product category.')
 
     if category_id not in (None, ''):
@@ -223,12 +228,18 @@ def resolve_product_category(name: str, category_id=None) -> Category:
         category = db.session.get(Category, category_id)
         if category is None or not category.is_active:
             raise ValueError('The selected category is no longer available. Refresh the category list and try again.')
-        if name:
-            category_name = canonical_category_name(category.name).strip()
-            if category_name.casefold() != canonical_name.casefold():
+        if requested_name:
+            if ' '.join(category.name.split()).casefold() != requested_name.casefold():
                 raise ValueError('The selected category does not match the category name.')
         return category
 
+    exact_matches = [
+        category
+        for category in Category.query.filter_by(is_active=True).all()
+        if ' '.join(category.name.split()).casefold() == requested_name.casefold()
+    ]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
     matching_categories = [
         category
         for category in Category.query.filter_by(is_active=True).all()
@@ -241,8 +252,8 @@ def resolve_product_category(name: str, category_id=None) -> Category:
 
 def make_product(payload: dict) -> Product:
     name = str(payload.get('name') or '').strip()
-    category = canonical_category_name(payload.get('category') or '').strip()
-    category_record = resolve_product_category(category, payload.get('category_id'))
+    category_record = resolve_product_category(payload.get('category') or '', payload.get('category_id'))
+    category = category_record.name
     unit = canonical_unit(payload.get('unit') or '')
     if not name or not category or not unit:
         raise ValueError('Product name, category, and unit are required.')
@@ -430,7 +441,7 @@ def manage_product(product_id):
     except ValueError as error:
         db.session.rollback()
         return jsonify({'error': str(error)}), 400
-    product.category = canonical_category_name(category_record.name)
+    product.category = category_record.name
     product.category_id = category_record.id
     try:
         if 'selling_price' in payload:

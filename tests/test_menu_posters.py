@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from uuid import uuid4
@@ -10,6 +11,7 @@ os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com'
 from app import create_app, ensure_schema_compatibility
 from app.extensions import db
 from app.models import AdminSetting, MenuPoster, Order, OrderItem
+from app.routes import content as content_routes
 
 
 def _admin_client(monkeypatch):
@@ -120,6 +122,55 @@ def test_menu_poster_admin_operations_remain_independent(monkeypatch):
         assert db.session.get(MenuPoster, uploaded_poster['id']).is_deleted is True
         stored_setting = db.session.query(AdminSetting).filter_by(key='featured_menu_config').one()
         assert json.loads(stored_setting.value)['items'][0]['name'] == 'Family Fish Combo'
+
+
+def test_menu_upload_persists_cloudinary_url_and_publishes_to_customer_api(monkeypatch):
+    app, client, headers = _admin_client(monkeypatch)
+    uploaded_files = []
+    cloudinary_url = 'https://res.cloudinary.com/pazuri-test/image/upload/v7/new-menu.webp'
+
+    def fake_cloudinary_upload(image):
+        uploaded_files.append(image.filename)
+        return cloudinary_url
+
+    monkeypatch.setattr(content_routes, 'upload_image_file', fake_cloudinary_upload)
+    upload = client.post(
+        '/api/admin/uploads',
+        headers=headers,
+        data={'file': (io.BytesIO(b'image-bytes'), 'new-menu.webp')},
+        content_type='multipart/form-data',
+    )
+    assert upload.status_code == 201
+    assert uploaded_files == ['new-menu.webp']
+    assert upload.get_json()['image_url'] == cloudinary_url
+
+    created = client.post(
+        '/api/admin/menu/posters',
+        headers=headers,
+        json=_poster_payload(title='New uploaded menu', image_url=upload.get_json()['image_url']),
+    )
+    assert created.status_code == 201
+    poster = created.get_json()['poster']
+    assert poster['is_published'] is True
+    assert poster['image_url'] == cloudinary_url
+    public_posters = client.get('/api/menu/posters').get_json()['posters']
+    assert [item['image_url'] for item in public_posters] == [cloudinary_url]
+
+    replacement_url = 'https://res.cloudinary.com/pazuri-test/image/upload/v8/replacement-menu.webp'
+    updated = client.put(
+        f"/api/admin/menu/posters/{poster['id']}",
+        headers=headers,
+        json=_poster_payload(title='New uploaded menu', image_url=replacement_url),
+    )
+    assert updated.status_code == 200
+    with app.app_context():
+        saved = db.session.get(MenuPoster, poster['id'])
+        assert saved.image_url == replacement_url
+    assert client.get('/api/menu/posters').get_json()['posters'][0]['image_url'] == replacement_url
+
+    deleted = client.delete(f"/api/admin/menu/posters/{poster['id']}", headers=headers)
+    assert deleted.status_code == 200
+    assert client.get('/api/menu/posters').get_json()['posters'] == []
 
 
 def test_menu_poster_order_uses_server_price_and_keeps_poster_reference(monkeypatch):

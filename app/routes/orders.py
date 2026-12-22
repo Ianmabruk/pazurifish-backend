@@ -138,11 +138,24 @@ def create_order():
         variation = None
         variation_id = item.get('variation_id')
         if variation_id:
-            variation = ProductVariation.query.filter_by(id=int(variation_id), product_id=product.id, is_active=True).first()
+            if isinstance(variation_id, bool):
+                return jsonify({'error': 'The selected product variation is invalid.'}), 400
+            try:
+                variation_id = int(variation_id)
+            except (TypeError, ValueError):
+                return jsonify({'error': 'The selected product variation is invalid.'}), 400
+            variation = ProductVariation.query.filter_by(id=variation_id, product_id=product.id, is_active=True).first()
             if variation is None:
                 return jsonify({'error': 'The selected product variation is not available.'}), 400
             if quantity > variation.stock_quantity:
                 return jsonify({'error': f"Only {variation.stock_quantity} units of {variation.name} are available."}), 400
+        elif str(product.unit).casefold() == 'kg':
+            active_variations = ProductVariation.query.filter_by(
+                product_id=product.id,
+                is_active=True,
+            ).count()
+            if active_variations:
+                return jsonify({'error': 'Select an available weight for this product.'}), 400
         unit_price = float(variation.selling_price if variation is not None else product.selling_price)
         line_total = unit_price * quantity
         subtotal += line_total

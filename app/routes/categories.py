@@ -3,7 +3,6 @@ from sqlalchemy import func
 import re
 from urllib.parse import urlparse
 
-from app.category_names import canonical_category_record_name
 from app.admin_deletions import delete_admin_record
 from app.extensions import db
 from app.models import Category, Product
@@ -73,7 +72,7 @@ def _category_name_exists(name, exclude_id=None):
     normalized_name = re.sub(r'\s+', ' ', name).strip().casefold()
     return any(
         category.id != exclude_id
-        and re.sub(r'\s+', ' ', canonical_category_record_name(category.name)).strip().casefold() == normalized_name
+        and re.sub(r'\s+', ' ', category.name).strip().casefold() == normalized_name
         for category in Category.query.all()
     )
 
@@ -101,7 +100,7 @@ def manage_categories():
 
     if request.method == 'POST':
         payload = request.get_json(silent=True) or {}
-        name = canonical_category_record_name(payload.get('name', ''))
+        name = re.sub(r'\s+', ' ', str(payload.get('name') or '')).strip()
         if not name:
             return jsonify({'error': 'Category name is required.'}), 400
         if _category_name_exists(name):
@@ -180,7 +179,7 @@ def manage_category(category_id):
     try:
         name = None
         if 'name' in payload:
-            name = canonical_category_record_name(payload['name'])
+            name = re.sub(r'\s+', ' ', str(payload['name'] or '')).strip()
             if not name:
                 raise ValueError('Category name is required.')
             if _category_name_exists(name, exclude_id=category_id):
