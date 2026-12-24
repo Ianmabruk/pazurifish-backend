@@ -228,6 +228,29 @@ class KopokopoClient:
                 status_code=502,
             ) from exc
 
+        if response.status_code == 401:
+            self.auth.invalidate_token()
+            headers = self._get_headers(idempotency_key=idempotency_key)
+            try:
+                response = self.session.request(
+                    method=method.upper(),
+                    url=url,
+                    json=json_data,
+                    params=params,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            except requests.Timeout as exc:
+                raise KopokopoAPIError(
+                    f"Kopo Kopo {operation} request timed out.",
+                    status_code=504,
+                ) from exc
+            except requests.RequestException as exc:
+                raise KopokopoAPIError(
+                    f"Kopo Kopo {operation} request failed: {exc}",
+                    status_code=502,
+                ) from exc
+
         return self._handle_response(response, operation)
 
     def get(self, path: str, **kwargs) -> Dict[str, Any]:
