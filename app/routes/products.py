@@ -379,13 +379,18 @@ def get_products():
         pattern = f'%{search.lower()}%'
         query = query.filter(db.func.lower(Product.name).like(pattern))
     pagination = query.order_by(Product.featured.desc(), Product.name.asc()).paginate(page=page, per_page=per_page, error_out=False)
-    return jsonify({
+    data = {
         'products': [product.to_dict() for product in pagination.items],
         'total': pagination.total,
         'pages': pagination.pages,
         'page': pagination.page,
         'per_page': pagination.per_page,
-    })
+    }
+    response = jsonify(data)
+    # Cache for 5 minutes with ETag support
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"{hash(str(data))}"'
+    return response
 
 
 @products_bp.get('/products/<int:product_id>')
@@ -464,7 +469,7 @@ def manage_product(product_id):
         return jsonify({'error': 'Product price and stock values cannot be negative.'}), 400
     if image is not None and image.filename:
         try:
-            uploaded_image_url = upload_image_file(image)
+            uploaded_image_url = upload_image_file(image, image_type='product', folder='pazuri-website/products')
         except ImageUploadError as error:
             db.session.rollback()
             return jsonify({'error': str(error)}), error.status_code
@@ -576,7 +581,7 @@ def admin_create_product():
     except ValueError as error:
         return jsonify({'error': str(error)}), 400
     try:
-        product.image_url = upload_image_file(image)
+        product.image_url = upload_image_file(image, image_type='product', folder='pazuri-website/products')
     except ImageUploadError as error:
         return jsonify({'error': str(error)}), error.status_code
     product.idempotency_key = idempotency_key or None

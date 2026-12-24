@@ -60,10 +60,11 @@ def public_deals():
         deal_data['product'] = products[0].to_dict() if products else None
         active.append(deal_data)
 
-    response = jsonify({'deals': active})
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
+    data = {'deals': active}
+    response = jsonify(data)
+    # Cache for 5 minutes with ETag support (deals change less frequently)
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"{hash(str(data))}"'
     return response
 
 

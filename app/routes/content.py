@@ -22,8 +22,9 @@ def upload_image():
     image = request.files.get('file') or request.files.get('image')
     if image is None or not image.filename:
         return jsonify({'error': 'Please select an image file.'}), 400
+    image_type = request.form.get('image_type', 'default')
     try:
-        public_url = upload_image_file(image)
+        public_url = upload_image_file(image, image_type=image_type)
     except ImageUploadError as error:
         return jsonify({'error': str(error)}), error.status_code
     return jsonify({
@@ -41,7 +42,12 @@ def serve_upload(filename):
 def get_hero():
     slides = HeroContent.query.filter(HeroContent.is_published.is_(True)).order_by(HeroContent.sort_order.asc(), HeroContent.id.asc()).all()
     slides = slides[:6]
-    return jsonify({'hero': slides[0].to_dict() if slides else None, 'slides': [slide.to_dict() for slide in slides]})
+    data = {'hero': slides[0].to_dict() if slides else None, 'slides': [slide.to_dict() for slide in slides]}
+    response = jsonify(data)
+    # Cache for 5 minutes with ETag support
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"{hash(str(data))}"'
+    return response
 
 
 @content_bp.route('/admin/content/hero', methods=['GET', 'POST', 'PUT', 'DELETE'])
@@ -142,50 +148,9 @@ def upload_hero_image():
     image = request.files.get('file') or request.files.get('image')
     if image is None:
         return jsonify({'error': 'An image file is required.'}), 400
-    filename = secure_filename(image.filename or '')
-    extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-    if extension not in ALLOWED_IMAGE_TYPES:
-        return jsonify({'error': 'Use a JPG, PNG, or WebP image.'}), 400
-    header = image.stream.read(12)
-    image.stream.seek(0)
-    valid_signatures = {
-        'png': header.startswith(b'\x89PNG\r\n\x1a\n'),
-        'jpg': header.startswith(b'\xff\xd8\xff'),
-        'jpeg': header.startswith(b'\xff\xd8\xff'),
-        'webp': header.startswith(b'RIFF') and header[8:12] == b'WEBP',
-    }
-    if not valid_signatures.get(extension):
-        return jsonify({'error': 'The file contents do not match a supported image format.'}), 400
-    image.seek(0, os.SEEK_END)
-    size = image.tell()
-    image.seek(0)
-    if size > MAX_UPLOAD_BYTES:
-        return jsonify({'error': 'Image must be 5 MB or smaller.'}), 400
-
-    cloud_name = os.getenv('CLOUDINARY_CLOUD_NAME', '').strip()
-    api_key = os.getenv('CLOUDINARY_API_KEY', '').strip()
-    api_secret = os.getenv('CLOUDINARY_API_SECRET', '').strip()
-    if not all([cloud_name, api_key, api_secret]):
-        return jsonify({'error': 'Image upload is not configured on the server'}), 503
-
+    
     try:
-        import cloudinary
-        import cloudinary.uploader
-        cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
-        result = cloudinary.uploader.upload(
-            image,
-            folder='pazuri-website/hero',
-            resource_type='image',
-            overwrite=False,
-            unique_filename=True,
-            transformation=[
-                {'width': 1600, 'height': 1600, 'crop': 'limit'},
-                {'quality': 'auto:good', 'fetch_format': 'auto'},
-            ],
-        )
-        public_url = result.get('secure_url')
-        if not public_url:
-            raise RuntimeError('Cloudinary returned no URL')
+        public_url = upload_image_file(image, image_type='hero', folder='pazuri-website/hero')
         slide = HeroContent(
             title=payload_title(request) or 'FRESH CATCH, DELIVERED EVERY DAY.',
             subtitle='FRESH FROM LAKE VICTORIA',
@@ -199,8 +164,9 @@ def upload_hero_image():
             'slide': slide.to_dict(),
             'image_url': public_url,
             'url': public_url,
-            'public_id': result.get('public_id'),
         }), 201
+    except ImageUploadError as error:
+        return jsonify({'error': str(error)}), error.status_code
     except Exception:
         current_app.logger.exception('Cloudinary hero upload failed')
         return jsonify({'error': 'Image upload failed. Please try again.'}), 502

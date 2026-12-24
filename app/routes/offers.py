@@ -62,8 +62,11 @@ def list_offers():
             'display_location': 'offers',
             'is_published': True,
         })
-    response = jsonify({'offers': active})
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    data = {'offers': active}
+    response = jsonify(data)
+    # Cache for 5 minutes with ETag support
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"{hash(str(data))}"'
     return response
 
 

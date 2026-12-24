@@ -81,7 +81,8 @@ def _category_name_exists(name, exclude_id=None):
 def list_categories():
     categories = Category.query.filter_by(is_active=True).order_by(Category.display_order.asc(), Category.id.asc()).all()
     response = jsonify({'categories': [category.to_dict() for category in categories]})
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"categories-{hash(str([category.updated_at.isoformat() if category.updated_at else category.id for category in categories]))}"'
     return response
 
 
@@ -89,7 +90,8 @@ def list_categories():
 def homepage_categories():
     categories = Category.query.filter_by(is_active=True, show_on_homepage=True).order_by(Category.display_order.asc(), Category.id.asc()).all()
     response = jsonify({'categories': [category.to_dict() for category in categories]})
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"categories-homepage-{hash(str([category.updated_at.isoformat() if category.updated_at else category.id for category in categories]))}"'
     return response
 
 

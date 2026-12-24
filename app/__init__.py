@@ -4,8 +4,6 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -13,7 +11,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
 from app.config import Config, _is_production_runtime
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
     Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
@@ -435,6 +433,7 @@ def ensure_schema_compatibility():
             'ix_product_available_category': 'CREATE INDEX IF NOT EXISTS ix_product_available_category ON products(is_available, category)',
             'ix_product_available_featured': 'CREATE INDEX IF NOT EXISTS ix_product_available_featured ON products(is_available, featured)',
             'ix_product_category_featured': 'CREATE INDEX IF NOT EXISTS ix_product_category_featured ON products(category, featured)',
+            'ix_product_category_id': 'CREATE INDEX IF NOT EXISTS ix_product_category_id ON products(category_id)',
         }
         for index_name, ddl in indexes_to_create.items():
             if index_name not in existing_index_names:
@@ -452,6 +451,48 @@ def ensure_schema_compatibility():
             if index_name not in existing_index_names:
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
+
+    # Add indexes for frequently queried tables
+    index_definitions = {
+        'categories': [
+            ('ix_categories_active_homepage', 'CREATE INDEX IF NOT EXISTS ix_categories_active_homepage ON categories(is_active, show_on_homepage, display_order)'),
+        ],
+        'hero_content': [
+            ('ix_hero_content_published_sort', 'CREATE INDEX IF NOT EXISTS ix_hero_content_published_sort ON hero_content(is_published, sort_order)'),
+        ],
+        'offers': [
+            ('ix_offers_published_location', 'CREATE INDEX IF NOT EXISTS ix_offers_published_location ON offers(is_published, display_location)'),
+            ('ix_offers_dates', 'CREATE INDEX IF NOT EXISTS ix_offers_dates ON offers(start_date, expiry_date)'),
+        ],
+        'deals': [
+            ('ix_deals_active_location', 'CREATE INDEX IF NOT EXISTS ix_deals_active_location ON deals(is_active, display_location)'),
+            ('ix_deals_dates', 'CREATE INDEX IF NOT EXISTS ix_deals_dates ON deals(start_date, end_date)'),
+            ('ix_deals_display_order', 'CREATE INDEX IF NOT EXISTS ix_deals_display_order ON deals(display_order, id)'),
+        ],
+        'menu_posters': [
+            ('ix_menu_posters_published', 'CREATE INDEX IF NOT EXISTS ix_menu_posters_published ON menu_posters(is_published, is_deleted, display_order)'),
+        ],
+        'blog_articles': [
+            ('ix_blog_status_category', 'CREATE INDEX IF NOT EXISTS ix_blog_status_category ON blog_articles(status, category)'),
+            ('ix_blog_published_at', 'CREATE INDEX IF NOT EXISTS ix_blog_published_at ON blog_articles(published_at)'),
+        ],
+        'customers': [
+            ('ix_customers_phone_active', 'CREATE INDEX IF NOT EXISTS ix_customers_phone_active ON customers(phone, is_active)'),
+            ('uq_customers_email_normalized', 'CREATE UNIQUE INDEX IF NOT EXISTS uq_customers_email_normalized ON customers(lower(email))'),
+        ],
+        'loyalty_accounts': [
+            ('ix_loyalty_customer_active', 'CREATE INDEX IF NOT EXISTS ix_loyalty_customer_active ON loyalty_accounts(customer_id, is_active)'),
+        ],
+    }
+
+    for table_name, indexes in index_definitions.items():
+        if table_name in tables:
+            table_indexes = inspector.get_indexes(table_name)
+            existing_index_names = {idx['name'] for idx in table_indexes}
+            for index_name, ddl in indexes:
+                if index_name not in existing_index_names:
+                    with db.engine.begin() as conn:
+                        conn.execute(text(ddl))
 
     # Note: New tables (promotions, loyalty_accounts, loyalty_transactions, loyalty_redemptions,
     # loyalty_settings, loyalty_consent, deals, mpesa_transactions, mpesa_config, admin_tokens)
@@ -666,6 +707,7 @@ def migrate_fish_kraft_category_name():
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
+    app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_REQUEST_BYTES', str(10 * 1024 * 1024)))
     app.config['FRONTEND_URL'] = os.getenv('FRONTEND_URL', '').strip().rstrip('/')
     app.config['BACKEND_URL'] = (
         os.getenv('BACKEND_URL', '').strip().rstrip('/')
@@ -716,13 +758,20 @@ def create_app():
         always_send=True,
     )
 
-    # Rate limiting
-    limiter = Limiter(
-        get_remote_address,
-        app=app,
-        default_limits=["200 per day", "50 per hour"],
-        storage_uri="memory://",
+    # Use a centralized store in production; memory:// is limited to local development/tests.
+    storage_uri = (
+        os.getenv('RATELIMIT_STORAGE_URI', '').strip()
+        or os.getenv('REDIS_URL', '').strip()
     )
+    if not storage_uri:
+        storage_uri = 'memory://' if not _is_production_runtime() else ''
+    if not storage_uri:
+        storage_uri = app.config['SQLALCHEMY_DATABASE_URI']
+    app.config['RATELIMIT_STORAGE_URI'] = storage_uri
+    app.config['RATELIMIT_DEFAULT'] = '200 per day;50 per hour'
+    app.config['RATELIMIT_HEADERS_ENABLED'] = True
+    app.config['RATELIMIT_STRATEGY'] = 'fixed-window'
+    limiter.init_app(app)
 
     # Apply stricter limits to auth endpoints
     limiter.limit("5 per minute")(auth_bp)
@@ -732,6 +781,10 @@ def create_app():
     # Security headers
     @app.after_request
     def add_security_headers(response):
+        from app.security import request_correlation_id
+        response.headers.setdefault('X-Request-ID', getattr(request, 'pazuri_request_id', request_correlation_id()))
+        if getattr(request, 'pazuri_no_store', False):
+            response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
         # Prevent clickjacking
         response.headers['X-Frame-Options'] = 'DENY'
         # Prevent MIME type sniffing
@@ -743,11 +796,12 @@ def create_app():
         # Content Security Policy (adjust as needed for your frontend)
         csp = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self' data:; "
             "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com; "
+            "frame-src 'self' https://challenges.cloudflare.com; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"
@@ -774,6 +828,10 @@ def create_app():
 
     @app.before_request
     def log_api_request():
+        from app.security import request_correlation_id
+        request.pazuri_request_id = request_correlation_id()
+        if request.path.startswith('/api/customer/') or request.path.startswith('/api/auth/') or request.path.startswith('/api/admin/'):
+            request.pazuri_no_store = True
         if request.path.startswith('/api/'):
             if request.method == 'OPTIONS':
                 app.logger.info(
@@ -1297,6 +1355,10 @@ def create_app():
         return jsonify({'error': 'Database operation failed.'}), 500
 
     # Global error handlers
+    @app.errorhandler(413)
+    def request_too_large(error):
+        return jsonify({'error': 'Request is too large.'}), 413
+
     @app.errorhandler(404)
     def not_found_error(error):
         return jsonify({'error': 'Resource not found'}), 404

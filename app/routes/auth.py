@@ -141,7 +141,7 @@ def login_user():
                 return jsonify({'error': 'Invalid credentials'}), 401
 
         token = secrets.token_urlsafe(32)
-        expires_at = datetime.utcnow() + timedelta(days=30)
+        expires_at = datetime.utcnow() + timedelta(hours=8)
         admin_token = AdminToken(token=token, email=email, expires_at=expires_at)
         db.session.add(admin_token)
         db.session.commit()

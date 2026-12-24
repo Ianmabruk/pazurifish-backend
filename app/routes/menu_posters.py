@@ -78,8 +78,11 @@ def list_public_menu_posters():
         is_published=True,
         is_deleted=False,
     ).order_by(MenuPoster.display_order.asc(), MenuPoster.id.asc()).all()
-    response = jsonify({'posters': [poster.to_dict(use_cdn=True) for poster in posters]})
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    data = {'posters': [poster.to_dict(use_cdn=True) for poster in posters]}
+    response = jsonify(data)
+    # Cache for 5 minutes with ETag support
+    response.headers['Cache-Control'] = 'public, max-age=300, must-revalidate'
+    response.headers['ETag'] = f'"{hash(str(data))}"'
     return response
 
 

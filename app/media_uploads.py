@@ -1,6 +1,7 @@
 import os
 import io
 import logging
+from typing import Optional, List, Dict
 
 from flask import current_app
 from werkzeug.utils import secure_filename
@@ -16,6 +17,31 @@ MAX_DIMENSION = 1600
 WEBP_QUALITY_START = 85
 WEBP_QUALITY_MIN = 45
 WEBP_QUALITY_STEP = 5
+
+# Eager transformations for different image types
+EAGER_TRANSFORMATIONS = {
+    'hero': [
+        {'width': 1600, 'height': 900, 'crop': 'fill', 'gravity': 'auto', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 1200, 'height': 675, 'crop': 'fill', 'gravity': 'auto', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 800, 'height': 450, 'crop': 'fill', 'gravity': 'auto', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 400, 'height': 225, 'crop': 'fill', 'gravity': 'auto', 'quality': 'auto:good', 'fetch_format': 'auto'},
+    ],
+    'product': [
+        {'width': 800, 'height': 800, 'crop': 'limit', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 600, 'height': 600, 'crop': 'limit', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 400, 'height': 400, 'crop': 'limit', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 200, 'height': 200, 'crop': 'limit', 'quality': 'auto:good', 'fetch_format': 'auto'},
+    ],
+    'category': [
+        {'width': 600, 'height': 600, 'crop': 'fill', 'gravity': 'auto', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 400, 'height': 400, 'crop': 'fill', 'gravity': 'auto', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 200, 'height': 200, 'crop': 'fill', 'gravity': 'auto', 'quality': 'auto:good', 'fetch_format': 'auto'},
+    ],
+    'default': [
+        {'width': 1600, 'crop': 'limit', 'quality': 'auto:good', 'fetch_format': 'auto'},
+        {'width': 800, 'crop': 'limit', 'quality': 'auto:good', 'fetch_format': 'auto'},
+    ],
+}
 
 class ImageUploadError(Exception):
     def __init__(self, message, status_code):
@@ -115,7 +141,15 @@ def _process_image(image_stream, filename: str) -> bytes:
     return output.read()
 
 
-def upload_image_file(image):
+def upload_image_file(image, image_type: str = 'default', folder: str = 'pazuri-website'):
+    """
+    Upload an image to Cloudinary with eager transformations for responsive delivery.
+    
+    Args:
+        image: The uploaded file object
+        image_type: Type of image ('hero', 'product', 'category', 'default')
+        folder: Cloudinary folder to upload to
+    """
     filename = secure_filename(image.filename or '')
     if not filename:
         raise ImageUploadError('Please select an image file.', 400)
@@ -163,18 +197,22 @@ def upload_image_file(image):
         # Process image: optimize and convert to WebP
         optimized_bytes = _process_image(image.stream, filename)
         
+        # Get eager transformations for this image type
+        eager = EAGER_TRANSFORMATIONS.get(image_type, EAGER_TRANSFORMATIONS['default'])
+        
         # Upload optimized image to Cloudinary
-        # Use a webp extension for the public_id to ensure proper delivery
         public_id_base = os.path.splitext(filename)[0]
         
         result = cloudinary.uploader.upload(
             optimized_bytes,
-            folder='pazuri-website',
+            folder=folder,
             resource_type='image',
             overwrite=False,
             unique_filename=True,
             public_id=f'{public_id_base}-{os.urandom(8).hex()}',
             format='webp',
+            eager=eager,
+            eager_async=True,
         )
         image_url = result.get('secure_url')
         if not image_url:

@@ -4,7 +4,7 @@ services:
     runtime: python
     rootDir: .
     buildCommand: pip install --no-cache-dir -r requirements.txt && echo "BUILD v5"
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --threads 2 --timeout 120
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 3 --threads 4 --timeout 120 --worker-class gthread --max-requests 1000 --max-requests-jitter 100 --preload
     healthCheckPath: /api/health/ready
     envVars:
       - key: DATABASE_URL
@@ -23,6 +23,16 @@ services:
         sync: false
       - key: ADMIN_ALLOWED_EMAILS
         value: "ien@gmail.com,dickson@gmail.com,noah@gmail.com"
+      - key: RATELIMIT_STORAGE_URI
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: TURNSTILE_SECRET_KEY
+        sync: false
+      - key: TURNSTILE_EXPECTED_HOSTNAME
+        value: "pazurifish.com"
+      - key: MAX_REQUEST_BYTES
+        value: "10485760"
       - key: FLASK_ENV
         value: production
       - key: CORS_ORIGINS

@@ -355,7 +355,7 @@ class Customer(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     full_name = db.Column(db.String(200), nullable=False)
     phone = db.Column(db.String(80), nullable=False, unique=True, index=True)
-    email = db.Column(db.String(200))
+    email = db.Column(db.String(200), unique=True, index=True)
     pin_hash = db.Column(db.String(255))
     auth_token = db.Column(db.String(255), unique=True, index=True)
     is_active = db.Column(db.Boolean, default=True)

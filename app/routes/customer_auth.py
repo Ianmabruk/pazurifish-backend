@@ -8,6 +8,8 @@ from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
+from app.extensions import limiter
+from app.security import turnstile_required
 from app.models import (
     Customer,
     CustomerActivityEvent,
@@ -66,13 +68,19 @@ def get_customer_from_token(token: str):
 
 
 @customer_auth_bp.post('/register')
+@limiter.limit("5 per 15 minutes")
 def register_customer():
     payload = request.get_json(silent=True) or {}
-    full_name = (payload.get('full_name') or payload.get('name') or '').strip()
+    full_name = str(payload.get('full_name') or payload.get('name') or '').strip()[:200]
     phone = normalize_kenyan_phone(payload.get('phone') or '')
-    email = str(payload.get('email') or '').strip()
+    email = str(payload.get('email') or '').strip().lower()[:200]
     pin = (payload.get('pin') or '').strip()
     confirm_pin = (payload.get('confirm_pin') or '').strip()
+    turnstile_ok, turnstile_message = turnstile_required(payload)
+    if not turnstile_ok:
+        log_security_event('customer_registration_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
 
     if not all([full_name, phone, pin]):
         return jsonify({'error': 'full_name, phone, and pin are required'}), 400
@@ -80,6 +88,10 @@ def register_customer():
         return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
     if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
         return jsonify({'error': 'Enter a valid email address.'}), 400
+    if email:
+        existing_email = Customer.query.filter(db.func.lower(Customer.email) == email).first()
+        if existing_email:
+            return jsonify({'error': 'An account with this email already exists'}), 409
 
     if not validate_pin(pin):
         return jsonify({'error': 'PIN must be exactly 4 digits'}), 400
@@ -188,6 +200,7 @@ def register_customer():
 
 
 @customer_auth_bp.post('/login')
+@limiter.limit("10 per minute")
 def login_customer():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
@@ -344,9 +357,15 @@ def get_customer_orders():
 
 
 @customer_auth_bp.post('/pin-reset/request')
+@limiter.limit("3 per hour")
 def request_pin_reset():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'pin_reset')
+    if not turnstile_ok:
+        log_security_event('pin_reset_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
     if not phone:
         return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
 
@@ -381,8 +400,14 @@ def request_pin_reset():
 
 
 @customer_auth_bp.post('/pin-reset/confirm')
+@limiter.limit("5 per 15 minutes")
 def confirm_pin_reset():
     payload = request.get_json(silent=True) or {}
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'pin_reset_confirm')
+    if not turnstile_ok:
+        log_security_event('pin_reset_turnstile_failed', '', False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
     try:
         reset_id = int(payload.get('request_id'))
     except (TypeError, ValueError):
