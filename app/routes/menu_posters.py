@@ -81,7 +81,7 @@ def list_public_menu_posters():
     data = {'posters': [poster.to_dict(use_cdn=True) for poster in posters]}
     response = jsonify(data)
     # Cache for 5 minutes with ETag support
-    response.headers['Cache-Control'] = 'public, max-age=300, must-revalidate'
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
     response.headers['ETag'] = f'"{hash(str(data))}"'
     return response
 

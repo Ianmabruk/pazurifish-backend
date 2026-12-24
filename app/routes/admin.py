@@ -29,6 +29,7 @@ from app.models import (
     OrderStatusUpdate,
     OverviewBaseline,
     Product,
+    get_cdn_url,
     Sale,
     StockMovement,
     WalletAccount,
@@ -545,6 +546,44 @@ def admin_orders():
         joinedload(Order.payment_verifications),
     ).order_by(Order.created_at.desc()).all()]
     return jsonify({'orders': orders})
+
+
+@admin_bp.get('/orders/<int:order_id>')
+def admin_order_detail(order_id):
+    if get_authenticated_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    order = Order.query.options(
+        joinedload(Order.items),
+        joinedload(Order.status_updates),
+        joinedload(Order.payment_verifications),
+    ).filter_by(id=order_id).first()
+    if order is None:
+        return jsonify({'error': 'Order not found.'}), 404
+
+    payload = order.to_dict(include_admin_details=True)
+    product_ids = [
+        item.product_id for item in order.items
+        if item.product_id is not None
+    ]
+    products = {
+        product.id: product
+        for product in Product.query.filter(Product.id.in_(product_ids)).all()
+    } if product_ids else {}
+    payload['items'] = [
+        {
+            **item.to_dict(),
+            'product_image_url': get_cdn_url(products[item.product_id].image_url or '') if item.product_id in products else '',
+            'product_unit': products[item.product_id].unit if item.product_id in products else '',
+        }
+        for item in order.items
+    ]
+    phone = normalize_kenyan_phone(order.customer_phone)
+    phone_variants = [order.customer_phone, phone, f'+{phone}', f'0{phone[3:]}' ] if phone else [order.customer_phone]
+    customer = Customer.query.filter(Customer.phone.in_(phone_variants)).first()
+    payload['customer_email'] = customer.email if customer and customer.email else ''
+    response = jsonify({'order': payload})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return response
 
 
 @admin_bp.get('/overview')
