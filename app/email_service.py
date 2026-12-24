@@ -6,6 +6,7 @@ Provides email sending functionality using Resend API for wallet recharge notifi
 
 import logging
 import os
+from html import escape
 from datetime import datetime
 from typing import Optional
 
@@ -415,6 +416,82 @@ Pazuri Fish
         """
 
         return self._send(customer_email, subject, html, text)
+
+    def send_customer_pin_recovery(
+        self,
+        customer_email: str,
+        customer_name: str,
+        recovery_code: str,
+        expires_at: datetime,
+    ) -> dict:
+        first_name = escape((customer_name or '').strip().split(' ', 1)[0] or 'there')
+        safe_code = escape(recovery_code)
+        expiry_text = expires_at.strftime('%Y-%m-%d %H:%M UTC')
+        subject = 'Your Pazuri Fish PIN recovery code'
+        html = f"""<!doctype html>
+<html lang="en">
+  <body style="margin:0;background:#f4f6f8;font-family:Arial,sans-serif;color:#1f2937">
+    <div style="max-width:560px;margin:32px auto;padding:24px;background:#fff;border:1px solid #e5e7eb;border-radius:12px">
+      <div style="padding-bottom:16px;border-bottom:1px solid #e5e7eb;color:#c75b12;font-size:20px;font-weight:700">Pazuri Fish</div>
+      <h1 style="font-size:21px;margin:24px 0 12px">PIN recovery</h1>
+      <p>Hello {first_name},</p>
+      <p>An administrator initiated a PIN recovery request for your Pazuri Fish account. Use this temporary code to reset your PIN:</p>
+      <p style="margin:24px 0;padding:16px;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;text-align:center;font-size:28px;font-weight:700;letter-spacing:8px">{safe_code}</p>
+      <p>This code expires at <strong>{expiry_text}</strong> and can only be used once. Never share it with anyone, including Pazuri Fish staff.</p>
+      <p>If you did not request this, do not use the code. Contact Pazuri Fish support and request another code only when needed.</p>
+      <p style="margin-top:28px;color:#6b7280;font-size:13px">Pazuri Fish · Account security</p>
+    </div>
+  </body>
+</html>"""
+        text = (
+            f"Hello {customer_name or 'there'},\n\n"
+            "An administrator initiated a PIN recovery request for your Pazuri Fish account.\n"
+            f"Temporary recovery code: {recovery_code}\n"
+            f"Expires: {expiry_text}\n\n"
+            "The code can be used once. Never share it with anyone, including Pazuri Fish staff. "
+            "If you did not request this, do not use it and contact support.\n\nPazuri Fish"
+        )
+        result = self._send(customer_email, subject, html, text)
+        if not result.get('id'):
+            raise ResendEmailError('Resend did not return an accepted message ID.')
+        return result
+
+    def send_customer_email_verification(
+        self,
+        customer_email: str,
+        customer_name: str,
+        verification_code: str,
+        expires_at: datetime,
+    ) -> dict:
+        first_name = escape((customer_name or '').strip().split(' ', 1)[0] or 'there')
+        safe_code = escape(verification_code)
+        expiry_text = expires_at.strftime('%Y-%m-%d %H:%M UTC')
+        subject = 'Verify your Pazuri Fish email address'
+        html = f"""<!doctype html>
+<html lang="en">
+  <body style="margin:0;background:#f4f6f8;font-family:Arial,sans-serif;color:#1f2937">
+    <div style="max-width:560px;margin:32px auto;padding:24px;background:#fff;border:1px solid #e5e7eb;border-radius:12px">
+      <div style="padding-bottom:16px;border-bottom:1px solid #e5e7eb;color:#c75b12;font-size:20px;font-weight:700">Pazuri Fish</div>
+      <h1 style="font-size:21px;margin:24px 0 12px">Verify your email</h1>
+      <p>Hello {first_name},</p>
+      <p>Enter this one-time code to verify the email address registered to your Pazuri Fish account:</p>
+      <p style="margin:24px 0;padding:16px;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;text-align:center;font-size:28px;font-weight:700;letter-spacing:8px">{safe_code}</p>
+      <p>This code expires at <strong>{expiry_text}</strong>. Do not share it with anyone.</p>
+      <p>If you did not request verification, you can ignore this message.</p>
+      <p style="margin-top:28px;color:#6b7280;font-size:13px">Pazuri Fish · Account security</p>
+    </div>
+  </body>
+</html>"""
+        text = (
+            f"Hello {customer_name or 'there'},\n\n"
+            "Use this one-time code to verify the email address registered to your Pazuri Fish account:\n"
+            f"{verification_code}\nExpires: {expiry_text}\n\n"
+            "Do not share this code with anyone. If you did not request verification, ignore this message.\n\nPazuri Fish"
+        )
+        result = self._send(customer_email, subject, html, text)
+        if not result.get('id'):
+            raise ResendEmailError('Resend did not return an accepted message ID.')
+        return result
 
 
 # Global service instance

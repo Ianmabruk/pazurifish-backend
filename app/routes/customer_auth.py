@@ -7,12 +7,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from app.email_service import ResendEmailError, get_resend_service
 from app.extensions import db
 from app.extensions import limiter
 from app.security import turnstile_required
 from app.models import (
     Customer,
     CustomerActivityEvent,
+    CustomerEmailVerification,
     LegalAcceptance,
     LoyaltyAccount,
     LoyaltySettings,
@@ -22,6 +24,8 @@ from app.models import (
 from app.phone_numbers import normalize_kenyan_phone
 from app.routes.legal import PRIVACY_VERSION, TERMS_VERSION, _session_hash
 from app.pin_security import (
+    EMAIL_VERIFICATION_MAX_ATTEMPTS,
+    EMAIL_VERIFICATION_TTL_MINUTES,
     RESET_CODE_TTL_MINUTES,
     RESET_MAX_ATTEMPTS,
     find_customer_by_phone,
@@ -356,6 +360,147 @@ def get_customer_orders():
     } for order in orders]}), 200
 
 
+@customer_auth_bp.post('/email-verification/request')
+@limiter.limit('3 per hour')
+def request_customer_email_verification():
+    payload = request.get_json(silent=True) or {}
+    phone = normalize_kenyan_phone(payload.get('phone') or '')
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'email_verification')
+    if not turnstile_ok:
+        log_security_event('customer_email_verification_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
+
+    customer = find_customer_by_phone(phone)
+    generic_message = 'If an account is associated with this number, an email verification code has been prepared.'
+    if customer is None or not customer.is_active or not (customer.email or '').strip():
+        log_security_event('customer_email_verification_requested', phone, False, details='No active account with a registered email')
+        db.session.commit()
+        return jsonify({'message': generic_message}), 202
+
+    code = generate_reset_code()
+    now = datetime.utcnow()
+    verification = CustomerEmailVerification(
+        customer_id=customer.id,
+        email=customer.email.strip().lower(),
+        code_hash=hash_reset_code(code),
+        status='issuing',
+        expires_at=now + timedelta(minutes=EMAIL_VERIFICATION_TTL_MINUTES),
+    )
+    db.session.add(verification)
+    db.session.commit()
+
+    try:
+        email_result = get_resend_service().send_customer_email_verification(
+            customer_email=customer.email.strip(),
+            customer_name=customer.full_name,
+            verification_code=code,
+            expires_at=verification.expires_at,
+        )
+    except ResendEmailError:
+        verification.status = 'rejected'
+        verification.failure_reason = 'Verification email was not accepted by the email provider.'
+        log_security_event(
+            'customer_email_verification_email_failed',
+            customer.phone,
+            False,
+            customer_id=customer.id,
+            details=f'Request {verification.id}; provider did not accept the message',
+        )
+        db.session.commit()
+        return jsonify({'message': generic_message}), 202
+
+    verification.status = 'pending'
+    verification.email_provider_id = str(email_result.get('id') or '')[:120] or None
+    for previous in CustomerEmailVerification.query.filter_by(customer_id=customer.id, status='pending').all():
+        if previous.id != verification.id:
+            previous.status = 'rejected'
+            previous.failure_reason = 'Superseded by a newly accepted verification email'
+    log_security_event(
+        'customer_email_verification_email_accepted',
+        customer.phone,
+        True,
+        customer_id=customer.id,
+        details=f'Request {verification.id}; Resend accepted the message',
+    )
+    db.session.commit()
+    return jsonify({'message': generic_message}), 202
+
+
+@customer_auth_bp.post('/email-verification/confirm')
+@limiter.limit('5 per 15 minutes')
+def confirm_customer_email_verification():
+    payload = request.get_json(silent=True) or {}
+    phone = normalize_kenyan_phone(payload.get('phone') or '')
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'email_verification_confirm')
+    if not turnstile_ok:
+        log_security_event('customer_email_verification_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
+
+    code = str(payload.get('code') or '').strip()
+    if not phone or not re.fullmatch(r'\d{6}', code):
+        return jsonify({'error': 'Enter your mobile number and six-digit verification code.'}), 400
+    customer = find_customer_by_phone(phone)
+    if customer is None or not customer.is_active:
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+
+    verification = CustomerEmailVerification.query.filter_by(
+        customer_id=customer.id,
+        status='pending',
+    ).order_by(CustomerEmailVerification.id.desc()).with_for_update().first()
+    if verification is None:
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+    if verification.expires_at <= datetime.utcnow():
+        verification.status = 'expired'
+        log_security_event('customer_email_verification_expired', customer.phone, False, customer_id=customer.id, details=f'Request {verification.id}')
+        db.session.commit()
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+    if verification.attempts >= min(verification.max_attempts, EMAIL_VERIFICATION_MAX_ATTEMPTS):
+        verification.status = 'rejected'
+        verification.failure_reason = 'Too many incorrect verification attempts'
+        log_security_event('customer_email_verification_locked', customer.phone, False, customer_id=customer.id, details=f'Request {verification.id}')
+        db.session.commit()
+        return jsonify({'error': 'Too many incorrect verification attempts. Request a new code.'}), 429
+    if (customer.email or '').strip().lower() != verification.email:
+        verification.status = 'rejected'
+        verification.failure_reason = 'Customer email changed before verification'
+        log_security_event('customer_email_verification_failed', customer.phone, False, customer_id=customer.id, details=f'Request {verification.id}; registered email changed')
+        db.session.commit()
+        return jsonify({'error': 'The registered email changed. Request a new verification code.'}), 400
+    if not verify_reset_code(verification.code_hash, code):
+        verification.attempts += 1
+        if verification.attempts >= min(verification.max_attempts, EMAIL_VERIFICATION_MAX_ATTEMPTS):
+            verification.status = 'rejected'
+            verification.failure_reason = 'Too many incorrect verification attempts'
+        log_security_event(
+            'customer_email_verification_failed',
+            customer.phone,
+            False,
+            customer_id=customer.id,
+            details=f'Request {verification.id}; attempt {verification.attempts}',
+        )
+        db.session.commit()
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+
+    now = datetime.utcnow()
+    verification.status = 'verified'
+    verification.verified_at = now
+    customer.email_verified_at = now
+    customer.updated_at = now
+    log_security_event(
+        'customer_email_verified',
+        customer.phone,
+        True,
+        customer_id=customer.id,
+        details=f'Request {verification.id}',
+    )
+    db.session.commit()
+    return jsonify({'message': 'Your registered email address is verified.'}), 200
+
+
 @customer_auth_bp.post('/pin-reset/request')
 @limiter.limit("3 per hour")
 def request_pin_reset():
@@ -372,6 +517,7 @@ def request_pin_reset():
     allowed, message = rate_limit_reset_request(phone)
     if not allowed:
         log_security_event('pin_reset_rate_limited', phone, False, details=message)
+        db.session.commit()
         return jsonify({'error': message}), 429
 
     customer = find_customer_by_phone(phone)
@@ -380,23 +526,52 @@ def request_pin_reset():
         log_security_event('pin_reset_requested', phone, False, details='No active customer account')
         return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
 
-    existing = PinResetRequest.query.filter_by(customer_id=customer.id, status='pending').order_by(PinResetRequest.id.desc()).first()
-    if existing is not None and existing.expires_at and existing.expires_at > datetime.utcnow():
-        log_security_event('pin_reset_requested', phone, True, customer_id=customer.id, details=f'Request {existing.id} already pending')
-        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.', 'request_id': existing.id}), 202
+    if not customer.email_verified_at or not (customer.email or '').strip():
+        log_security_event('pin_reset_email_unverified', phone, False, customer_id=customer.id, details='Recovery email is missing or has not been verified')
+        db.session.commit()
+        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
 
     code = generate_reset_code()
+    now = datetime.utcnow()
     reset = PinResetRequest(
         customer_id=customer.id,
         phone=normalize_phone(customer.phone),
         temporary_code_hash=hash_reset_code(code),
-        status='pending',
-        expires_at=datetime.utcnow() + timedelta(minutes=RESET_CODE_TTL_MINUTES),
+        status='issuing',
+        email_status='pending',
+        expires_at=now + timedelta(minutes=RESET_CODE_TTL_MINUTES),
     )
     db.session.add(reset)
-    log_security_event('pin_reset_requested', phone, True, customer_id=customer.id, details=f'Request {reset.id} created; temporary code issued out-of-band')
     db.session.commit()
-    return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.', 'request_id': reset.id}), 202
+
+    try:
+        email_result = get_resend_service().send_customer_pin_recovery(
+            customer_email=customer.email.strip(),
+            customer_name=customer.full_name,
+            recovery_code=code,
+            expires_at=reset.expires_at,
+        )
+    except ResendEmailError:
+        reset.status = 'rejected'
+        reset.email_status = 'failed'
+        reset.failure_reason = 'Recovery email was not accepted by the email provider.'
+        reset.rejection_reason = 'Recovery email failed'
+        reset.rejected_at = datetime.utcnow()
+        log_security_event('pin_reset_email_failed', phone, False, customer_id=customer.id, details=f'Request {reset.id}; provider did not accept the message')
+        db.session.commit()
+        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
+
+    reset.email_status = 'accepted'
+    reset.email_provider_id = str(email_result.get('id') or '')[:120] or None
+    reset.status = 'pending'
+    for previous in PinResetRequest.query.filter_by(customer_id=customer.id, status='pending').all():
+        if previous.id != reset.id:
+            previous.status = 'rejected'
+            previous.rejected_at = datetime.utcnow()
+            previous.rejection_reason = 'Superseded by a newly accepted recovery email'
+    log_security_event('pin_reset_email_accepted', phone, True, customer_id=customer.id, details=f'Request {reset.id}; Resend accepted the message')
+    db.session.commit()
+    return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
 
 
 @customer_auth_bp.post('/pin-reset/confirm')
@@ -408,9 +583,20 @@ def confirm_pin_reset():
         log_security_event('pin_reset_turnstile_failed', '', False, details=turnstile_message)
         db.session.commit()
         return jsonify({'error': turnstile_message}), 403
-    try:
-        reset_id = int(payload.get('request_id'))
-    except (TypeError, ValueError):
+    request_id = payload.get('request_id')
+    if request_id:
+        try:
+            reset = PinResetRequest.query.filter_by(id=int(request_id)).with_for_update().first()
+        except (TypeError, ValueError):
+            return jsonify({'error': 'A valid reset request is required.'}), 400
+    else:
+        phone = normalize_kenyan_phone(payload.get('phone') or '')
+        customer_for_reset = find_customer_by_phone(phone) if phone else None
+        reset = PinResetRequest.query.filter_by(
+            customer_id=customer_for_reset.id,
+            status='pending',
+        ).order_by(PinResetRequest.id.desc()).with_for_update().first() if customer_for_reset else None
+    if reset is None:
         return jsonify({'error': 'A valid reset request is required.'}), 400
     code = (payload.get('code') or '').strip()
     new_pin = (payload.get('new_pin') or '').strip()
@@ -420,29 +606,39 @@ def confirm_pin_reset():
     if not re.fullmatch(r'\d{4}', new_pin):
         return jsonify({'error': 'New PIN must be exactly 4 digits.'}), 400
 
-    reset = PinResetRequest.query.get_or_404(reset_id)
     customer = reset.customer
     if customer is None or not customer.is_active:
         return jsonify({'error': 'This reset request is invalid.'}), 404
+    if reset.email_status != 'accepted' or not customer.email_verified_at:
+        log_security_event(
+            'pin_reset_confirm_failed',
+            customer.phone,
+            False,
+            customer_id=customer.id,
+            details=f'Request {reset.id}; recovery email is not verified and accepted',
+        )
+        db.session.commit()
+        return jsonify({'error': 'This reset request is no longer valid. Request a new code.'}), 400
 
     allowed, message = rate_limit_confirm(customer.phone)
     if not allowed:
         log_security_event('pin_reset_rate_limited', customer.phone, False, customer_id=customer.id, details=message)
+        db.session.commit()
         return jsonify({'error': message}), 429
 
     if reset.status != 'pending':
         return jsonify({'error': 'This reset request is no longer active.'}), 400
     if reset.expires_at is None or reset.expires_at < datetime.utcnow():
         reset.status = 'expired'
-        db.session.commit()
         log_security_event('pin_reset_expired', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}')
+        db.session.commit()
         return jsonify({'error': 'This reset request has expired. Please request a new code.'}), 400
 
     if reset.attempts >= reset.max_attempts:
         reset.status = 'rejected'
         reset.failure_reason = 'Too many incorrect reset attempts'
-        db.session.commit()
         log_security_event('pin_reset_locked', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}')
+        db.session.commit()
         return jsonify({'error': 'Too many incorrect reset attempts. Please contact support.'}), 429
 
     if not verify_reset_code(reset.temporary_code_hash, code):
@@ -450,8 +646,8 @@ def confirm_pin_reset():
         if reset.attempts >= reset.max_attempts:
             reset.status = 'rejected'
             reset.failure_reason = 'Too many incorrect reset attempts'
-        db.session.commit()
         log_security_event('pin_reset_confirm_failed', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}; attempt {reset.attempts}')
+        db.session.commit()
         return jsonify({'error': 'The reset code is incorrect.'}), 401
 
     if customer.pin_hash and verify_pin(customer.pin_hash, new_pin):
@@ -461,8 +657,8 @@ def confirm_pin_reset():
     customer.updated_at = datetime.utcnow()
     reset.status = 'completed'
     reset.completed_at = datetime.utcnow()
-    db.session.commit()
     log_security_event('pin_reset_completed', customer.phone, True, customer_id=customer.id, details=f'Request {reset.id}')
+    db.session.commit()
     return jsonify({'message': 'Your PIN has been reset successfully.'}), 200
 
 

@@ -43,3 +43,44 @@ def test_schema_compatibility_adds_missing_recharge_provider_columns():
             'provider_receipt_number',
         }.issubset(columns)
         assert RechargeRequest.query.all() == []
+
+
+def test_schema_compatibility_adds_recovery_email_status_without_dropping_rows():
+    app = create_app()
+
+    with app.app_context():
+        db.session.execute(text('DROP TABLE pin_reset_requests'))
+        db.session.execute(text(
+            'CREATE TABLE pin_reset_requests (id INTEGER PRIMARY KEY, status VARCHAR(32))'
+        ))
+        db.session.execute(text(
+            "INSERT INTO pin_reset_requests (id, status) VALUES (9, 'pending')"
+        ))
+        db.session.commit()
+
+        ensure_schema_compatibility()
+
+        columns = {
+            column['name']
+            for column in inspect(db.engine).get_columns('pin_reset_requests')
+        }
+        assert {'email_status', 'email_provider_id'}.issubset(columns)
+        assert db.session.execute(
+            text('SELECT status FROM pin_reset_requests WHERE id = 9')
+        ).scalar_one() == 'pending'
+
+
+def test_schema_compatibility_adds_customer_email_verification_timestamp():
+    app = create_app()
+
+    with app.app_context():
+        db.session.execute(text('ALTER TABLE customers DROP COLUMN email_verified_at'))
+        db.session.commit()
+
+        ensure_schema_compatibility()
+
+        columns = {
+            column['name']
+            for column in inspect(db.engine).get_columns('customers')
+        }
+        assert 'email_verified_at' in columns

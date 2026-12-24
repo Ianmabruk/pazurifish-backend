@@ -49,6 +49,7 @@ from app.models import (
     BusinessResetRun,
     Category,
     Customer,
+    CustomerEmailVerification,
     Deal,
     HeroContent,
     LoyaltyAccount,
@@ -63,6 +64,7 @@ from app.models import (
     OrderPaymentVerification,
     OrderStatusUpdate,
     OverviewBaseline,
+    PinResetRequest,
     Product,
     ProductVariation,
     ProductMediaCleanupJob,
@@ -3147,3 +3149,265 @@ def test_notification_devices_require_admin_auth_and_keep_subscription_keys_priv
 
     deleted = client.delete(f'/api/admin/notifications/devices/{device_id}', headers=headers)
     assert deleted.status_code == 200
+
+
+def test_admin_pin_recovery_emails_registered_customer_and_persists_only_hash(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(
+            full_name='Recovery Customer',
+            phone='+254712345678',
+            email='recovery@example.test',
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.commit()
+        customer_id = customer.id
+
+    unverified = client.post(
+        '/api/admin/security/reset-requests',
+        headers=headers,
+        json={'phone': '+254712345678'},
+    )
+    assert unverified.status_code == 422
+    with app.app_context():
+        db.session.get(Customer, customer_id).email_verified_at = datetime.utcnow()
+        db.session.commit()
+
+    sent = {}
+
+    class ResendStub:
+        def send_customer_pin_recovery(self, **kwargs):
+            sent.update(kwargs)
+            return {'id': 'resend-message-123'}
+
+    monkeypatch.setattr('app.routes.security.get_resend_service', lambda: ResendStub())
+    response = client.post(
+        '/api/admin/security/reset-requests',
+        headers=headers,
+        json={'phone': '712345678'},
+    )
+
+    assert response.status_code == 201
+    result = response.get_json()
+    assert result['delivery_status'] == 'accepted'
+    assert result['recipient_email'] == 'r***@example.test'
+    assert 'temporary_code' not in result
+    assert sent['customer_email'] == 'recovery@example.test'
+    assert len(sent['recovery_code']) == 6
+    with app.app_context():
+        reset = PinResetRequest.query.filter_by(customer_id=customer_id).one()
+        assert reset.status == 'pending'
+        assert reset.email_status == 'accepted'
+        assert reset.email_provider_id == 'resend-message-123'
+        assert reset.temporary_code_hash != sent['recovery_code']
+
+
+def test_resend_pin_recovery_uses_existing_sender_and_registered_recipient(monkeypatch):
+    from app.email_service import ResendEmailService
+
+    sent = {}
+
+    class ResendResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {'id': 'resend-recovery-message'}
+
+    def fake_post(url, **kwargs):
+        sent['url'] = url
+        sent['payload'] = kwargs['json']
+        sent['headers'] = kwargs['headers']
+        return ResendResponse()
+
+    monkeypatch.setattr('app.email_service.requests.post', fake_post)
+    service = ResendEmailService(api_key='test-resend-key', from_email='Pazuri Fish <verified@example.test>')
+    result = service.send_customer_pin_recovery(
+        customer_email='registered@example.test',
+        customer_name='<Customer>',
+        recovery_code='123456',
+        expires_at=datetime(2030, 1, 1),
+    )
+
+    assert result['id'] == 'resend-recovery-message'
+    assert sent['url'] == ResendEmailService.API_URL
+    assert sent['payload']['to'] == ['registered@example.test']
+    assert sent['payload']['from'] == 'Pazuri Fish <verified@example.test>'
+    assert '&lt;Customer&gt;' in sent['payload']['html']
+    assert '123456' in sent['payload']['text']
+
+
+def test_admin_pin_recovery_email_failure_preserves_existing_active_code(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(
+            full_name='Recovery Customer',
+            phone='0712345678',
+            email='recovery@example.test',
+            email_verified_at=datetime.utcnow(),
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        active_reset = PinResetRequest(
+            customer_id=customer.id,
+            phone='0712345678',
+            temporary_code_hash='existing-hash',
+            status='pending',
+            email_status='accepted',
+            expires_at=datetime.utcnow() + timedelta(minutes=10),
+        )
+        db.session.add(active_reset)
+        db.session.commit()
+        active_reset_id = active_reset.id
+
+    class FailedResendStub:
+        def send_customer_pin_recovery(self, **kwargs):
+            from app.email_service import ResendEmailError
+            raise ResendEmailError('provider unavailable')
+
+    monkeypatch.setattr('app.routes.security.get_resend_service', lambda: FailedResendStub())
+    response = client.post(
+        '/api/admin/security/reset-requests',
+        headers=headers,
+        json={'phone': '0712345678'},
+    )
+
+    assert response.status_code == 502
+    with app.app_context():
+        assert db.session.get(PinResetRequest, active_reset_id).status == 'pending'
+        failed_reset = PinResetRequest.query.filter_by(email_status='failed').one()
+        assert failed_reset.status == 'rejected'
+
+
+def test_customer_verifies_registered_email_before_pin_recovery(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        customer = Customer(
+            full_name='Customer Reset',
+            phone='254712345678',
+            email='customer-reset@example.test',
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.commit()
+        customer_id = customer.id
+
+    blocked_reset = client.post('/api/customer/pin-reset/request', json={'phone': '+254712345678'})
+    assert blocked_reset.status_code == 202
+    assert 'recovery_code' not in blocked_reset.get_json()
+    with app.app_context():
+        assert PinResetRequest.query.filter_by(customer_id=customer_id).count() == 0
+
+    sent = {}
+
+    class ResendStub:
+        def send_customer_pin_recovery(self, **kwargs):
+            sent['recovery'] = kwargs
+            return {'id': 'resend-customer-reset'}
+
+        def send_customer_email_verification(self, **kwargs):
+            sent['verification'] = kwargs
+            return {'id': 'resend-email-verification'}
+
+    monkeypatch.setattr('app.routes.customer_auth.get_resend_service', lambda: ResendStub())
+    verification_request = client.post(
+        '/api/customer/email-verification/request',
+        json={'phone': '+254 712 345 678'},
+    )
+    assert verification_request.status_code == 202
+    assert 'code' not in verification_request.get_json()
+    assert sent['verification']['customer_email'] == 'customer-reset@example.test'
+
+    verified = client.post(
+        '/api/customer/email-verification/confirm',
+        json={
+            'phone': '0712345678',
+            'code': sent['verification']['verification_code'],
+        },
+    )
+    assert verified.status_code == 200
+
+    response = client.post('/api/customer/pin-reset/request', json={'phone': '+254 712 345 678'})
+
+    assert response.status_code == 202
+    assert 'request_id' not in response.get_json()
+    assert sent['recovery']['customer_email'] == 'customer-reset@example.test'
+    reset_complete = client.post(
+        '/api/customer/pin-reset/confirm',
+        json={
+            'phone': '0712345678',
+            'code': sent['recovery']['recovery_code'],
+            'new_pin': '4826',
+        },
+    )
+    assert reset_complete.status_code == 200
+    replayed = client.post(
+        '/api/customer/pin-reset/confirm',
+        json={
+            'phone': '0712345678',
+            'code': sent['recovery']['recovery_code'],
+            'new_pin': '1947',
+        },
+    )
+    assert replayed.status_code == 400
+    with app.app_context():
+        from app.pin_security import verify_pin
+
+        customer = db.session.get(Customer, customer_id)
+        assert customer.email_verified_at is not None
+        assert verify_pin(customer.pin_hash, '4826')
+        verification = CustomerEmailVerification.query.filter_by(customer_id=customer_id).one()
+        assert verification.status == 'verified'
+        reset = PinResetRequest.query.filter_by(customer_id=customer_id).one()
+        assert reset.status == 'completed'
+        assert reset.email_status == 'accepted'
+        assert reset.email_provider_id == 'resend-customer-reset'
+
+
+def test_admin_loyalty_details_include_live_customer_profile(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(
+            full_name='Loyalty Customer',
+            phone='254711222333',
+            email='loyalty@example.test',
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        account = LoyaltyAccount(
+            customer_id=customer.id,
+            customer_name=customer.full_name,
+            phone=customer.phone,
+            email=customer.email,
+            available_points=42,
+        )
+        db.session.add(account)
+        db.session.commit()
+        account_id = account.id
+
+    response = client.get(f'/api/loyalty/customers/{account_id}', headers=headers)
+
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data['customer'] == {
+        'id': data['account']['customer_id'],
+        'name': 'Loyalty Customer',
+        'email': 'loyalty@example.test',
+        'phone': '254711222333',
+        'points_balance': 42,
+        'created_at': data['customer']['created_at'],
+        'status': 'active',
+    }
+    assert data['transactions'] == []
+    assert data['redemptions'] == []
+    assert data['orders'] == []

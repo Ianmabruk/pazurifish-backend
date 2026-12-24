@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 
-from app.extensions import db
+from app.email_service import ResendEmailError, get_resend_service
+from app.extensions import db, limiter
 from app.models import AdminUser, Customer, LoyaltyAccount, PinResetRequest, SecurityEvent, WalletAccount
 from app.pin_security import (
     RESET_CODE_TTL_MINUTES,
@@ -11,6 +12,7 @@ from app.pin_security import (
     hash_reset_code,
     log_security_event,
     normalize_phone,
+    rate_limit_reset_request,
 )
 from app.routes.auth import get_authenticated_admin
 
@@ -53,6 +55,7 @@ def list_reset_requests():
 
 
 @security_bp.post('/reset-requests')
+@limiter.limit('3 per hour')
 def create_reset_request():
     admin = _require_admin()
     if admin is None:
@@ -60,52 +63,89 @@ def create_reset_request():
 
     payload = request.get_json(silent=True) or {}
     phone = normalize_phone(payload.get('phone') or '')
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
     customer = find_customer_by_phone(phone) if phone else None
     if customer is None or not customer.is_active:
         return jsonify({'error': 'No active customer account found for that mobile number.'}), 404
+    if not (customer.email or '').strip():
+        return jsonify({'error': 'A registered customer email address is required to send a recovery code.'}), 422
+    if not customer.email_verified_at:
+        return jsonify({'error': 'The customer must verify their registered email before a recovery code can be sent.'}), 422
 
-    existing = _pending_request_for(customer.id)
-    if existing is not None and existing.expires_at and existing.expires_at > datetime.utcnow():
-        # Rotate the temporary code for the active request so staff always has a current code.
-        code = generate_reset_code()
-        existing.temporary_code_hash = hash_reset_code(code)
-        existing.expires_at = datetime.utcnow() + timedelta(minutes=RESET_CODE_TTL_MINUTES)
-        existing.attempts = 0
-        existing.failure_reason = None
-        db.session.add(existing)
-        log_security_event('pin_reset_code_rotated', customer.phone, True, customer_id=customer.id, admin_id=admin.id, details=f'Request {existing.id}')
+    allowed, message = rate_limit_reset_request(customer.phone)
+    if not allowed:
+        log_security_event('pin_reset_rate_limited', customer.phone, False, customer_id=customer.id, admin_id=admin.id, details=message)
         db.session.commit()
-        return jsonify({
-            'reset_request': existing.to_dict(),
-            'temporary_code': code,
-            'expires_at': existing.expires_at.isoformat() if existing.expires_at else None,
-            'message': 'Temporary reset code rotated. Share it with the customer only after verifying their identity.',
-        }), 200
-
-    if existing is not None:
-        existing.status = 'rejected'
-        existing.rejected_by = admin.id
-        existing.rejected_at = datetime.utcnow()
-        existing.rejection_reason = 'Superseded by a newer reset request'
+        return jsonify({'error': message}), 429
 
     code = generate_reset_code()
+    now = datetime.utcnow()
     reset = PinResetRequest(
         customer_id=customer.id,
         phone=normalize_phone(customer.phone),
         temporary_code_hash=hash_reset_code(code),
-        status='pending',
-        expires_at=datetime.utcnow() + timedelta(minutes=RESET_CODE_TTL_MINUTES),
+        status='issuing',
+        email_status='pending',
+        expires_at=now + timedelta(minutes=RESET_CODE_TTL_MINUTES),
         approved_by=admin.id,
-        approved_at=datetime.utcnow(),
+        approved_at=now,
     )
     db.session.add(reset)
-    log_security_event('pin_reset_requested', customer.phone, True, customer_id=customer.id, admin_id=admin.id, details=f'Request {reset.id} triggered by administrator')
+    db.session.commit()
+
+    try:
+        email_result = get_resend_service().send_customer_pin_recovery(
+            customer_email=customer.email.strip(),
+            customer_name=customer.full_name,
+            recovery_code=code,
+            expires_at=reset.expires_at,
+        )
+    except ResendEmailError:
+        reset.status = 'rejected'
+        reset.email_status = 'failed'
+        reset.failure_reason = 'Recovery email was not accepted by the email provider.'
+        reset.rejected_by = admin.id
+        reset.rejected_at = datetime.utcnow()
+        reset.rejection_reason = 'Recovery email failed'
+        log_security_event(
+            'pin_reset_email_failed',
+            customer.phone,
+            False,
+            customer_id=customer.id,
+            admin_id=admin.id,
+            details=f'Request {reset.id}; provider did not accept the email',
+        )
+        db.session.commit()
+        return jsonify({
+            'error': 'The recovery email could not be accepted. Any existing active recovery code remains unchanged.',
+            'reset_request': reset.to_dict(),
+        }), 502
+
+    reset.email_status = 'accepted'
+    reset.email_provider_id = str(email_result.get('id') or '')[:120] or None
+    reset.status = 'pending'
+    for previous in PinResetRequest.query.filter_by(customer_id=customer.id, status='pending').all():
+        if previous.id != reset.id:
+            previous.status = 'rejected'
+            previous.rejected_by = admin.id
+            previous.rejected_at = datetime.utcnow()
+            previous.rejection_reason = 'Superseded by a newly accepted recovery email'
+    log_security_event(
+        'pin_reset_email_accepted',
+        customer.phone,
+        True,
+        customer_id=customer.id,
+        admin_id=admin.id,
+        details=f'Request {reset.id}; Resend accepted the message',
+    )
     db.session.commit()
     return jsonify({
         'reset_request': reset.to_dict(),
-        'temporary_code': code,
         'expires_at': reset.expires_at.isoformat() if reset.expires_at else None,
-        'message': 'Temporary reset code generated. Share it with the customer only after verifying their identity.',
+        'delivery_status': 'accepted',
+        'recipient_email': f"{customer.email.strip()[:1]}***@{customer.email.strip().split('@')[-1]}",
+        'message': 'Recovery code generated and accepted by the email provider for the customer’s registered email address.',
     }), 201
 
 
@@ -218,6 +258,7 @@ def find_security_customer():
             'full_name': customer.full_name,
             'phone': customer.phone,
             'email': customer.email,
+            'email_verified': customer.email_verified_at is not None,
             'is_active': bool(customer.is_active),
             'created_at': customer.created_at.isoformat() if customer.created_at else None,
         },

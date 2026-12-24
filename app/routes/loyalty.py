@@ -154,6 +154,15 @@ def loyalty_customer_detail(account_id):
 
     return jsonify({
         'account': account.to_dict(),
+        'customer': {
+            'id': account.customer.id if account.customer else account.customer_id,
+            'name': account.customer.full_name if account.customer else account.customer_name or '',
+            'email': account.customer.email if account.customer else account.email or '',
+            'phone': account.customer.phone if account.customer else account.phone or '',
+            'points_balance': int(account.available_points or 0),
+            'created_at': account.customer.created_at.isoformat() if account.customer and account.customer.created_at else None,
+            'status': 'active' if account.customer and account.customer.is_active else 'inactive',
+        },
         'transactions': [transaction.to_dict() for transaction in transactions],
         'orders': [order.to_dict() for order in orders],
         'redemptions': [redemption.to_dict() for redemption in redemptions],

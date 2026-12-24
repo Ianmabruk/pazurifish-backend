@@ -359,6 +359,7 @@ class Customer(db.Model):
     pin_hash = db.Column(db.String(255))
     auth_token = db.Column(db.String(255), unique=True, index=True)
     is_active = db.Column(db.Boolean, default=True)
+    email_verified_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -368,6 +369,8 @@ class Customer(db.Model):
             'full_name': self.full_name,
             'phone': self.phone,
             'email': self.email,
+            'email_verified': self.email_verified_at is not None,
+            'email_verified_at': self.email_verified_at.isoformat() if self.email_verified_at else None,
             'is_active': self.is_active,
             'created_at': self.created_at.isoformat() if self.created_at else None,
         }
@@ -1326,6 +1329,8 @@ class PinResetRequest(db.Model):
     attempts = db.Column(db.Integer, nullable=False, default=0)
     max_attempts = db.Column(db.Integer, nullable=False, default=5)
     failure_reason = db.Column(db.String(200))
+    email_status = db.Column(db.String(24), nullable=False, default='not_sent')
+    email_provider_id = db.Column(db.String(120))
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
     expires_at = db.Column(db.DateTime, nullable=False, index=True)
     approved_by = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
@@ -1339,7 +1344,7 @@ class PinResetRequest(db.Model):
     approver = db.relationship('AdminUser', foreign_keys=[approved_by], lazy=True)
     rejecter = db.relationship('AdminUser', foreign_keys=[rejected_by], lazy=True)
 
-    def to_dict(self, include_code=False):
+    def to_dict(self):
         data = {
             'id': self.id,
             'customer_id': self.customer_id,
@@ -1348,6 +1353,8 @@ class PinResetRequest(db.Model):
             'attempts': self.attempts,
             'max_attempts': self.max_attempts,
             'failure_reason': self.failure_reason,
+            'email_status': self.email_status,
+            'email_provider_id': self.email_provider_id,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'expires_at': self.expires_at.isoformat() if self.expires_at else None,
             'approved_at': self.approved_at.isoformat() if self.approved_at else None,
@@ -1355,9 +1362,26 @@ class PinResetRequest(db.Model):
             'rejection_reason': self.rejection_reason,
             'completed_at': self.completed_at.isoformat() if self.completed_at else None,
         }
-        if include_code:
-            data['temporary_code'] = self.temporary_code_hash
         return data
+
+
+class CustomerEmailVerification(db.Model):
+    __tablename__ = 'customer_email_verifications'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False, index=True)
+    email = db.Column(db.String(200), nullable=False)
+    code_hash = db.Column(db.String(255), nullable=False)
+    status = db.Column(db.String(24), nullable=False, default='issuing', index=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    max_attempts = db.Column(db.Integer, nullable=False, default=5)
+    failure_reason = db.Column(db.String(200))
+    email_provider_id = db.Column(db.String(120))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    verified_at = db.Column(db.DateTime)
+
+    customer = db.relationship('Customer', backref=db.backref('email_verifications', lazy=True))
 
 
 class SecurityEvent(db.Model):

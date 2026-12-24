@@ -308,6 +308,7 @@ def ensure_schema_compatibility():
             'pin_hash': 'ALTER TABLE customers ADD COLUMN pin_hash VARCHAR(255)',
             'auth_token': 'ALTER TABLE customers ADD COLUMN auth_token VARCHAR(255)',
             'is_active': 'ALTER TABLE customers ADD COLUMN is_active BOOLEAN DEFAULT TRUE',
+            'email_verified_at': 'ALTER TABLE customers ADD COLUMN email_verified_at TIMESTAMP',
             'updated_at': 'ALTER TABLE customers ADD COLUMN updated_at TIMESTAMP',
         }.items():
             if column_name not in customer_columns:
@@ -319,6 +320,16 @@ def ensure_schema_compatibility():
         if not phone_index_exists:
             with db.engine.begin() as conn:
                 conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_customers_phone ON customers(phone)'))
+
+    if 'pin_reset_requests' in tables:
+        reset_columns = {column['name'] for column in inspector.get_columns('pin_reset_requests')}
+        for column_name, ddl in {
+            'email_status': "ALTER TABLE pin_reset_requests ADD COLUMN email_status VARCHAR(24) NOT NULL DEFAULT 'not_sent'",
+            'email_provider_id': 'ALTER TABLE pin_reset_requests ADD COLUMN email_provider_id VARCHAR(120)',
+        }.items():
+            if column_name not in reset_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
 
     if 'loyalty_accounts' in tables:
         loyalty_columns = {column['name'] for column in inspector.get_columns('loyalty_accounts')}

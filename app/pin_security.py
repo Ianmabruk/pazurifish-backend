@@ -10,6 +10,8 @@ from app.models import Customer, SecurityEvent
 
 RESET_CODE_TTL_MINUTES = 15
 RESET_MAX_ATTEMPTS = 5
+EMAIL_VERIFICATION_TTL_MINUTES = 15
+EMAIL_VERIFICATION_MAX_ATTEMPTS = 5
 RESET_REQUEST_WINDOW_MINUTES = 10
 CONFIRM_WINDOW_MINUTES = 15
 
@@ -48,13 +50,15 @@ def verify_reset_code(stored_hash: str | None, code: str) -> bool:
 
 def normalize_phone(phone: str) -> str:
     digits = ''.join(char for char in str(phone or '') if char.isdigit())
-    if len(digits) == 10 and digits.startswith('07'):
+    if digits.startswith('00254'):
+        digits = digits[2:]
+    if len(digits) == 9 and digits.startswith(('7', '1')):
+        return f'0{digits}'
+    if len(digits) == 10 and digits.startswith(('07', '01')):
         return digits
-    if len(digits) == 12 and digits.startswith('2547'):
-        return '0' + digits[3:]
-    if len(digits) == 13 and digits.startswith('2547'):
-        return '0' + digits[4:]
-    return digits
+    if len(digits) == 12 and digits.startswith('254') and digits[3] in {'1', '7'}:
+        return f'0{digits[3:]}'
+    return ''
 
 
 def phone_matches(customer_phone: str, input_phone: str) -> bool:
@@ -65,10 +69,14 @@ def find_customer_by_phone(phone: str):
     normalized = normalize_phone(phone)
     if not normalized:
         return None
-    variants = [normalized, f'+{normalized}']
-    if normalized.startswith('0'):
-        variants.append(f'254{normalized[1:]}')
-    return Customer.query.filter(Customer.phone.in_(variants)).first()
+    country_number = f'254{normalized[1:]}'
+    variants = {normalized, normalized[1:], country_number, f'+{country_number}'}
+    matches = [
+        customer
+        for customer in Customer.query.filter(Customer.phone.in_(variants)).all()
+        if normalize_phone(customer.phone) == normalized
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def client_ip() -> str:
