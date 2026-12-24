@@ -1,6 +1,4 @@
 import secrets
-from datetime import datetime, timedelta
-from functools import wraps
 
 from flask import request
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -12,8 +10,6 @@ RESET_CODE_TTL_MINUTES = 15
 RESET_MAX_ATTEMPTS = 5
 EMAIL_VERIFICATION_TTL_MINUTES = 15
 EMAIL_VERIFICATION_MAX_ATTEMPTS = 5
-RESET_REQUEST_WINDOW_MINUTES = 10
-CONFIRM_WINDOW_MINUTES = 15
 
 
 def hash_pin(pin: str) -> str:
@@ -103,34 +99,3 @@ def log_security_event(
     )
     db.session.add(event)
     return event
-
-
-def recent_reset_requests(phone: str, since: datetime):
-    from app.models import PinResetRequest
-
-    return PinResetRequest.query.filter(
-        PinResetRequest.phone == normalize_phone(phone),
-        PinResetRequest.created_at >= since,
-    ).count()
-
-
-def rate_limit_reset_request(phone: str) -> tuple[bool, str]:
-    since = datetime.utcnow() - timedelta(minutes=RESET_REQUEST_WINDOW_MINUTES)
-    if recent_reset_requests(phone, since) >= 3:
-        return False, 'Too many reset requests. Please wait a few minutes and try again.'
-    return True, ''
-
-
-def recent_confirm_attempts(phone: str, since: datetime) -> int:
-    return SecurityEvent.query.filter(
-        SecurityEvent.event_type == 'pin_reset_confirm_failed',
-        SecurityEvent.phone == normalize_phone(phone),
-        SecurityEvent.created_at >= since,
-    ).count()
-
-
-def rate_limit_confirm(phone: str) -> tuple[bool, str]:
-    since = datetime.utcnow() - timedelta(minutes=CONFIRM_WINDOW_MINUTES)
-    if recent_confirm_attempts(phone, since) >= 10:
-        return False, 'Too many incorrect reset attempts. Please wait a few minutes and try again.'
-    return True, ''

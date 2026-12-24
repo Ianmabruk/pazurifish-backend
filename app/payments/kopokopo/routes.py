@@ -25,12 +25,21 @@ from app.payments.kopokopo.exceptions import (
     KopokopoAuthenticationError,
 )
 from app.phone_numbers import normalize_kenyan_phone
+from app.extensions import limiter
+from app.rate_limiting import order_identity_key
 
 # Create blueprint
 kopokopo_bp = Blueprint('kopokopo', __name__, url_prefix='/api/payments/kopokopo')
 
 
 @kopokopo_bp.route('/initiate', methods=['POST'])
+@limiter.limit('10 per hour', escalate=True, scope='kopokopo-initiate-ip')
+@limiter.limit(
+    '5 per hour',
+    key_func=order_identity_key,
+    escalate=True,
+    scope='kopokopo-initiate-order',
+)
 def initiate_payment():
     """
     Initiate an incoming payment (STK Push).

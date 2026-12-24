@@ -7,6 +7,29 @@ from flask import current_app, has_app_context
 from sqlalchemy import UniqueConstraint, text
 
 
+class RateLimitBucket(db.Model):
+    __tablename__ = 'rate_limit_buckets'
+    __table_args__ = (
+        db.Index('ix_rate_limit_buckets_expires_at', 'expires_at'),
+        db.CheckConstraint(
+            'hit_count >= 0',
+            name='ck_rate_limit_buckets_hit_count_nonnegative',
+        ),
+        db.CheckConstraint(
+            'strikes >= 0',
+            name='ck_rate_limit_buckets_strikes_nonnegative',
+        ),
+    )
+
+    bucket_key = db.Column(db.String(64), primary_key=True)
+    window_start = db.Column(db.DateTime(timezone=True), nullable=False)
+    hit_count = db.Column(db.Integer, nullable=False, default=0, server_default='0')
+    strikes = db.Column(db.Integer, nullable=False, default=0, server_default='0')
+    last_violation_window = db.Column(db.DateTime(timezone=True))
+    blocked_until = db.Column(db.DateTime(timezone=True))
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+
 def get_cdn_url(path: str) -> str:
     """Convert a local path or URL to CDN URL if CDN is configured."""
     if not path:

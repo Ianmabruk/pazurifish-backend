@@ -23,11 +23,6 @@ services:
         sync: false
       - key: ADMIN_ALLOWED_EMAILS
         value: "ien@gmail.com,dickson@gmail.com,noah@gmail.com"
-      # Use a supported shared rate-limit store (normally Redis), never DATABASE_URL.
-      - key: RATELIMIT_STORAGE_URI
-        sync: false
-      - key: REDIS_URL
-        sync: false
       - key: TURNSTILE_SECRET_KEY
         sync: false
       - key: TURNSTILE_EXPECTED_HOSTNAME

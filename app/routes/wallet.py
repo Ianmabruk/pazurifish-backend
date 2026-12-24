@@ -6,6 +6,7 @@ from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import func
 
 from app.extensions import db
+from app.extensions import limiter
 from app.models import (
     Customer,
     LoyaltyAccount,
@@ -33,6 +34,11 @@ from app.phone_numbers import normalize_kenyan_phone
 from app.email_service import get_resend_service, ResendEmailError
 from app.wallet_recharges import RechargeVerificationError, process_verified_recharge
 from app.pin_security import hash_pin
+from app.rate_limiting import (
+    email_identity_key,
+    phone_identity_key,
+    token_or_phone_identity_key,
+)
 from werkzeug.security import generate_password_hash, check_password_hash
 
 wallet_bp = Blueprint('wallet', __name__, url_prefix='/api/wallet')
@@ -114,6 +120,19 @@ def calculate_loyalty_points(amount: float) -> int:
 
 
 @wallet_bp.post('/register')
+@limiter.limit('5 per 15 minutes', escalate=True, scope='wallet-register-ip')
+@limiter.limit(
+    '5 per day',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='wallet-register-phone',
+)
+@limiter.limit(
+    '5 per day',
+    key_func=email_identity_key,
+    escalate=True,
+    scope='wallet-register-email',
+)
 def register_wallet():
     """Register a new customer with prepaid wallet."""
     payload = request.get_json(silent=True) or {}
@@ -192,6 +211,13 @@ def register_wallet():
 
 
 @wallet_bp.post('/login')
+@limiter.limit('20 per minute', scope='wallet-login-ip')
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='wallet-login-phone',
+)
 def login_wallet():
     """Login to wallet with phone and PIN."""
     payload = request.get_json(silent=True) or {}
@@ -362,6 +388,13 @@ def get_wallet_summary():
 
 
 @wallet_bp.post('/recharge/request')
+@limiter.limit('10 per hour', scope='wallet-recharge-request-ip')
+@limiter.limit(
+    '5 per hour',
+    key_func=token_or_phone_identity_key,
+    escalate=True,
+    scope='wallet-recharge-request-customer',
+)
 def create_recharge_request():
     customer = customer_from_request()
     if not customer or not customer.is_active:
@@ -391,6 +424,13 @@ def create_recharge_request():
 
 
 @wallet_bp.post('/recharge/mpesa/initiate')
+@limiter.limit('10 per hour', scope='wallet-mpesa-recharge-ip')
+@limiter.limit(
+    '5 per hour',
+    key_func=token_or_phone_identity_key,
+    escalate=True,
+    scope='wallet-mpesa-recharge-customer',
+)
 def initiate_mpesa_recharge():
     customer = customer_from_request()
     if not customer or not customer.is_active:

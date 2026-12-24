@@ -5,6 +5,7 @@ from flask import Blueprint, current_app, jsonify, request
 from app.email_service import ResendEmailError, get_resend_service
 from app.extensions import db, limiter
 from app.models import AdminUser, Customer, LoyaltyAccount, PinResetRequest, SecurityEvent, WalletAccount
+from app.rate_limiting import phone_identity_key
 from app.pin_security import (
     RESET_CODE_TTL_MINUTES,
     find_customer_by_phone,
@@ -12,7 +13,6 @@ from app.pin_security import (
     hash_reset_code,
     log_security_event,
     normalize_phone,
-    rate_limit_reset_request,
 )
 from app.routes.auth import get_authenticated_admin
 
@@ -56,6 +56,12 @@ def list_reset_requests():
 
 @security_bp.post('/reset-requests')
 @limiter.limit('3 per hour')
+@limiter.limit(
+    '3 per hour',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='admin-pin-reset-phone',
+)
 def create_reset_request():
     admin = _require_admin()
     if admin is None:
@@ -72,12 +78,6 @@ def create_reset_request():
         return jsonify({'error': 'A registered customer email address is required to send a recovery code.'}), 422
     if not customer.email_verified_at:
         return jsonify({'error': 'The customer must verify their registered email before a recovery code can be sent.'}), 422
-
-    allowed, message = rate_limit_reset_request(customer.phone)
-    if not allowed:
-        log_security_event('pin_reset_rate_limited', customer.phone, False, customer_id=customer.id, admin_id=admin.id, details=message)
-        db.session.commit()
-        return jsonify({'error': message}), 429
 
     code = generate_reset_code()
     now = datetime.utcnow()

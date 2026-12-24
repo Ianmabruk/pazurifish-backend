@@ -6,6 +6,8 @@ from sqlalchemy import text, update
 from sqlalchemy.orm import joinedload
 
 from app.extensions import db
+from app.extensions import limiter
+from app.rate_limiting import phone_identity_key
 from app.google_maps import GoogleMapsError
 from app.models import (
     Customer,
@@ -49,6 +51,13 @@ def require_admin():
 
 
 @orders_bp.post('/orders')
+@limiter.limit('30 per minute', escalate=True, scope='create-order-ip')
+@limiter.limit(
+    '20 per hour',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='create-order-phone',
+)
 def create_order():
     payload = request.get_json(silent=True) or {}
     items = payload.get('items', [])

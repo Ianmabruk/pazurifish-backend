@@ -4,18 +4,17 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from limits.errors import ConfigurationError
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
-from app.config import Config, _is_production_runtime
+from app.config import Config, _is_production_runtime, configure_trusted_proxy
 from app.extensions import db, limiter
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
-    Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
+    Order, OrderItem, OrderStatusUpdate, Product, RateLimitBucket, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation,
 )
 from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
@@ -716,30 +715,10 @@ def migrate_fish_kraft_category_name():
     db.session.commit()
 
 
-def _resolve_rate_limit_storage_uri():
-    storage_uri = (
-        os.getenv('RATELIMIT_STORAGE_URI', '').strip()
-        or os.getenv('REDIS_URL', '').strip()
-    )
-    if not storage_uri:
-        if _is_production_runtime():
-            raise RuntimeError(
-                'Configure RATELIMIT_STORAGE_URI or REDIS_URL with a supported '
-                'rate-limit store in production; DATABASE_URL cannot be used.'
-            )
-        return 'memory://'
-
-    if storage_uri.partition('://')[0].lower().startswith('postgres'):
-        raise RuntimeError(
-            'RATELIMIT_STORAGE_URI must be a supported rate-limit store; '
-            'do not use DATABASE_URL.'
-        )
-    return storage_uri
-
-
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
+    configure_trusted_proxy(app)
     app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_REQUEST_BYTES', str(10 * 1024 * 1024)))
     app.config['FRONTEND_URL'] = os.getenv('FRONTEND_URL', '').strip().rstrip('/')
     app.config['BACKEND_URL'] = (
@@ -791,17 +770,12 @@ def create_app():
         always_send=True,
     )
 
-    app.config['RATELIMIT_STORAGE_URI'] = _resolve_rate_limit_storage_uri()
-    app.config['RATELIMIT_DEFAULT'] = '200 per day;50 per hour'
+    app.config['RATELIMIT_DEFAULT'] = os.getenv(
+        'RATELIMIT_DEFAULT',
+        '200 per day;50 per hour',
+    )
     app.config['RATELIMIT_HEADERS_ENABLED'] = True
-    app.config['RATELIMIT_STRATEGY'] = 'fixed-window'
-    try:
-        limiter.init_app(app)
-    except ConfigurationError:
-        raise RuntimeError(
-            'Unsupported rate-limit storage configuration. Configure '
-            'RATELIMIT_STORAGE_URI or REDIS_URL with a supported store.'
-        ) from None
+    limiter.init_app(app)
 
     # Apply stricter limits to auth endpoints
     limiter.limit("5 per minute")(auth_bp)
@@ -1325,7 +1299,7 @@ def create_app():
         if checks['database']:
             try:
                 inspector = inspect(db.engine)
-                required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders'}
+                required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders', 'rate_limit_buckets'}
                 tables = set(inspector.get_table_names())
                 missing = sorted(required_tables - tables)
                 if not missing:
@@ -1362,7 +1336,7 @@ def create_app():
             with db.engine.connect() as connection:
                 connection.execute(text('SELECT 1'))
             inspector = inspect(db.engine)
-            required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders'}
+            required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders', 'rate_limit_buckets'}
             tables = set(inspector.get_table_names())
             missing = sorted(required_tables - tables)
             if missing:

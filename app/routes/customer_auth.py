@@ -10,6 +10,11 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from app.email_service import ResendEmailError, get_resend_service
 from app.extensions import db
 from app.extensions import limiter
+from app.rate_limiting import (
+    email_identity_key,
+    phone_identity_key,
+    token_or_phone_identity_key,
+)
 from app.security import turnstile_required
 from app.models import (
     Customer,
@@ -35,8 +40,6 @@ from app.pin_security import (
     normalize_phone,
     phone_matches,
     generate_reset_code,
-    rate_limit_confirm,
-    rate_limit_reset_request,
     verify_pin,
     verify_reset_code,
 )
@@ -72,7 +75,19 @@ def get_customer_from_token(token: str):
 
 
 @customer_auth_bp.post('/register')
-@limiter.limit("5 per 15 minutes")
+@limiter.limit("5 per 15 minutes", escalate=True, scope='customer-register-ip')
+@limiter.limit(
+    '5 per day',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='customer-register-phone',
+)
+@limiter.limit(
+    '5 per day',
+    key_func=email_identity_key,
+    escalate=True,
+    scope='customer-register-email',
+)
 def register_customer():
     payload = request.get_json(silent=True) or {}
     full_name = str(payload.get('full_name') or payload.get('name') or '').strip()[:200]
@@ -205,6 +220,12 @@ def register_customer():
 
 @customer_auth_bp.post('/login')
 @limiter.limit("10 per minute")
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='customer-login-phone',
+)
 def login_customer():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
@@ -251,6 +272,12 @@ def login_customer():
 
 
 @customer_auth_bp.post('/checkout/start')
+@limiter.limit('30 per minute', scope='checkout-start-ip')
+@limiter.limit(
+    '20 per minute',
+    key_func=token_or_phone_identity_key,
+    scope='checkout-start-customer',
+)
 def start_checkout_visit():
     auth_header = request.headers.get('Authorization', '')
     if not auth_header.startswith('Bearer '):
@@ -362,6 +389,12 @@ def get_customer_orders():
 
 @customer_auth_bp.post('/email-verification/request')
 @limiter.limit('3 per hour')
+@limiter.limit(
+    '3 per hour',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='email-verification-request-phone',
+)
 def request_customer_email_verification():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
@@ -431,6 +464,12 @@ def request_customer_email_verification():
 
 @customer_auth_bp.post('/email-verification/confirm')
 @limiter.limit('5 per 15 minutes')
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='email-verification-confirm-phone',
+)
 def confirm_customer_email_verification():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
@@ -503,6 +542,12 @@ def confirm_customer_email_verification():
 
 @customer_auth_bp.post('/pin-reset/request')
 @limiter.limit("3 per hour")
+@limiter.limit(
+    '3 per hour',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='pin-reset-request-phone',
+)
 def request_pin_reset():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
@@ -513,12 +558,6 @@ def request_pin_reset():
         return jsonify({'error': turnstile_message}), 403
     if not phone:
         return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
-
-    allowed, message = rate_limit_reset_request(phone)
-    if not allowed:
-        log_security_event('pin_reset_rate_limited', phone, False, details=message)
-        db.session.commit()
-        return jsonify({'error': message}), 429
 
     customer = find_customer_by_phone(phone)
     if customer is None or not customer.is_active:
@@ -576,6 +615,12 @@ def request_pin_reset():
 
 @customer_auth_bp.post('/pin-reset/confirm')
 @limiter.limit("5 per 15 minutes")
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='pin-reset-confirm-phone',
+)
 def confirm_pin_reset():
     payload = request.get_json(silent=True) or {}
     turnstile_ok, turnstile_message = turnstile_required(payload, 'pin_reset_confirm')
@@ -619,12 +664,6 @@ def confirm_pin_reset():
         )
         db.session.commit()
         return jsonify({'error': 'This reset request is no longer valid. Request a new code.'}), 400
-
-    allowed, message = rate_limit_confirm(customer.phone)
-    if not allowed:
-        log_security_event('pin_reset_rate_limited', customer.phone, False, customer_id=customer.id, details=message)
-        db.session.commit()
-        return jsonify({'error': message}), 429
 
     if reset.status != 'pending':
         return jsonify({'error': 'This reset request is no longer active.'}), 400

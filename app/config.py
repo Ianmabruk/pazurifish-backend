@@ -3,6 +3,7 @@ from pathlib import Path
 from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
 
 from dotenv import dotenv_values, load_dotenv
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 
 _RENDER_ENV_MARKERS = (
@@ -28,6 +29,15 @@ def _is_production_runtime(environ=None):
         _is_render_runtime(values)
         or values.get('FLASK_ENV', '').strip().lower() == 'production'
     )
+
+
+def configure_trusted_proxy(app):
+    if _is_render_runtime():
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=1,
+            x_proto=1,
+        )
 
 
 def _secret_from_environment(name, development_default, environ=None):
