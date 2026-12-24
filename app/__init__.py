@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from limits.errors import ConfigurationError
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -715,6 +716,27 @@ def migrate_fish_kraft_category_name():
     db.session.commit()
 
 
+def _resolve_rate_limit_storage_uri():
+    storage_uri = (
+        os.getenv('RATELIMIT_STORAGE_URI', '').strip()
+        or os.getenv('REDIS_URL', '').strip()
+    )
+    if not storage_uri:
+        if _is_production_runtime():
+            raise RuntimeError(
+                'Configure RATELIMIT_STORAGE_URI or REDIS_URL with a supported '
+                'rate-limit store in production; DATABASE_URL cannot be used.'
+            )
+        return 'memory://'
+
+    if storage_uri.partition('://')[0].lower().startswith('postgres'):
+        raise RuntimeError(
+            'RATELIMIT_STORAGE_URI must be a supported rate-limit store; '
+            'do not use DATABASE_URL.'
+        )
+    return storage_uri
+
+
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
@@ -769,20 +791,17 @@ def create_app():
         always_send=True,
     )
 
-    # Use a centralized store in production; memory:// is limited to local development/tests.
-    storage_uri = (
-        os.getenv('RATELIMIT_STORAGE_URI', '').strip()
-        or os.getenv('REDIS_URL', '').strip()
-    )
-    if not storage_uri:
-        storage_uri = 'memory://' if not _is_production_runtime() else ''
-    if not storage_uri:
-        storage_uri = app.config['SQLALCHEMY_DATABASE_URI']
-    app.config['RATELIMIT_STORAGE_URI'] = storage_uri
+    app.config['RATELIMIT_STORAGE_URI'] = _resolve_rate_limit_storage_uri()
     app.config['RATELIMIT_DEFAULT'] = '200 per day;50 per hour'
     app.config['RATELIMIT_HEADERS_ENABLED'] = True
     app.config['RATELIMIT_STRATEGY'] = 'fixed-window'
-    limiter.init_app(app)
+    try:
+        limiter.init_app(app)
+    except ConfigurationError:
+        raise RuntimeError(
+            'Unsupported rate-limit storage configuration. Configure '
+            'RATELIMIT_STORAGE_URI or REDIS_URL with a supported store.'
+        ) from None
 
     # Apply stricter limits to auth endpoints
     limiter.limit("5 per minute")(auth_bp)
