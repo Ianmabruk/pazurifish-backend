@@ -1,4 +1,5 @@
 import json
+import hashlib
 import math
 import re
 import uuid
@@ -357,7 +358,7 @@ def make_product(payload: dict) -> Product:
 @products_bp.get('/products')
 def get_products():
     page = max(request.args.get('page', 1, type=int), 1)
-    per_page = min(max(request.args.get('per_page', 100, type=int), 1), 100)
+    per_page = min(max(request.args.get('per_page', 24, type=int), 1), 48)
     query = Product.query.filter_by(is_available=True).options(
         joinedload(Product.variations),
         joinedload(Product.specifications_records),
@@ -413,7 +414,14 @@ def get_products():
     response = jsonify(data)
     # Cache for 5 minutes with ETag support
     response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
-    response.headers['ETag'] = f'"{hash(str(data))}"'
+    payload_hash = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    etag = f'"{payload_hash}"'
+    response.headers['ETag'] = etag
+    if request.headers.get('If-None-Match') == etag:
+        response = jsonify({})
+        response.status_code = 304
+        response.headers['ETag'] = etag
+        response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
     return response
 
 
