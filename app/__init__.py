@@ -801,12 +801,12 @@ def create_app():
         # Content Security Policy (adjust as needed for your frontend)
         csp = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://maps.googleapis.com https://maps.gstatic.com; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self' data:; "
-            "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com; "
-            "frame-src 'self' https://challenges.cloudflare.com; "
+            "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com https://maps.googleapis.com; "
+            "frame-src 'self' https://challenges.cloudflare.com https://maps.google.com https://www.google.com; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"
