@@ -291,20 +291,25 @@ class PostgresRateLimiter:
             )
             if not acquired:
                 return
+        cleanup_now = now
+        if dialect != 'postgresql' and cleanup_now.tzinfo is not None:
+            cleanup_now = cleanup_now.replace(tzinfo=None)
 
-        expired_keys = (
+        expired_query = (
             select(RateLimitBucket.bucket_key)
-            .where(RateLimitBucket.expires_at <= now)
+            .where(RateLimitBucket.expires_at <= cleanup_now)
             .order_by(RateLimitBucket.expires_at)
             .limit(_CLEANUP_BATCH_SIZE)
         )
         if dialect == 'postgresql':
-            expired_keys = expired_keys.with_for_update(skip_locked=True)
-        connection.execute(
-            delete(RateLimitBucket).where(
-                RateLimitBucket.bucket_key.in_(expired_keys)
+            expired_query = expired_query.with_for_update(skip_locked=True)
+        expired_keys = connection.execute(expired_query).scalars().all()
+        if expired_keys:
+            connection.execute(
+                delete(RateLimitBucket).where(
+                    RateLimitBucket.bucket_key.in_(expired_keys)
+                )
             )
-        )
 
     def _consume(self, now: datetime):
         from app.extensions import db

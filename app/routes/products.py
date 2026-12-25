@@ -1,11 +1,12 @@
 import json
 import math
+import re
 import uuid
 from datetime import datetime
 from sqlalchemy.exc import IntegrityError
 
 from flask import Blueprint, jsonify, request
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import joinedload
 
 from app.business_reset import bulk_delete_products, process_media_cleanup_jobs
@@ -362,19 +363,42 @@ def get_products():
         joinedload(Product.specifications_records),
     )
     category = request.args.get('category', '').strip()
-    category_id = request.args.get('category_id')
+    category_id = request.args.get('category_id', '').strip()
     search = request.args.get('search', '').strip()
-    if category_id is not None:
+    category_record = None
+    if category_id:
         try:
-            category_id = int(category_id)
+            resolved_category_id = int(category_id)
         except (TypeError, ValueError):
             return jsonify({'error': 'Category ID must be an integer.'}), 400
-        category_record = db.session.get(Category, category_id)
+        category_record = db.session.get(Category, resolved_category_id)
         if category_record is None or not category_record.is_active:
             return jsonify({'error': 'Category not found.'}), 404
         query = query.filter(Product.category_id == category_record.id)
     elif category:
-        query = query.filter(db.func.lower(Product.category) == category.lower())
+        category_slug = category.lower().strip().replace(' ', '-')
+        category_record = next(
+            (
+                item for item in Category.query.filter_by(is_active=True).all()
+                if (
+                    item.slug and item.slug.lower() == category.lower()
+                )
+                or (
+                    re.sub(r'[^a-z0-9]+', '-', item.name.lower()).strip('-') == category_slug
+                )
+                or item.name.lower() == category.lower()
+                or canonical_category_name(item.name).lower() == canonical_category_name(category).lower()
+            ),
+            None,
+        )
+        if category_record is None:
+            return jsonify({'error': 'Category not found.'}), 404
+        query = query.filter(
+            or_(
+                Product.category_id == category_record.id,
+                db.func.lower(Product.category) == category_record.name.lower(),
+            )
+        )
     if search:
         pattern = f'%{search.lower()}%'
         query = query.filter(db.func.lower(Product.name).like(pattern))

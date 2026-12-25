@@ -22,6 +22,7 @@ from app.category_names import (
     FISH_BUTCHERIES,
     FISH_AND_CRAFT_KITCHEN,
     migrate_category_display_names,
+    reconcile_approved_categories,
 )
 from app.delivery_config import (
     ZONE_3_BASE_FEE_KES,
@@ -1175,6 +1176,8 @@ def create_app():
             '1', 'true', 'yes', 'on',
         }:
             migrate_category_display_names(db)
+        if seed_initial_catalog_content:
+            reconcile_approved_categories(db)
         db.session.commit()
 
         if seed_initial_catalog_content and catalog_seeding_enabled:

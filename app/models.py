@@ -70,6 +70,7 @@ class Product(db.Model):
     # Composite indexes for common query patterns
     __table_args__ = (
         db.Index('ix_product_available_category', 'is_available', 'category'),
+        db.Index('ix_product_available_category_id', 'is_available', 'category_id'),
         db.Index('ix_product_available_featured', 'is_available', 'featured'),
         db.Index('ix_product_category_featured', 'category', 'featured'),
     )

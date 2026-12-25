@@ -999,6 +999,45 @@ def test_latest_orders_requires_admin_and_reports_new_order_cursor(monkeypatch):
     assert invalid_cursor.status_code == 400
 
 
+def test_category_name_slug_and_id_filters_return_the_same_products():
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        category = Category.query.filter_by(name='Raw Fish Butchery').first()
+        if category is None:
+            category = Category(
+                name='Raw Fish Butchery',
+                slug='raw-fish-butchery',
+                is_active=True,
+                show_on_homepage=True,
+            )
+            db.session.add(category)
+            db.session.flush()
+        db.session.add(Product(
+            name='Category Filter Tilapia',
+            description='Filtered by category.',
+            category='Raw Fish Butchery',
+            category_id=category.id,
+            selling_price=500,
+            unit='kg',
+            stock_quantity=10,
+            is_available=True,
+        ))
+        db.session.commit()
+        category_id = category.id
+
+    for query in (
+        f'category_id={category_id}',
+        'category=Raw%20Fish%20Butchery',
+        'category=raw-fish-butchery',
+    ):
+        response = client.get(f'/api/products?{query}&per_page=100')
+        assert response.status_code == 200
+        products = response.get_json()['products']
+        assert any(product['name'] == 'Category Filter Tilapia' for product in products)
+
+
 def test_product_detail_endpoint_uses_database_id():
     app = create_app()
     client = app.test_client()
@@ -1481,7 +1520,7 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
     monkeypatch.setattr(
         product_routes,
         'upload_image_file',
-        lambda image: f'https://example.test/{image.filename}',
+        lambda image, *args, **kwargs: f'https://example.test/{image.filename}',
     )
 
     for index, category_name in enumerate(APPROVED_CATEGORY_NAMES):

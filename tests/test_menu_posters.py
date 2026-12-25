@@ -129,7 +129,7 @@ def test_menu_upload_persists_cloudinary_url_and_publishes_to_customer_api(monke
     uploaded_files = []
     cloudinary_url = 'https://res.cloudinary.com/pazuri-test/image/upload/v7/new-menu.webp'
 
-    def fake_cloudinary_upload(image):
+    def fake_cloudinary_upload(image, *args, **kwargs):
         uploaded_files.append(image.filename)
         return cloudinary_url
 
