@@ -7,6 +7,7 @@ from sqlalchemy.orm import joinedload
 
 from app.extensions import db
 from app.extensions import limiter
+from app.customer_sessions import customer_for_token
 from app.rate_limiting import phone_identity_key
 from app.google_maps import GoogleMapsError
 from app.models import (
@@ -529,7 +530,7 @@ def create_order():
     auth_header = request.headers.get('Authorization', '')
     if auth_header.startswith('Bearer '):
         checkout_token = auth_header.split(' ', 1)[1].strip()
-        checkout_customer = Customer.query.filter_by(auth_token=checkout_token).first()
+        checkout_customer = customer_for_token(checkout_token)
     if checkout_customer is None:
         phone_variants = {phone, f'+{phone}', f'0{phone[3:]}' if len(phone) >= 4 else ''}
         phone_variants.discard('')

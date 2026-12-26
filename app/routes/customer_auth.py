@@ -1,5 +1,4 @@
 import re
-import secrets
 from datetime import datetime, timedelta
 from uuid import uuid4
 from flask import Blueprint, jsonify, request
@@ -8,6 +7,12 @@ from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.email_service import ResendEmailError, get_resend_service
+from app.customer_sessions import (
+    customer_for_token,
+    issue_customer_token,
+    revoke_all_customer_tokens,
+    revoke_customer_token,
+)
 from app.extensions import db
 from app.extensions import limiter
 from app.rate_limiting import (
@@ -71,7 +76,7 @@ def validate_pin(pin: str) -> bool:
 
 def get_customer_from_token(token: str):
     """Get customer by auth token."""
-    return Customer.query.filter_by(auth_token=token).first()
+    return customer_for_token(token)
 
 
 @customer_auth_bp.post('/register')
@@ -127,8 +132,7 @@ def register_customer():
             return jsonify({'error': 'This account needs PIN migration. Please contact support.'}), 409
         if not check_password_hash(existing.pin_hash, pin):
             return jsonify({'error': 'Invalid PIN for the existing account'}), 401
-        token = secrets.token_urlsafe(32)
-        existing.auth_token = token
+        token = issue_customer_token(existing)
         existing.updated_at = datetime.utcnow()
         record_customer_activity(
             existing,
@@ -168,17 +172,16 @@ def register_customer():
         return jsonify({'error': 'Accept the current Terms and Conditions before creating an account.'}), 428
 
     pin_hash = hash_pin(pin)
-    token = secrets.token_urlsafe(32)
     try:
         customer = Customer(
             full_name=full_name,
             phone=phone,
             email=email or None,
             pin_hash=pin_hash,
-            auth_token=token,
         )
         db.session.add(customer)
         db.session.flush()
+        token = issue_customer_token(customer)
         db.session.add(LegalAcceptance(
             session_hash=session_hash,
             customer_id=customer.id,
@@ -252,8 +255,7 @@ def login_customer():
         log_security_event('login_failed', customer.phone, False, customer_id=customer.id, details='Invalid customer PIN')
         return jsonify({'error': 'Invalid credentials'}), 401
 
-    token = secrets.token_urlsafe(32)
-    customer.auth_token = token
+    token = issue_customer_token(customer)
     customer.updated_at = datetime.utcnow()
     record_customer_activity(
         customer,
@@ -694,6 +696,7 @@ def confirm_pin_reset():
 
     customer.pin_hash = hash_pin(new_pin)
     customer.updated_at = datetime.utcnow()
+    revoke_all_customer_tokens(customer)
     reset.status = 'completed'
     reset.completed_at = datetime.utcnow()
     log_security_event('pin_reset_completed', customer.phone, True, customer_id=customer.id, details=f'Request {reset.id}')
@@ -710,7 +713,7 @@ def logout_customer():
 
     customer = get_customer_from_token(token)
     if customer:
-        customer.auth_token = None
+        revoke_customer_token(customer, token)
         db.session.commit()
 
     return jsonify({'message': 'Logged out successfully'}), 200

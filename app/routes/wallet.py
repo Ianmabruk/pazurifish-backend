@@ -1,12 +1,12 @@
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
-import secrets
 
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import func
 
 from app.extensions import db
 from app.extensions import limiter
+from app.customer_sessions import issue_customer_token
 from app.models import (
     Customer,
     LoyaltyAccount,
@@ -166,18 +166,16 @@ def register_wallet():
 
     # Create customer
     pin_hash = hash_pin(pin)
-    auth_token = secrets.token_urlsafe(32)
-
     customer = Customer(
         full_name=full_name,
         email=email,
         phone=normalized_phone,
         pin_hash=pin_hash,
-        auth_token=auth_token,
         is_active=True,
     )
     db.session.add(customer)
     db.session.flush()
+    auth_token = issue_customer_token(customer)
 
     # Create wallet account
     wallet = WalletAccount(
@@ -242,8 +240,7 @@ def login_wallet():
         return jsonify({'error': 'Invalid phone number or PIN.'}), 401
 
     # Generate new auth token
-    auth_token = secrets.token_urlsafe(32)
-    customer.auth_token = auth_token
+    auth_token = issue_customer_token(customer)
     customer.updated_at = datetime.utcnow()
     db.session.commit()
 

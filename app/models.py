@@ -400,6 +400,16 @@ class Customer(db.Model):
         }
 
 
+class CustomerSession(db.Model):
+    __tablename__ = 'customer_sessions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False, index=True)
+    token = db.Column(db.String(255), unique=True, nullable=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    revoked_at = db.Column(db.DateTime)
+
+
 class LegalAcceptance(db.Model):
     __tablename__ = 'legal_acceptances'
 

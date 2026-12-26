@@ -5,10 +5,12 @@ TEST_ADMIN_EMAIL = 'noah@gmail.com'
 TEST_ADMIN_PASSWORD = 'Test-only-password-123!'
 os.environ['INITIAL_ADMIN_EMAIL'] = TEST_ADMIN_EMAIL
 os.environ['INITIAL_ADMIN_PASSWORD'] = TEST_ADMIN_PASSWORD
+os.environ['ADMIN_ALLOWED_EMAILS'] = 'ian@gmail.com,noah@gmail.com'
 
 from app import create_app
 from app.extensions import db
-from app.models import AdminUser, AdminToken
+from app.models import AdminUser, AdminToken, Customer, CustomerSession
+from app.pin_security import hash_pin
 
 
 def _client():
@@ -110,6 +112,53 @@ def test_admin_token_refresh_issues_new_token():
 
     with app.app_context():
         assert AdminToken.query.filter_by(token=second).one() is not None
+
+
+def test_customer_logins_keep_each_session_valid_until_its_own_logout():
+    app, client = _client()
+    with app.app_context():
+        db.session.add(Customer(
+            full_name='Customer Session Test',
+            phone='254711111111',
+            pin_hash=hash_pin('1234'),
+            auth_token='legacy-customer-token',
+        ))
+        db.session.commit()
+
+    customer_login = client.post('/api/customer/login', json={
+        'phone': '0711111111',
+        'pin': '1234',
+    })
+    wallet_login = client.post('/api/wallet/login', json={
+        'phone': '0711111111',
+        'pin': '1234',
+    })
+    assert customer_login.status_code == 200
+    assert wallet_login.status_code == 200
+
+    customer_token = customer_login.get_json()['token']
+    wallet_token = wallet_login.get_json()['token']
+    for token in (customer_token, wallet_token, 'legacy-customer-token'):
+        headers = {'Authorization': f'Bearer {token}'}
+        assert client.get('/api/customer/me', headers=headers).status_code == 200
+        assert client.get('/api/wallet/balance', headers=headers).status_code == 200
+
+    assert client.post(
+        '/api/customer/logout',
+        headers={'Authorization': f'Bearer {customer_token}'},
+    ).status_code == 200
+    assert client.get(
+        '/api/customer/me',
+        headers={'Authorization': f'Bearer {customer_token}'},
+    ).status_code == 401
+    assert client.get(
+        '/api/customer/me',
+        headers={'Authorization': f'Bearer {wallet_token}'},
+    ).status_code == 200
+    with app.app_context():
+        sessions = CustomerSession.query.filter_by(revoked_at=None).all()
+        assert len(sessions) == 1
+        assert sessions[0].token == wallet_token
 
 
 def test_concurrent_admin_logins_are_both_valid():

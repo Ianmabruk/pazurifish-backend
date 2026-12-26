@@ -11,6 +11,7 @@ from app.models import (
     LoyaltyTransaction,
     Order,
 )
+from app.customer_sessions import customer_for_token
 from app.phone_numbers import normalize_kenyan_phone
 
 
@@ -23,7 +24,7 @@ def customer_from_request():
     if not auth_header.startswith('Bearer '):
         return None
     token = auth_header.split(' ', 1)[1].strip()
-    return Customer.query.filter_by(auth_token=token).first()
+    return customer_for_token(token)
 
 
 def apply_points_to_order(customer: Customer, order: Order, points: int):
